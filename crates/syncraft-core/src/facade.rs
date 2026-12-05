@@ -1470,12 +1470,15 @@ impl Core {
                 .filter(|t| *t > 0)
                 .map(|t| ((done as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8);
             let changed = {
-                let mut guard = last.lock().unwrap();
-                if pct.is_some() && Some(*guard) != pct {
-                    *guard = pct.unwrap_or(0);
-                    true
+                if let Ok(mut guard) = last.lock() {
+                    if pct.is_some() && Some(*guard) != pct {
+                        *guard = pct.unwrap_or(0);
+                        true
+                    } else {
+                        pct.is_none()
+                    }
                 } else {
-                    pct.is_none()
+                    true
                 }
             };
             if changed {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -618,7 +618,7 @@ impl AuthManager {
 /// Unix timestamp helper used in diagnostics without rendering dates.
 pub fn token_expiry_label(expires_at: Option<DateTime<Utc>>) -> String {
     match expires_at {
-        Some(at) => Utc.timestamp_opt(at.timestamp(), 0).unwrap().to_rfc3339(),
+        Some(at) => at.to_rfc3339(),
         None => "no expiry".to_string(),
     }
 }

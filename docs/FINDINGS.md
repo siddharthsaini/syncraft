@@ -224,19 +224,22 @@ Verified against the actual crate source and by running in-process tests:
 - The app stores its data via `directories` under `<data>/syncraft`; `SYNCRAFT_DATA_DIR` overrides
   the location for portable/test use. Quitting runs a synchronous graceful shutdown (`on_quit`) that
   stops hosting and releases locks before the process exits; a 90-second cap prevents an indefinite
-  hang.
+  hang. App tracing goes to both stderr and `<data>/logs/syncraft.log`; server output goes to
+  `<data>/logs/<world>.log`. Neither path logs tokens or telemetry.
 
 ## Unverified live / blockers
 
 - **No GitHub Client ID or account was available.** Live device-flow login, token persistence in the
-  OS keychain, real repository creation, real collaborator invitations, and real invite acceptance
-  were not exercised. They are covered by wiremock contract tests and the documented fallbacks.
+  OS keychain, real collaborator invitations, and real invite acceptance were not exercised. The
+  repository-creation path is exercised end-to-end against wiremock (including `auto_init: true` and
+  no README overwrite); the rest is covered by contract tests and the documented fallbacks.
 - **No second machine was available** for the full manual two-instance test (create → host → join
   through iroh → stop → push → second host). The in-process iroh tests and local bare-repo tests
   cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
 - **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
   on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
-- The app was not release-built/notarized. `cargo build --release` is part of CI.
+- The app was release-built locally on macOS (`cargo build --workspace --release`, 57 MB binary).
+  It is not code-signed/notarized; CI builds release artifacts but does not sign them.
 
 ## Security invariants
 

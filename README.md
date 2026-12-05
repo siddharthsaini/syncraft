@@ -186,7 +186,8 @@ syncraft/
   cache/jre/<major>/       # shared Temurin JRE
   cache/usercache.json     # Minecraft name -> UUID
   worlds/<repo-name>/      # clone + server working directory
-  logs/<world>.log
+  logs/<world>.log         # Minecraft server output
+  logs/syncraft.log        # app log (no tokens, no telemetry)
   iroh.key                 # 0600 device identity
   secrets.json             # 0600 token fallback only if keychain unavailable
 ```
@@ -201,7 +202,8 @@ hosting, generated server settings/whitelist, and `world/`. `eula.txt`, jars, lo
 - GitHub tokens stay in the OS keychain. The fallback is a `0600` file with a visible warning.
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 - Git authentication is an ephemeral `http.extraheader` environment entry for one command.
-- No telemetry, no hosted backend, no webview, no client secret.
+- No telemetry, no hosted backend, no webview, no client secret. App logs contain operational
+messages only and never tokens.
 
 ## Status and limitations
 

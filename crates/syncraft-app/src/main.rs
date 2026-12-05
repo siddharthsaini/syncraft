@@ -6,26 +6,92 @@
 mod state;
 mod view;
 
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use rune::{App, AppSpec};
+use syncraft_core::paths::DataPaths;
 use syncraft_core::{Core, CoreOptions};
 
-fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "syncraft=info,warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .try_init()
-        .ok();
+/// Log to the terminal and to `<data>/logs/syncraft.log` without adding a logging dependency.
+#[derive(Clone)]
+struct TeeWriter {
+    file: Arc<Mutex<std::fs::File>>,
+}
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+impl Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for TeeWriter {
+    type Writer = TeeWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn init_logging() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "syncraft=info,warn".into());
+    let log_file = DataPaths::discover().ok().and_then(|paths| {
+        std::fs::create_dir_all(paths.logs_dir()).ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(paths.logs_dir().join("syncraft.log"))
+            .ok()
+    });
+    match log_file {
+        Some(file) => {
+            let writer = TeeWriter {
+                file: Arc::new(Mutex::new(file)),
+            };
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(writer)
+                .with_ansi(false)
+                .try_init()
+                .ok();
+        }
+        None => {
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .try_init()
+                .ok();
+        }
+    }
+}
+
+fn main() {
+    init_logging();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("syncraft-core")
         .build()
-        .expect("could not start the Syncraft background runtime");
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("Syncraft could not start its background runtime: {err}");
+            std::process::exit(1);
+        }
+    };
     let core = match runtime.block_on(Core::load(CoreOptions {
         allow_browser_open: true,
         ..CoreOptions::default()
