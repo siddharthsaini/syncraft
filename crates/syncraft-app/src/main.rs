@@ -109,6 +109,7 @@ fn main() {
 
     let scenes = &[
         ("login", view::scene_login as fn(&mut state::State)),
+        ("login-code", view::scene_login_code),
         ("offline", view::scene_offline),
         ("home", view::scene_home),
         ("new-world", view::scene_new_world),

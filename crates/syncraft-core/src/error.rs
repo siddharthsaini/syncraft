@@ -89,9 +89,11 @@ impl Error {
 
     pub fn github_not_configured() -> Self {
         Self::config(
-            "GitHub is not configured. Syncraft needs the Client ID of a GitHub App before you can sign in.",
+            "GitHub sign-in is unavailable because this build has no public GitHub App ID.",
         )
-        .with_action("Register a GitHub App with Device Flow enabled and set SYNCRAFT_GITHUB_CLIENT_ID.")
+        .with_action(
+            "Use an official Syncraft release, or ask the person who built this app to package it with its public GitHub App Client ID.",
+        )
     }
 
     pub fn not_signed_in() -> Self {

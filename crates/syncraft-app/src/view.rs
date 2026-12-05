@@ -275,11 +275,12 @@ fn login_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     if !configured {
         card = card.child(
             Callout::warning()
-                .title("GitHub not configured")
-                .description("Syncraft needs the Client ID of a GitHub App with Device Flow enabled. Set SYNCRAFT_GITHUB_CLIENT_ID or config/app.toml, then restart.")
+                .title("Sign-in unavailable in this build")
+                .description("This build does not include Syncraft's public GitHub App ID. Official releases include it; users never enter it themselves.")
                 .build(k),
         );
-    } else if let Some(code) = &s.login.device_code {
+    }
+    if let Some(code) = &s.login.device_code {
         card = card.child(
             Callout::info()
                 .title("Enter this code on GitHub")
@@ -314,7 +315,7 @@ fn login_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
             row()
                 .gap(10.0)
                 .child(
-                    Button::new("Open GitHub")
+                    Button::new("Open GitHub again")
                         .variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut State| {
                             if let Some(code) = &s.login.device_code {
@@ -334,18 +335,21 @@ fn login_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     } else {
         card = card.child(
             Button::new(if s.login.starting {
-                "Starting…"
+                "Opening GitHub…"
+            } else if configured {
+                "Continue with GitHub"
             } else {
-                "Sign in with GitHub"
+                "Continue with GitHub (unavailable)"
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Large)
-            .disabled(s.login.starting)
+            .expanded(false)
+            .disabled(s.login.starting || !configured)
             .on_press(|s: &mut State| s.start_login())
             .build(k),
         );
         card = card.child(
-            text("Syncraft asks for access to the private repositories it creates. It never reads your other repositories.")
+            text("Syncraft opens GitHub in your browser, shows a short code, and waits for you to authorize it. It never asks for your GitHub password.")
                 .font(k.ty.caption()).color(k.c.text_faint),
         );
     }
@@ -1786,6 +1790,12 @@ pub fn scene_login(s: &mut State) {
     s.user = None;
     s.screen = Screen::Login;
     s.login.starting = false;
+    s.login.waiting = false;
+    s.login.device_code = None;
+}
+
+pub fn scene_login_code(s: &mut State) {
+    scene_login(s);
     s.login.waiting = true;
     s.login.device_code = Some(syncraft_core::github::auth::DeviceCode {
         device_code: syncraft_core::secret::SecretString::new("hidden"),

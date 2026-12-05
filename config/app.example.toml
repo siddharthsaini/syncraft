@@ -1,5 +1,9 @@
-# Copy this file to config/app.toml (or set SYNCRAFT_GITHUB_CLIENT_ID) after
-# registering the Syncraft GitHub App. A Client ID is public configuration, not
-# a secret. Never put a client secret in this file or in the binary.
+# Development override only. Official Syncraft builds embed their public GitHub
+# App Client ID at build time with SYNCRAFT_BUNDLED_GITHUB_CLIENT_ID, so players
+# just click "Continue with GitHub" and never edit this file.
+#
+# Copy to config/app.toml (or set SYNCRAFT_GITHUB_CLIENT_ID) for local testing.
+# A Client ID is public configuration, not a secret. Never put a client secret
+# in this file or in the binary.
 [github]
 client_id = "Iv1.example000000000"

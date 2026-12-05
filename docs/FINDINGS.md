@@ -83,6 +83,20 @@ Installation is per account, not per app user. If the owner creates a repo with 
 repositories", `ensure_repo_access` attempts to add it; if GitHub refuses, the UI tells the owner to
 open the installation and add it.
 
+### Login UX and the Client ID
+
+GitHub OAuth is impossible without a registered app and its public Client ID, even though the
+login uses a browser and device flow. The correct desktop design is to embed that public ID in the
+release build, not ask each player to configure it. Syncraft now resolves a Client ID as:
+runtime `SYNCRAFT_GITHUB_CLIENT_ID` (development override) → build-time
+`SYNCRAFT_BUNDLED_GITHUB_CLIENT_ID` → local `config/app.toml`. The **Continue with GitHub** button
+starts device flow, opens the browser automatically, copies the user code, and waits. A Client ID is
+public; a client secret is never embedded.
+
+No real Client ID was available for this build, so the button reports that this build lacks its
+public GitHub App ID. The app cannot fabricate or register that ID without a GitHub account; this
+remains a human prerequisite for a distributable build.
+
 ### Other GitHub discrepancies found
 
 - **Token expiry can only be disabled at registration time.** The "Expire user authorization tokens"
@@ -218,9 +232,9 @@ Verified against the actual crate source and by running in-process tests:
   Tokio runtime, and applies `CoreEvent`s through `AppHandle::update`. All decisions and I/O live in
   `syncraft-core`. Quitting the app runs a 90-second graceful shutdown that stops servers, saves,
   pushes and releases locks before the process exits.
-- Every screen has a deterministic scene and a rendered PNG in `docs/screens/`: login, offline,
-  home, new world, world Play, Console, Members, Settings, invitations, global settings, and an
-  error state. Reproduce with `scripts/render-screens.sh`.
+- Every screen has a deterministic scene and a rendered PNG in `docs/screens/`: login (button),
+  login-code, offline, home, new world, world Play, Console, Members, Settings, invitations, global
+  settings, and an error state. Reproduce with `scripts/render-screens.sh`.
 - The app stores its data via `directories` under `<data>/syncraft`; `SYNCRAFT_DATA_DIR` overrides
   the location for portable/test use. Quitting runs a synchronous graceful shutdown (`on_quit`) that
   stops hosting and releases locks before the process exits; a 90-second cap prevents an indefinite
@@ -229,8 +243,10 @@ Verified against the actual crate source and by running in-process tests:
 
 ## Unverified live / blockers
 
-- **No GitHub Client ID or account was available.** Live device-flow login, token persistence in the
-  OS keychain, real collaborator invitations, and real invite acceptance were not exercised. The
+- **No public GitHub App Client ID or account was available.** Live device-flow login, token
+  persistence in the OS keychain, real collaborator invitations, and real invite acceptance were not
+  exercised. The button/browser flow and build-time embedding are implemented and unit-tested at the
+  API level; a release builder must supply the one public Client ID. The
   repository-creation path is exercised end-to-end against wiremock (including `auto_init: true` and
   no README overwrite); the rest is covered by contract tests and the documented fallbacks.
 - **No second machine was available** for the full manual two-instance test (create → host → join

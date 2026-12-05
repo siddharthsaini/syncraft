@@ -157,14 +157,27 @@ struct GithubFile {
     client_id: Option<String>,
 }
 
-/// Resolve the GitHub App Client ID. A Client ID is not a secret, but it is deployment
-/// configuration, so it lives outside the binary.
+/// Public Client ID embedded by the release builder. A Client ID is not a secret; it is the
+/// public identifier of Syncraft's registered GitHub App. This is what makes "Continue with
+/// GitHub" work for end users without them editing any config.
+pub const BUNDLED_GITHUB_CLIENT_ID: Option<&str> = option_env!("SYNCRAFT_BUNDLED_GITHUB_CLIENT_ID");
+
+/// Resolve the GitHub App Client ID.
+///
+/// Precedence: runtime env (development override) → bundled release ID → local app.toml.
+/// End users of a correctly packaged Syncraft never touch this.
 pub fn github_client_id(paths: &DataPaths) -> Option<String> {
     if let Ok(value) = std::env::var("SYNCRAFT_GITHUB_CLIENT_ID") {
         let trimmed = value.trim().to_string();
         if !trimmed.is_empty() {
             return Some(trimmed);
         }
+    }
+    if let Some(id) = BUNDLED_GITHUB_CLIENT_ID
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_string());
     }
     for candidate in app_config_candidates(paths) {
         if let Some(id) = read_client_id(&candidate) {

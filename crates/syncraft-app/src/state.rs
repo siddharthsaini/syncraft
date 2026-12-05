@@ -338,12 +338,26 @@ impl State {
         self.login.starting = true;
         self.error = None;
         let core = self.core.clone();
-        spawn_result(self, async move { core.login().await }, |s, result, _| {
+        spawn_result(self, async move { core.login().await }, |s, result, tx| {
             s.login.starting = false;
             match result {
                 Ok(code) => {
+                    let url = code.verification_uri.clone();
+                    tx.copy(&code.user_code);
                     s.login.device_code = Some(code);
                     s.login.waiting = true;
+                    if let Err(err) = open::that(&url) {
+                        s.set_error(
+                            Error::storage(format!("Could not open your browser: {err}"))
+                                .with_action(
+                                    "Use the Open GitHub button below and enter the code shown.",
+                                ),
+                        );
+                    } else {
+                        s.set_notice(
+                            "GitHub was opened in your browser. The sign-in code was copied to your clipboard.",
+                        );
+                    }
                 }
                 Err(err) => s.set_error(err),
             }
