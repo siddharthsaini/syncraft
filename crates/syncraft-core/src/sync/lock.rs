@@ -296,7 +296,7 @@ mod tests {
         .unwrap();
         git(&seed, &["add", "-A"]).await;
         git(&seed, &["commit", "-m", "seed"]).await;
-        let remote_url = format!("file://{}", remote.display());
+        let remote_url = file_url(&remote);
         git(&seed, &["remote", "add", "origin", &remote_url]).await;
         git(&seed, &["push", "-u", "origin", "main"]).await;
         let clone_dir = dir.join("clone");
@@ -304,6 +304,14 @@ mod tests {
             .await
             .unwrap();
         (remote_url, repo)
+    }
+
+    fn file_url(path: &Path) -> String {
+        let mut text = path.to_string_lossy().replace('\\', "/");
+        if !text.starts_with('/') {
+            text.insert(0, '/');
+        }
+        format!("file://{text}")
     }
 
     fn lock(holder: &str) -> LockFile {

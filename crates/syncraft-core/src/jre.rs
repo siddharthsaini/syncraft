@@ -544,10 +544,11 @@ mod tests {
     #[test]
     fn finds_the_shortest_java_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("runtime/Contents/Home/bin/java");
+        let exe = if cfg!(windows) { "java.exe" } else { "java" };
+        let a = dir.path().join("runtime/Contents/Home/bin").join(exe);
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::write(&a, b"").unwrap();
-        let b = dir.path().join("other/bin/java");
+        let b = dir.path().join("other/bin").join(exe);
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         std::fs::write(&b, b"").unwrap();
         assert!(find_java(dir.path()).is_some());
