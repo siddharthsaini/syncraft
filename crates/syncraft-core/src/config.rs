@@ -157,10 +157,10 @@ struct GithubFile {
     client_id: Option<String>,
 }
 
-/// Public Client ID embedded by the release builder. A Client ID is not a secret; it is the
-/// public identifier of Syncraft's registered GitHub App. This is what makes "Continue with
-/// GitHub" work for end users without them editing any config.
-pub const BUNDLED_GITHUB_CLIENT_ID: Option<&str> = option_env!("SYNCRAFT_BUNDLED_GITHUB_CLIENT_ID");
+/// Public Client ID of Syncraft's registered GitHub App. A Client ID is not a secret; it is the
+/// public identifier that lets "Continue with GitHub" start the official device flow without any
+/// end-user configuration.
+pub const BUNDLED_GITHUB_CLIENT_ID: Option<&str> = Some("Iv23li5LAvR6NvPq92G3");
 
 /// Resolve the GitHub App Client ID.
 ///

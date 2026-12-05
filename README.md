@@ -45,8 +45,9 @@ copies it, and waits for authorization. GitHub still requires one GitHub App reg
 product — no client can create or use an OAuth app without a public Client ID. That registration is
 done once by whoever builds/distributes Syncraft, not by each player.
 
-Syncraft deliberately does **not** ship a GitHub client secret. You register an app once and give
-the release build its public Client ID.
+Syncraft deliberately does **not** ship a GitHub client secret. The public Client ID
+`Iv23li5LAvR6NvPq92G3` is already embedded in `config::BUNDLED_GITHUB_CLIENT_ID`, so the current
+build supports sign-in without any setup. The steps below are for replacing it with your own app.
 
 1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
 2. Under *Identifying and authorizing users*, enable **Device Flow**.
@@ -66,14 +67,11 @@ the release build its public Client ID.
 4. If the registration UI offers **Expire user authorization tokens**, prefer turning it off. If it
    is on (or GitHub forces it for newer apps), Syncraft refreshes automatically. Refresh through
    device flow does not need a client secret.
-5. Embed the **public Client ID** when building the distributable app:
-   ```sh
-   SYNCRAFT_BUNDLED_GITHUB_CLIENT_ID=Iv1.your_client_id cargo build --release -p syncraft-app
-   ```
-   End users now only click **Continue with GitHub**. For local development, the runtime
-   `SYNCRAFT_GITHUB_CLIENT_ID` environment variable or `config/app.toml` still overrides the bundled
-   value during development (copy `config/app.example.toml`).
-   A Client ID is public, never a secret; never embed a client secret.
+5. Syncraft's public Client ID is embedded in the source
+   (`config::BUNDLED_GITHUB_CLIENT_ID`), so **end users only click Continue with GitHub**. There is
+   nothing to configure at runtime. For local development, `SYNCRAFT_GITHUB_CLIENT_ID` or
+   `config/app.toml` still overrides the bundled value. A Client ID is public, never a secret; never
+   embed a client secret.
 6. On first use, install the app on the account that owns the worlds. Choose **All repositories**
    for the simplest setup. Syncraft verifies access after creating a repo and, if GitHub failed to
    auto-add it, tries to attach it to the installation; otherwise it tells you to add it manually.
@@ -82,10 +80,9 @@ the release build its public Client ID.
 > created" in code: every operation requires a `syncraft-` name **and** a `syncraft.toml` marker;
 > invitations to other repos are refused. No GitHub permission can express that invariant by itself.
 
-If neither the bundled nor development Client ID is present, this build cannot start GitHub OAuth;
-the login screen says so. All non-GitHub tests still compile and pass. There is no way to implement
-GitHub OAuth without a GitHub App Client ID; the URL scheme and browser flow cannot substitute for
-it.
+This build includes the registered Client ID, so the browser flow is available out of the box.
+There is no way to implement GitHub OAuth without a GitHub App Client ID; the URL scheme and browser
+flow cannot substitute for it.
 
 ## Build and run
 

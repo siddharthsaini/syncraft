@@ -15,6 +15,7 @@ GitHub App and two GitHub accounts; the implementation includes the documented f
 | iroh | 1.6.0 |
 | keyring | 4.2.0 |
 | GitHub API version header | `2026-03-10` |
+| GitHub App Client ID | `Iv23li5LAvR6NvPq92G3` (public, embedded) |
 | Minecraft | Mojang `version_manifest_v2.json`; tested with 1.21.4 |
 | Java | Eclipse Temurin, resolved from Adoptium API v3; tested with Temurin 21.0.13.1 |
 
@@ -47,10 +48,11 @@ implements `GithubApi::ensure_repo_access`: after creation it verifies
 `GET /repos/{owner}/{repo}`, and if that 404s it enumerates the user's installations and attaches
 the new repo before failing with an actionable message.
 
-**Live status: unverified** — no real Client ID was available. The request path and the actionable
-failure are covered by a wiremock test; the fallback also needs the GitHub App permission
-“GitHub App installation repository access” (`installation_repositories:write`), which the README
-setup lists as optional.
+**Live status: repository access is unverified** — the embedded public Client ID is accepted by
+GitHub's device-code endpoint, but no GitHub account was authorized to exercise creation. The
+request path and actionable failure are covered by a wiremock test; the fallback also needs the
+GitHub App permission “GitHub App installation repository access”
+(`installation_repositories:write`), which the README setup lists as optional.
 
 ### 2. Can an invited friend's user token push to the owner's repo without installing the app themselves?
 
@@ -93,9 +95,10 @@ runtime `SYNCRAFT_GITHUB_CLIENT_ID` (development override) → build-time
 starts device flow, opens the browser automatically, copies the user code, and waits. A Client ID is
 public; a client secret is never embedded.
 
-No real Client ID was available for this build, so the button reports that this build lacks its
-public GitHub App ID. The app cannot fabricate or register that ID without a GitHub account; this
-remains a human prerequisite for a distributable build.
+The public Client ID `Iv23li5LAvR6NvPq92G3` is now embedded in the source. A live request to
+`POST https://github.com/login/device/code` with it returned a valid `user_code` and
+`verification_uri`, proving that Device Flow is enabled for the app. Completing the flow still needs
+a human to enter that code in the browser; automated tests cannot authorize a GitHub account.
 
 ### Other GitHub discrepancies found
 
@@ -126,8 +129,9 @@ remains a human prerequisite for a distributable build.
 3. No webhook. Installable on any account.
 4. Prefer disabling **Expire user authorization tokens** if the registration UI allows it; otherwise
    Syncraft refreshes automatically.
-5. Put the **Client ID** in `SYNCRAFT_GITHUB_CLIENT_ID` or `config/app.toml`. Never add a client
-   secret; Syncraft never reads one.
+5. No runtime Client ID setup is needed: `Iv23li5LAvR6NvPq92G3` is embedded in
+   `config::BUNDLED_GITHUB_CLIENT_ID`. To use a different app, replace that constant (or set
+   `SYNCRAFT_GITHUB_CLIENT_ID` for development). Never add a client secret; Syncraft never reads one.
 
 ## Mojang and Java (plan §4.1)
 
@@ -171,8 +175,9 @@ remains a human prerequisite for a distributable build.
 - Verified with a real 1.21.4 vanilla server: reached `Done (23.964s)!`, accepted a `stop` command on
   stdin, saved all dimensions and exited `code 0, clean=true`. The fake-server tests cover crash
   classification, EULA refusal, properties and console round trips.
-- The default test suite is 68 tests, no network. The network test for 1.21.4 + Temurin 21 is
-  ignored by default and passed on 2026-12-06.
+- The default test suite is 68 passing tests, no network. The real-download test for 1.21.4 +
+  Temurin 21 and the device-code issuance test using the embedded Client ID are ignored by default;
+  both passed on 2026-12-06.
 
 ## Git sync and lock (plan §4.4)
 
@@ -243,10 +248,10 @@ Verified against the actual crate source and by running in-process tests:
 
 ## Unverified live / blockers
 
-- **No public GitHub App Client ID or account was available.** Live device-flow login, token
-  persistence in the OS keychain, real collaborator invitations, and real invite acceptance were not
-  exercised. The button/browser flow and build-time embedding are implemented and unit-tested at the
-  API level; a release builder must supply the one public Client ID. The
+- **No GitHub account authorization was available.** The public Client ID is embedded and the
+  device-code endpoint accepts it, but completing the browser authorization, token persistence in
+  the OS keychain, real collaborator invitations, and real invite acceptance still need a human.
+  The button/browser flow, token store and API paths are implemented and contract-tested. The
   repository-creation path is exercised end-to-end against wiremock (including `auto_init: true` and
   no README overwrite); the rest is covered by contract tests and the documented fallbacks.
 - **No second machine was available** for the full manual two-instance test (create → host → join

@@ -1699,15 +1699,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loads_health_without_github_configuration() {
+    async fn loads_health_with_the_bundled_github_client_id() {
         let dir = tempfile::tempdir().unwrap();
         let core = test_core(dir.path()).await;
         let health = core.health().await;
-        assert!(!health.github_configured);
+        assert!(health.github_configured);
         assert!(health.user.is_none());
         assert!(health.data_dir.exists());
-        let err = core.login().await.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Config);
+        assert_eq!(
+            crate::config::BUNDLED_GITHUB_CLIENT_ID,
+            Some("Iv23li5LAvR6NvPq92G3")
+        );
     }
 
     #[tokio::test]

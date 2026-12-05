@@ -639,6 +639,21 @@ fn _ensure_permissions(path: &std::path::Path) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "network: starts a real GitHub device flow (does not authorize it)"]
+    async fn bundled_client_id_starts_device_flow() {
+        let id = crate::config::BUNDLED_GITHUB_CLIENT_ID.expect("bundled Client ID");
+        let auth = AuthManager::new(
+            HttpClient::new().unwrap(),
+            Some(id.to_string()),
+            Arc::new(MemoryTokenStore::default()),
+        );
+        let code = auth.start_device_flow().await.unwrap();
+        assert_eq!(code.verification_uri, "https://github.com/login/device");
+        assert!(!code.user_code.is_empty());
+        assert!(!code.device_code.is_empty());
+    }
+
     #[test]
     fn token_never_appears_in_debug() {
         let secret = SecretString::new("ghu_secret");
