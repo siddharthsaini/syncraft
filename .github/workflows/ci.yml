@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libvulkan1 mesa-vulkan-drivers libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: syncraft-ci
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests (no network required)
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --workspace --release
+
+      - name: Headless UI smoke render
+        if: runner.os == 'Linux'
+        env:
+          SYNCRAFT_DATA_DIR: ${{ runner.temp }}/syncraft-data
+        run: cargo run -p syncraft-app -- --snap "${{ runner.temp }}/home.png" --scene home
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: syncraft-app-${{ runner.os }}
+          path: |
+            target/release/syncraft-app
+            target/release/syncraft-app.exe
+          if-no-files-found: error
+          retention-days: 14
