@@ -959,8 +959,7 @@ impl Core {
                 }
             }
             self.set_server_status(world, exit.status()).await;
-            let token = self.inner.auth.token().await?;
-            let repo = self.world_git(&record, Some(GitAuth::new(token)));
+            let repo = self.world_git(&record, Some(self.git_auth().await?));
             let released = lock::release(&repo, &session.lock.session).await?;
             self.emit(CoreEvent::LockChanged {
                 world: world.to_string(),
@@ -980,8 +979,7 @@ impl Core {
         if !dir.join(".git").exists() {
             return Err(Error::not_ready("There is no local clone to save."));
         }
-        let token = self.inner.auth.token().await?;
-        let repo = self.world_git(&record, Some(GitAuth::new(token)));
+        let repo = self.world_git(&record, Some(self.git_auth().await?));
         if let Some(lock) = repo.read_lock().await? {
             let session = lock.session.clone();
             lock::release(&repo, &session).await?;
@@ -1296,6 +1294,12 @@ impl Core {
         })
     }
 
+    async fn git_auth(&self) -> Result<GitAuth> {
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let token = self.inner.auth.token().await?;
+        Ok(GitAuth::new(user.login, token))
+    }
+
     async fn api(&self) -> Result<GithubApi> {
         if !self.inner.auth.configured() {
             return Err(Error::github_not_configured());
@@ -1352,11 +1356,36 @@ impl Core {
         Ok(state)
     }
 
+    async fn ensure_git_access(&self, record: &WorldRecord) -> Result<()> {
+        let api = self.api().await?;
+        let repo = api.repo(&record.repo_full_name).await.map_err(|err| {
+            Error::github(format!(
+                "Syncraft cannot access {}: {}",
+                record.repo_full_name, err.message
+            ))
+            .with_action(
+                "Install the Syncraft GitHub App on the account that owns the world and include this repository (All repositories is easiest).",
+            )
+        })?;
+        if let Some(permissions) = repo.permissions
+            && !permissions.push
+        {
+            return Err(Error::auth(
+                "The Syncraft GitHub App can see this repository but does not have Contents: read and write.",
+            )
+            .with_action(
+                "Open the Syncraft GitHub App settings, set Repository permissions → Contents to Read and write, then approve the updated permissions.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn ensure_clone(&self, record: &WorldRecord) -> Result<WorldGit> {
+        self.ensure_git_access(record).await?;
         let dir = self.world_dir(record)?;
+        let auth = self.git_auth().await?;
         if dir.join(".git").exists() {
-            let repo = self.world_git(record, None);
-            return Ok(repo);
+            return Ok(self.world_git(record, Some(auth)));
         }
         self.emit_progress(
             Some(&record.repo_name),
@@ -1364,8 +1393,6 @@ impl Core {
             None,
             None,
         );
-        let token = self.inner.auth.token().await?;
-        let auth = GitAuth::new(token);
         let url = format!("https://github.com/{}.git", record.repo_full_name);
         let repo = WorldGit::clone(self.inner.git.clone(), &url, &dir, Some(auth)).await?;
         self.emit_progress(Some(&record.repo_name), "World cloned", Some(1.0), None);

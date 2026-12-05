@@ -40,6 +40,18 @@ pub struct RepoInfo {
     pub default_branch: Option<String>,
     #[serde(default)]
     pub html_url: Option<String>,
+    #[serde(default)]
+    pub permissions: Option<RepoPermissions>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct RepoPermissions {
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub push: bool,
+    #[serde(default)]
+    pub pull: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -742,6 +754,7 @@ mod access_tests {
             },
             default_branch: Some("main".into()),
             html_url: None,
+            permissions: None,
         };
         let err = api.ensure_repo_access(&repo).await.unwrap_err();
         assert!(err.action.unwrap_or_default().contains("installation"));

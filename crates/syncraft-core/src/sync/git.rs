@@ -84,6 +84,7 @@ impl GitBackend for SystemGit {
 /// Authentication for one GitHub repo. `Debug` never prints the token.
 #[derive(Clone)]
 pub struct GitAuth {
+    username: String,
     token: SecretString,
 }
 
@@ -94,13 +95,22 @@ impl std::fmt::Debug for GitAuth {
 }
 
 impl GitAuth {
-    pub fn new(token: SecretString) -> Self {
-        Self { token }
+    /// Git over HTTPS uses the user's GitHub login as the basic-auth username and the GitHub App
+    /// user token as the password. `x-access-token` is for installation tokens and some GitHub
+    /// versions reject it for `ghu_` user tokens.
+    pub fn new(username: impl Into<String>, token: SecretString) -> Self {
+        Self {
+            username: username.into(),
+            token,
+        }
     }
 
     fn env(&self) -> Vec<(String, String)> {
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("x-access-token:{}", self.token.expose()));
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            self.username,
+            self.token.expose()
+        ));
         vec![
             ("GIT_CONFIG_COUNT".into(), "1".into()),
             (
@@ -409,10 +419,12 @@ fn git_failure(action: &str, output: &GitOutput) -> Error {
     let summary = sanitize_git_message(summary);
     let mut err = Error::git(format!("Could not {action}: {summary}"));
     if summary.contains("Authentication failed") || summary.contains("could not read Username") {
-        err = Error::auth(
-            "GitHub rejected Git authentication. Sign in again so Syncraft can refresh its token.",
-        )
-        .with_action("Sign out, then sign in with GitHub.");
+        err = Error::auth(format!(
+            "GitHub rejected Git authentication: {summary}"
+        ))
+        .with_action(
+            "Check that the Syncraft GitHub App is installed on the repository's account with Contents: read and write. If it is, sign out and back in so Syncraft gets a fresh token.",
+        );
     } else if summary.contains("not a git repository") {
         err = Error::git("This folder is not a Git repository.")
             .with_action("Delete the local copy and retry.");
@@ -457,4 +469,28 @@ pub fn system_git_available() -> Result<String> {
 #[allow(dead_code)]
 fn _is_git_error(kind: ErrorKind) -> bool {
     kind == ErrorKind::Git
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use base64::Engine;
+
+    use super::*;
+
+    #[test]
+    fn basic_auth_uses_the_github_login_not_x_access_token() {
+        let auth = GitAuth::new("alice", SecretString::new("ghu_example"));
+        let env = auth.env();
+        let value = env
+            .iter()
+            .find(|(key, _)| key == "GIT_CONFIG_VALUE_0")
+            .map(|(_, value)| value)
+            .unwrap();
+        let encoded = value.strip_prefix("AUTHORIZATION: basic ").unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(decoded, b"alice:ghu_example");
+        assert!(!format!("{auth:?}").contains("ghu_"));
+    }
 }

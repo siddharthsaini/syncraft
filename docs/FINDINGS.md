@@ -175,7 +175,7 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
 - Verified with a real 1.21.4 vanilla server: reached `Done (23.964s)!`, accepted a `stop` command on
   stdin, saved all dimensions and exited `code 0, clean=true`. The fake-server tests cover crash
   classification, EULA refusal, properties and console round trips.
-- The default test suite is 68 passing tests, no network. The real-download test for 1.21.4 +
+- The default test suite is 69 passing tests, no network. The real-download test for 1.21.4 +
   Temurin 21 and the device-code issuance test using the embedded Client ID are ignored by default;
   both passed on 2026-12-06.
 
@@ -183,7 +183,10 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
 
 - Git is behind `GitBackend`; the default implementation shells out to `git`. Authentication is
   passed as an ephemeral `http.extraheader` environment entry, never in the remote URL, `.git/config`
-  or log line.
+  or log line. The Basic-auth username is the signed-in GitHub login, not `x-access-token`; the
+  latter is for installation tokens and some GitHub versions reject it for `ghu_` user tokens.
+  Before cloning, Syncraft verifies the App can see the repo and that `permissions.push` is true,
+  producing an install/Contents-permission message instead of a misleading re-login prompt.
 - Every clone sets `core.autocrlf=false`; repos carry `.gitattributes` with `* binary`. The CRLF
   test confirms bytes survive a clone.
 - Lock acquisition: clean worktree → fetch → `--ff-only` → check existing lock → write lock →
