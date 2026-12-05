@@ -1,0 +1,219 @@
+# Syncraft
+
+**Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
+
+Syncraft is a cross-platform Rust desktop app (Rune UI) that creates a private GitHub repository per
+world, downloads the official vanilla Minecraft server and a matching Temurin JRE, takes a Git-backed
+host lock, and bridges players through iroh peer-to-peer QUIC. The Minecraft server itself binds only
+to `127.0.0.1`; nobody exposes a public port.
+
+![Syncraft worlds](docs/screens/home.png)
+
+## What works
+
+- Mojang version picker (releases by default, snapshots toggle), cached and offline-aware.
+- Official server jar download with SHA-1 verification + Temurin JRE from Adoptium with SHA-256
+  verification, safe archive extraction and atomic install.
+- Vanilla server supervisor: EULA gate, enforced localhost/online-mode/whitelist properties,
+  Mojang UUID whitelist, live console, graceful stop, crash classification, Windows process-tree kill.
+- GitHub App device-flow login with OS keychain storage (private `0600` fallback with a warning),
+  expiring-token refresh without a client secret, private repo creation, collaborators, invitations,
+  and Contents-API-based join mode.
+- Git sync with a host lock acquired by a successful push, never force-pushing, stale-lock takeover,
+  line-ending protection, and 50 MB warnings / 100 MB hard blocks.
+- iroh bridge: members-only ALPN gate, host-side TCP forwarding, localhost client listener with port
+  fallback, reconnect after host restart.
+- Rune UI for login, worlds, new world, Play/Console/Members/Settings tabs, invitations and global
+  settings; every screen has a deterministic headless snapshot.
+- No telemetry, no webview, no Electron, no client secret in the binary.
+
+## Requirements
+
+- Rust 1.100+ stable (CI pins 1.100.0).
+- **Git** on `PATH`. Syncraft checks at startup and offers an install link if it is missing.
+- A GitHub account and a human-registered **GitHub App** (see below) to use the sync features.
+- Linux build dependencies: `libxkbcommon-dev`, `libwayland-dev`, `libxkbcommon-x11-0`,
+  `libx11-dev`, `libxcursor-dev`, `libxi-dev`, `libxrandr-dev`, `libxinerama-dev`,
+  `libvulkan1`, `mesa-vulkan-drivers`, `libasound2-dev`, `pkg-config`.
+  macOS and Windows need no extra system development packages beyond Rust and Git.
+
+## GitHub App setup (human step)
+
+Syncraft deliberately does **not** ship a GitHub client secret. You register an app once and give
+Syncraft its public Client ID.
+
+1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
+2. Under *Identifying and authorizing users*, enable **Device Flow**.
+3. Under *Repository permissions*, set:
+
+   | Permission | Access | Why |
+   |---|---|---|
+   | Contents | Read and write | Clone/push worlds; read/write `syncraft.toml`, `host.lock.json` |
+   | Metadata | Read | Mandatory for all GitHub Apps |
+   | Administration | Read and write | Add/remove collaborators and list invitations |
+   | Repository creation | Write | Create `syncraft-<slug>` private repos |
+   | GitHub App installation repository access (`installation_repositories`) | Write | Optional fallback: attach a newly created repo to a "selected repositories" installation |
+
+   No webhook subscriptions are needed. Installable on any account. The installation-repository
+   permission is only needed for Syncraft's automatic fallback when GitHub does not add a newly
+   created repo to a restrictive installation; "All repositories" avoids that case.
+4. If the registration UI offers **Expire user authorization tokens**, prefer turning it off. If it
+   is on (or GitHub forces it for newer apps), Syncraft refreshes automatically. Refresh through
+   device flow does not need a client secret.
+5. Put the **Client ID** in one of these places, then restart Syncraft:
+   ```sh
+   export SYNCRAFT_GITHUB_CLIENT_ID=Iv1.your_client_id
+   ```
+   ```toml
+   # config/app.toml  (copy from config/app.example.toml)
+   [github]
+   client_id = "Iv1.your_client_id"
+   ```
+6. On first use, install the app on the account that owns the worlds. Choose **All repositories**
+   for the simplest setup. Syncraft verifies access after creating a repo and, if GitHub failed to
+   auto-add it, tries to attach it to the installation; otherwise it tells you to add it manually.
+
+> The app can technically see every repo in its installation. Syncraft enforces "only repos it
+> created" in code: every operation requires a `syncraft-` name **and** a `syncraft.toml` marker;
+> invitations to other repos are refused. No GitHub permission can express that invariant by itself.
+
+If `SYNCRAFT_GITHUB_CLIENT_ID` is missing, login shows **GitHub not configured** and all non-GitHub
+tests still compile and pass.
+
+## Build and run
+
+```sh
+# macOS / Linux / Windows
+cargo run -p syncraft-app --release
+
+# development
+cargo run -p syncraft-app
+```
+
+Data lives in the platform data directory (`~/Library/Application Support/syncraft` on macOS,
+`$XDG_DATA_HOME/syncraft` on Linux, `%APPDATA%\syncraft` on Windows). Override it for portable use:
+
+```sh
+SYNCRAFT_DATA_DIR=/tmp/syncraft-data cargo run -p syncraft-app
+```
+
+## Tests and acceptance checks
+
+No network is required for the default suite:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Network-only tests are explicitly ignored:
+
+```sh
+# downloads the real 1.21.4 server jar + Temurin JRE (~100 MB) and runs java -version
+cargo test -p syncraft-core --test network -- --ignored --nocapture
+```
+
+Headless UI renders (also used for the images in this README):
+
+```sh
+scripts/render-screens.sh
+```
+
+Real vanilla server smoke test (downloads the jar/JRE if not cached, starts the server, sends `stop`):
+
+```sh
+cargo run -p syncraft-core --example run_server -- 1.21.4 --accept-eula --player YourMCName
+```
+
+Local Git/lock tests use bare repositories and need no GitHub account. iroh tests use two in-process
+endpoints and explicit direct addresses, so they need no relay or DNS.
+
+The CI matrix in `.github/workflows/ci.yml` runs fmt, clippy, tests and a release build on Ubuntu,
+macOS and Windows, renders a headless screen on Linux, and uploads release binaries as artifacts.
+
+## How a session works
+
+1. **Create** — choose a name/version/RAM. Syncraft downloads the official jar and JRE, creates a
+   private `syncraft-<slug>` repo, and commits `syncraft.toml`, `.gitattributes` (`* binary`), and
+   `.gitignore`.
+2. **Invite** — add a GitHub username and Minecraft name. Syncraft adds the friend as a push
+   collaborator and writes their member entry. A friend accepts in Syncraft (or in the browser if
+   GitHub refuses the API acceptance), then sets their Minecraft name and iroh id.
+3. **Host** — Syncraft clones on first host, fetches, fast-forwards, refuses dirty/diverged copies,
+   writes `host.lock.json`, commits and pushes it. A successful push is the lock. It reloads
+   `syncraft.toml` after the fetch, generates the whitelist, starts the server, and starts the iroh
+   listener. Member/name edits are blocked while a lock exists so they cannot race the host's final
+   save push.
+4. **Join** — join mode reads `syncraft.toml` and `host.lock.json` through the GitHub Contents API
+   (no world clone). It starts a local listener; enter `localhost:<port>` in Minecraft. The client
+   dials the host's iroh id; the host accepts only member ids.
+5. **Stop** — the server stops gracefully, the world is flushed, Syncraft makes one commit containing
+   the world and lock removal, and pushes. A rejected push is never force-pushed; local state is kept
+   for a retry.
+
+Stale locks are shown with holder and age. After the configured threshold (12 h default), **Force
+take over** is offered; the button requires a second confirmation and warns that the stale host's
+unpushed progress may be lost. Syncraft never offers force while the lock is fresh.
+
+Deleting a local copy stops hosting first and refuses if the clone is dirty or has unpushed commits,
+so a failed release cannot lose the only copy of a save. Quitting the app attempts a graceful
+stop/save/push before exiting.
+
+## Repository layout
+
+```
+syncraft/
+  crates/syncraft-core/   # all logic; no Rune/UI dependency
+    src/mojang.rs jre.rs server/ github/ sync/ members.rs net/
+    examples/run_server.rs
+    tests/network.rs
+  crates/syncraft-app/    # thin Rune UI: main.rs, state.rs, view.rs
+  docs/FINDINGS.md        # verified API facts, deviations, acceptance evidence
+  docs/screens/           # deterministic headless renders
+  config/app.example.toml
+  .github/workflows/ci.yml
+```
+
+## Data layout
+
+```
+<data>/syncraft/
+  config.toml              # device name, ports, RAM, MOTD, force-takeover threshold
+  cache/manifest.json      # offline Mojang manifest
+  cache/versions/          # per-version JSON
+  cache/jars/<version>.jar
+  cache/jre/<major>/       # shared Temurin JRE
+  cache/usercache.json     # Minecraft name -> UUID
+  worlds/<repo-name>/      # clone + server working directory
+  logs/<world>.log
+  iroh.key                 # 0600 device identity
+  secrets.json             # 0600 token fallback only if keychain unavailable
+```
+
+A world repo contains `.gitattributes`, `.gitignore`, `syncraft.toml`, `host.lock.json` only while
+hosting, generated server settings/whitelist, and `world/`. `eula.txt`, jars, logs, caches and
+`session.lock` are gitignored.
+
+## Security notes
+
+- The Minecraft server binds to `127.0.0.1`; the only remote path is the authenticated iroh bridge.
+- GitHub tokens stay in the OS keychain. The fallback is a `0600` file with a visible warning.
+- Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
+- Git authentication is an ephemeral `http.extraheader` environment entry for one command.
+- No telemetry, no hosted backend, no webview, no client secret.
+
+## Status and limitations
+
+The implementation covers milestones M0–M8. **Live GitHub behaviour has not been exercised without a
+human-registered GitHub App**; it is covered by wiremock contract tests plus documented browser
+fallbacks. The full two-machine invite/host/join GitHub+iroh run still needs that human spike. See
+[`docs/FINDINGS.md`](docs/FINDINGS.md) for the complete unverified-live list.
+
+Out of scope for v1: Bedrock, Paper/Fabric/Forge, mods, installers, auto-update, hosted backend,
+JRE sandboxing, telemetry, history squashing, heartbeat stale-lock detection, mid-session snapshots,
+bundled Git.
+
+## License
+
+GPL-3.0-only.

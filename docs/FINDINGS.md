@@ -1,0 +1,254 @@
+# Syncraft findings and deviations
+
+This is the verification log required by the build plan. Dates are 2026-12-06. Facts marked
+**verified** were checked against current official documentation or exercised by code in this
+repository. Facts marked **unverified live** could not be exercised without a human-registered
+GitHub App and two GitHub accounts; the implementation includes the documented fallback.
+
+## Pinned versions and environment
+
+| Thing | Pin / observation |
+|---|---|
+| Rust | 1.100.0 stable (CI pin; no local rustup override) |
+| Rune | `github.com/anomalyco/rune` rev `b07a38725d17af9ca1fb7851429f1864c97af91d` (the `dev` branch tip inspected on 2026-12-06) |
+| Rune patches | All nine `[patch.crates-io]` entries from Rune's root manifest are copied at the same rev: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita`, `parley_engine`, `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix` |
+| iroh | 1.6.0 |
+| keyring | 4.2.0 |
+| GitHub API version header | `2026-03-10` |
+| Minecraft | Mojang `version_manifest_v2.json`; tested with 1.21.4 |
+| Java | Eclipse Temurin, resolved from Adoptium API v3; tested with Temurin 21.0.13.1 |
+
+Rune's README is correct that patches are not inherited from a git dependency. Copying the
+nine entries into the workspace root works. `cargo check`, headless render, tests and clippy
+all pass with the pin.
+
+## GitHub App spike (plan §2)
+
+Sources: [GitHub App user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app),
+[GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps),
+[device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app),
+[repository creation changelog, 2026-10-13](https://github.blog/changelog/2026-10-13-github-app-improvements-for-least-privilege-and-management/),
+[collaborators](https://docs.github.com/en/rest/collaborators/collaborators),
+[repository invitations](https://docs.github.com/en/rest/collaborators/invitations).
+
+### 1. Can a GitHub App user token create a repo in the user's personal account, and does it automatically get access?
+
+**Expected yes, with a workaround for an installation edge case.** `POST /user/repos` accepts a
+GitHub App user access token. The minimal permission is `repository_creation:write` (available since
+2026-10-13); it does **not** replace `administration:write` for collaborator management. GitHub
+documents that a repository the app creates is automatically added to the app's installation.
+
+A community report (GitHub discussion #210736) says an app installed with **Only select
+repositories** can fail to see a repo it just created with `repository_creation:write`. The public
+API has a documented mitigation: `PUT
+/user/installations/{installation_id}/repositories/{repository_id}`, gated by the
+`installation_repositories:write` (GitHub App installation repository access) permission. Syncraft
+implements `GithubApi::ensure_repo_access`: after creation it verifies
+`GET /repos/{owner}/{repo}`, and if that 404s it enumerates the user's installations and attaches
+the new repo before failing with an actionable message.
+
+**Live status: unverified** — no real Client ID was available. The request path and the actionable
+failure are covered by a wiremock test; the fallback also needs the GitHub App permission
+“GitHub App installation repository access” (`installation_repositories:write`), which the README
+setup lists as optional.
+
+### 2. Can an invited friend's user token push to the owner's repo without installing the app themselves?
+
+**Yes, provided the app is installed on the owner's account and the friend has accepted the
+invitation.** A user access token can only reach the intersection of (a) what the user can access and
+(b) what the app installation can access. The friend authorizes the app with device flow; they do
+not need to install it. The owner's installation must include the world repository (Syncraft-created
+repos are documented as automatically included; see the fallback above). Removal of the collaborator
+also cancels outstanding invitations, per GitHub's docs.
+
+**Live status: unverified** — this needs a real owner installation and a second GitHub account.
+The implementation uses the friend's own `ghu_` token for all API and Git operations, so commits are
+attributed to the friend, not to the app bot.
+
+### 3. Can a friend accept a repo invitation through the API with an app token?
+
+**Unverified and likely not supported.** `PATCH /user/repository_invitations/{id}` is documented as
+accepting user access tokens only, never installation tokens. Before the invite is accepted the
+token's user/app permission intersection may be empty, so the call can return 403/404. Syncraft
+calls the endpoint first; on 401/403/404 it opens
+`https://github.com/<owner>/<repo>/invitations` in the browser and shows an **I accepted** button
+that retries the import through the Contents API. No broad-scope token is used as a fallback.
+
+### 4. Does installation require selecting at least one repo?
+
+**Yes in the setup UI when repository permissions are requested**; "All repositories" is also
+available. The app can be installed on any account. Syncraft's first-run instructions ask the owner
+to install with **All repositories** (recommended) or explicitly include every Syncraft repo.
+Installation is per account, not per app user. If the owner creates a repo with "Only select
+repositories", `ensure_repo_access` attempts to add it; if GitHub refuses, the UI tells the owner to
+open the installation and add it.
+
+### Other GitHub discrepancies found
+
+- **Token expiry can only be disabled at registration time.** The "Expire user authorization tokens"
+  checkbox is one-way to opt in after creation. Starting **2027-01-05** newly registered GitHub Apps
+  cannot disable expiry. Syncraft therefore stores both access and refresh tokens. Device-flow
+  refresh does **not** require the client secret ("Required unless the user access token was
+  generated using the device flow"), which is the only viable desktop design.
+- **`repository_creation:write` is real** (shipped 2026-10-13) but collaborator add/remove and
+  invitation listing still require `administration:read/write`. Both permissions are required for
+  Syncraft's feature set, which still matches the plan's permission list.
+- **No permission can enforce "only repos Syncraft created".** It is an application invariant.
+  Every operation is preceded by the `syncraft-` name check plus `syncraft.toml` marker; join and
+  invite flows refuse non-Syncraft repos.
+- **`auto_init` must be true** for a new empty repo to have a default branch before using the
+  Contents API. Syncraft creates with `auto_init: true` and writes only `syncraft.toml`,
+  `.gitattributes` and `.gitignore`; it does not overwrite GitHub's generated README.
+- **Invitation listing** is `GET /user/repository_invitations`; accepting is
+  `PATCH /user/repository_invitations/{id}`; declining is `DELETE /user/repository_invitations/{id}`.
+- **Authorization is not installation.** A friend authorizing the app does not install it on their
+  own account, and does not grant access to other repos.
+
+### GitHub setup that the human must do
+
+1. Register a GitHub App. Enable **Device Flow** under *Identifying and authorizing users*.
+2. Repository permissions: **Contents: read and write**, **Metadata: read**, **Administration: read
+   and write**, **Repository creation: write**.
+3. No webhook. Installable on any account.
+4. Prefer disabling **Expire user authorization tokens** if the registration UI allows it; otherwise
+   Syncraft refreshes automatically.
+5. Put the **Client ID** in `SYNCRAFT_GITHUB_CLIENT_ID` or `config/app.toml`. Never add a client
+   secret; Syncraft never reads one.
+
+## Mojang and Java (plan §4.1)
+
+- Verified manifest endpoint: `https://piston-meta.mojang.com/mc/game/version_manifest_v2.json`.
+  Releases are filtered by `type == "release"`; snapshots are opt-in. The manifest and per-version
+  JSON are cached and used offline.
+- Version JSON fields used: `downloads.server.url`, `downloads.server.sha1`, `downloads.server.size`,
+  `javaVersion.majorVersion`. Missing `javaVersion` maps to Java 8.
+- Verified Adoptium endpoint:
+  `https://api.adoptium.net/v3/assets/latest/{feature}/hotspot?architecture={arch}&image_type=jre&os={os}&vendor=eclipse`.
+  Response has `binary.package.link`, `.checksum` (SHA-256), `.name`, `.size`. Windows package is a
+  zip; Linux/macOS are `.tar.gz`.
+- Temurin does **not** publish Java 8 JRE for macOS ARM64. The resolver tries the requested major
+  first, then maps to the nearest available candidate (8, 11, 17, 21, 25), preferring a newer major:
+  16→17, 19→21, and macOS ARM64 Java 8→11. This is recorded here because it is a real deviation from
+  "download Java 8".
+- Archive extraction rejects absolute paths, `..`, all tar symbolic links (Temurin archives do not
+  need them), and device/FIFO entries. Downloads go to a staging directory and are atomically
+  renamed. SHA-256 is verified before extraction; the server jar uses SHA-1.
+- A previously installed JRE is reused before any Adoptium request, so a cached world can start
+  offline.
+- Verified by `cargo test -p syncraft-core --test network -- --ignored`: downloaded 1.21.4 server jar
+  and Temurin 21.0.13.1, verified checksums, and ran `java -version`. That test is network-only and
+  ignored by default.
+
+## Server supervision (plan §4.2)
+
+- Before each start, `server.properties` is rewritten to enforce `server-ip=127.0.0.1`,
+  `server-port=<port>`, `online-mode=true`, `white-list=true`, `enforce-whitelist=true`, preserving
+  unrelated settings and comments.
+- `eula.txt` is never committed (it is in `.gitignore`) and is only written by an explicit Accept
+  action. The link is `https://aka.ms/MinecraftEULA`.
+- Whitelist entries are resolved through
+  `https://api.mojang.com/users/profiles/minecraft/<name>` and cached in
+  `<data>/cache/usercache.json`; UUIDs are formatted with dashes. Unknown names produce an actionable
+  error; members with no Minecraft name are skipped, but an all-empty whitelist is refused.
+- A clean process exit is code 0. Non-zero exits and exits before the user asked to stop are
+  classified as crashes. Windows timeout kill uses `taskkill /PID <pid> /T /F`; Unix children are put
+  in their own process group. Java is spawned with `kill_on_drop`, and the app's quit hook stops
+  servers, commits the world, pushes and releases locks before exit (90 s cap).
+- Verified with a real 1.21.4 vanilla server: reached `Done (23.964s)!`, accepted a `stop` command on
+  stdin, saved all dimensions and exited `code 0, clean=true`. The fake-server tests cover crash
+  classification, EULA refusal, properties and console round trips.
+- The default test suite is 68 tests, no network. The network test for 1.21.4 + Temurin 21 is
+  ignored by default and passed on 2026-12-06.
+
+## Git sync and lock (plan §4.4)
+
+- Git is behind `GitBackend`; the default implementation shells out to `git`. Authentication is
+  passed as an ephemeral `http.extraheader` environment entry, never in the remote URL, `.git/config`
+  or log line.
+- Every clone sets `core.autocrlf=false`; repos carry `.gitattributes` with `* binary`. The CRLF
+  test confirms bytes survive a clone.
+- Lock acquisition: clean worktree → fetch → `--ff-only` → check existing lock → write lock →
+  commit only the lock → push. Push success is acquisition. On a rejected push, local state is reset
+  to the pre-attempt HEAD, fetched again and reported as a lost race.
+- Release: stop server → remove lock → `git add -A` → one commit → push. On a non-fast-forward push,
+  the commit is kept locally and the error tells the user to retry; force-push is never used.
+- Member metadata writes (`syncraft.toml`) are refused while a remote `host.lock.json` exists.
+  Otherwise a friend accepting/setting their name during a session would advance the remote branch
+  and make the host's final save push unrecoverable. The UI action tells the user to stop hosting
+  first. This is a deliberate v1 serialization rule.
+- Deleting a local copy first stops hosting when needed, then refuses if the clone is dirty or has
+  unpushed commits. It cannot discard the only copy of a failed release.
+- Member edits during hosting are blocked; running whitelist and iroh allowed-id sets are therefore
+  consistent for the session. Changing membership requires stopping and starting the host.
+- Stale locks are reported with holder and age; force takeover is exposed only after the configured
+  threshold (default 12 h) and documents that the stale host's unpushed progress can be lost.
+- Files larger than 100 MB block the push; files above 50 MB produce a warning. Local bare-repo
+  tests cover the normal cycle, a second host losing cleanly, stale takeover, rejected push state,
+  CRLF and the size guard.
+
+## iroh 1.6.0 (plan §4.6)
+
+Verified against the actual crate source and by running in-process tests:
+
+- `SecretKey::generate()`, `.to_bytes() -> [u8;32]`, `SecretKey::from_bytes(&[u8;32])`, `.public()`
+  and `.id()` are the identity APIs. iroh has no key persistence; Syncraft writes the 32 bytes to
+  `<data>/iroh.key` with `0600` permissions.
+- `Endpoint::builder(presets::N0).secret_key(sk).alpns(vec![b"syncraft/mc/1".to_vec()]).bind()` is the
+  production endpoint. `presets::Minimal` plus explicit direct addresses is used by tests; it needs no
+  relay or DNS.
+- `endpoint.accept().await` yields `Incoming`; `incoming.accept()?.await` completes the handshake, and
+  `conn.remote_id()` is the authenticated endpoint id. Non-members are closed immediately.
+- Bi-streams are lazy: `open_bi()` alone does not wake `accept_bi()`; the client must send bytes.
+  Syncraft bridges with two tasks and correctly maps QUIC FIN to a TCP write shutdown and TCP EOF to
+  `finish()`. Connections are kept alive until both directions finish.
+- `endpoint.connect(id, alpn)` works only if address lookup can resolve the id. Production uses the
+  id stored in `host.lock.json` and relies on n0's default DNS/relay publication; this is the main
+  network risk for offline or very new endpoints. Tests use a direct `EndpointAddr` so they need no
+  external network.
+- Tests in `net::bridge_tests` cover: end-to-end TCP echo through two endpoints, a non-member id
+  being rejected with no echo, and reconnect after the host restarts.
+
+## Rune UI (plan §6, §7 M7)
+
+- Rune builds from the pinned `dev` rev and renders headlessly (`--snap`). The UI uses `rune-kit`
+  components (`Select`, `TextInput`, `Button`, `Progress`, `SegmentedControl`, `Callout`, `Switch`,
+  `Badge`) rather than hand-building every primitive. This is an intentional deviation: the plan
+  allowed building minimal missing components, but Rune's own `rune-kit` contains them at this rev.
+- The Rune layer is thin. `syncraft-app/src/state.rs` owns screen state, spawns core futures on a
+  Tokio runtime, and applies `CoreEvent`s through `AppHandle::update`. All decisions and I/O live in
+  `syncraft-core`. Quitting the app runs a 90-second graceful shutdown that stops servers, saves,
+  pushes and releases locks before the process exits.
+- Every screen has a deterministic scene and a rendered PNG in `docs/screens/`: login, offline,
+  home, new world, world Play, Console, Members, Settings, invitations, global settings, and an
+  error state. Reproduce with `scripts/render-screens.sh`.
+- The app stores its data via `directories` under `<data>/syncraft`; `SYNCRAFT_DATA_DIR` overrides
+  the location for portable/test use. Quitting runs a synchronous graceful shutdown (`on_quit`) that
+  stops hosting and releases locks before the process exits; a 90-second cap prevents an indefinite
+  hang.
+
+## Unverified live / blockers
+
+- **No GitHub Client ID or account was available.** Live device-flow login, token persistence in the
+  OS keychain, real repository creation, real collaborator invitations, and real invite acceptance
+  were not exercised. They are covered by wiremock contract tests and the documented fallbacks.
+- **No second machine was available** for the full manual two-instance test (create → host → join
+  through iroh → stop → push → second host). The in-process iroh tests and local bare-repo tests
+  cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
+- **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
+  on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
+- The app was not release-built/notarized. `cargo build --release` is part of CI.
+
+## Security invariants
+
+- No tokens or client secrets are logged. `SecretString`, `GitAuth` and `AuthManager` have redacted
+  `Debug` implementations; Git failure text is scrubbed of `ghu_`, `ghs_`, `ghp_` and
+  `github_pat_` prefixes. Device-flow refresh is single-flight because refresh tokens rotate and
+  are single-use.
+- Sensitive files (`secrets.json`, `iroh.key`) are created with mode `0600` from the first write on
+  Unix, not chmodded after a window-readable rename.
+- Git authentication is ephemeral environment configuration, not a URL or `.git/config` value.
+- Only repos named `syncraft-*` that contain `syncraft.toml` are created or mutated; all other
+  invitations are refused.
+- `server-ip=127.0.0.1` and `online-mode=true` force all remote play through the iroh bridge.
+- `eula.txt`, logs, caches and jars are gitignored.
+- Tokens fall back to a `0600` file only when the OS keychain is unavailable, with a visible warning.
