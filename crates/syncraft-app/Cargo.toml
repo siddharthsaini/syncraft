@@ -1,0 +1,17 @@
+[package]
+name = "syncraft-app"
+description = "Syncraft desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+open.workspace = true
+rune = { workspace = true, default-features = true }
+rune-kit.workspace = true
+syncraft-core = { path = "../syncraft-core" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

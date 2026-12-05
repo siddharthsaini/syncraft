@@ -1,0 +1,202 @@
+//! Per-device configuration and the optional GitHub App configuration file.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::fsutil::atomic_write;
+use crate::paths::DataPaths;
+
+pub const CONFIG_SCHEMA: u32 = 1;
+pub const DEFAULT_SERVER_PORT: u16 = 25565;
+pub const DEFAULT_BRIDGE_PORT: u16 = 25565;
+pub const DEFAULT_RAM_MB: u32 = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldPrefs {
+    #[serde(default = "default_ram")]
+    pub ram_mb: u32,
+    #[serde(default = "default_server_port")]
+    pub server_port: u16,
+    #[serde(default)]
+    pub bridge_port: Option<u16>,
+    #[serde(default)]
+    pub motd: Option<String>,
+}
+
+fn default_ram() -> u32 {
+    DEFAULT_RAM_MB
+}
+fn default_server_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
+impl Default for WorldPrefs {
+    fn default() -> Self {
+        Self {
+            ram_mb: DEFAULT_RAM_MB,
+            server_port: DEFAULT_SERVER_PORT,
+            bridge_port: None,
+            motd: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceConfig {
+    #[serde(default = "config_schema")]
+    pub schema: u32,
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
+    #[serde(default = "default_ram")]
+    pub default_ram_mb: u32,
+    #[serde(default = "default_takeover_hours")]
+    pub force_takeover_hours: u32,
+    #[serde(default)]
+    pub include_snapshots: bool,
+    #[serde(default)]
+    pub worlds: BTreeMap<String, WorldPrefs>,
+}
+
+fn config_schema() -> u32 {
+    CONFIG_SCHEMA
+}
+fn default_takeover_hours() -> u32 {
+    12
+}
+fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().trim_end_matches(".local").to_string())
+        .unwrap_or_else(|| "My device".to_string())
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            schema: CONFIG_SCHEMA,
+            device_name: default_device_name(),
+            default_ram_mb: DEFAULT_RAM_MB,
+            force_takeover_hours: default_takeover_hours(),
+            include_snapshots: false,
+            worlds: BTreeMap::new(),
+        }
+    }
+}
+
+impl DeviceConfig {
+    pub fn load(paths: &DataPaths) -> Result<Self> {
+        let path = paths.config_file();
+        if !path.exists() {
+            let config = Self::default();
+            config.save(paths)?;
+            return Ok(config);
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| Error::config(format!("Could not read {}: {e}", path.display())))?;
+        let mut config: Self = toml::from_str(&text)?;
+        if config.schema > CONFIG_SCHEMA {
+            return Err(Error::config(format!(
+                "This config was written by a newer Syncraft (schema {}). Update Syncraft to open it.",
+                config.schema
+            )));
+        }
+        if config.schema == 0 {
+            config.schema = CONFIG_SCHEMA;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn save(&self, paths: &DataPaths) -> Result<()> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self)?;
+        atomic_write(&paths.config_file(), text.as_bytes())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.device_name.trim().is_empty() {
+            return Err(Error::config("Device name cannot be empty."));
+        }
+        if self.default_ram_mb < 512 {
+            return Err(Error::config("RAM must be at least 512 MB."));
+        }
+        for (id, prefs) in &self.worlds {
+            if prefs.ram_mb < 512 {
+                return Err(Error::config(format!(
+                    "World {id}: RAM must be at least 512 MB."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prefs(&self, world: &str) -> WorldPrefs {
+        self.worlds.get(world).cloned().unwrap_or(WorldPrefs {
+            ram_mb: self.default_ram_mb,
+            ..WorldPrefs::default()
+        })
+    }
+
+    pub fn set_prefs(&mut self, world: &str, prefs: WorldPrefs) {
+        self.worlds.insert(world.to_string(), prefs);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct AppFile {
+    github: Option<GithubFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GithubFile {
+    client_id: Option<String>,
+}
+
+/// Resolve the GitHub App Client ID. A Client ID is not a secret, but it is deployment
+/// configuration, so it lives outside the binary.
+pub fn github_client_id(paths: &DataPaths) -> Option<String> {
+    if let Ok(value) = std::env::var("SYNCRAFT_GITHUB_CLIENT_ID") {
+        let trimmed = value.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    for candidate in app_config_candidates(paths) {
+        if let Some(id) = read_client_id(&candidate) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn app_config_candidates(paths: &DataPaths) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("SYNCRAFT_APP_CONFIG") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("config").join("app.toml"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("config").join("app.toml"));
+        candidates.push(dir.join("app.toml"));
+    }
+    candidates.push(paths.app_config_file());
+    candidates
+}
+
+fn read_client_id(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let app: AppFile = toml::from_str(&text).ok()?;
+    app.github
+        .and_then(|g| g.client_id)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}

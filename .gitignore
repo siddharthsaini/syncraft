@@ -1,3 +1,7 @@
 target/
 .DS_Store
 .cargo-home/
+.syncraft-data/
+.run-server-data/
+config/app.toml
+run-server-data/

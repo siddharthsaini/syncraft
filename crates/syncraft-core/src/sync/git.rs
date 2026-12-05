@@ -1,0 +1,460 @@
+//! Shelling out to the system `git` behind a small trait.
+//!
+//! Tokens never appear in a command line or in `.git/config`: authentication is passed as an
+//! ephemeral `http.extraheader` environment entry for the duration of one command.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine;
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::secret::SecretString;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[async_trait]
+pub trait GitBackend: Send + Sync {
+    async fn run(&self, cwd: &Path, args: &[String], env: &[(String, String)])
+    -> Result<GitOutput>;
+    async fn version(&self) -> Result<String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemGit;
+
+#[async_trait]
+impl GitBackend for SystemGit {
+    async fn run(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<GitOutput> {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GCM_INTERACTIVE", "Never");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command.spawn().map_err(|e| {
+            Error::git(format!("Could not run git: {e}"))
+                .with_action("Install Git from https://git-scm.com/downloads and restart Syncraft.")
+        })?;
+        let output = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output())
+            .await
+            .map_err(|_| Error::git("Git took too long and was stopped."))?
+            .map_err(|e| Error::git(format!("Git failed: {e}")))?;
+        Ok(GitOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        })
+    }
+
+    async fn version(&self) -> Result<String> {
+        let output = self.run(Path::new("."), &["--version".into()], &[]).await?;
+        if !output.success {
+            return Err(
+                Error::git(format!("Git is not working: {}", output.stderr.trim())).with_action(
+                    "Install Git from https://git-scm.com/downloads and restart Syncraft.",
+                ),
+            );
+        }
+        Ok(output.stdout.trim().to_string())
+    }
+}
+
+/// Authentication for one GitHub repo. `Debug` never prints the token.
+#[derive(Clone)]
+pub struct GitAuth {
+    token: SecretString,
+}
+
+impl std::fmt::Debug for GitAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitAuth").finish_non_exhaustive()
+    }
+}
+
+impl GitAuth {
+    pub fn new(token: SecretString) -> Self {
+        Self { token }
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{}", self.token.expose()));
+        vec![
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            (
+                "GIT_CONFIG_KEY_0".into(),
+                "http.https://github.com/.extraheader".into(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                format!("AUTHORIZATION: basic {basic}"),
+            ),
+        ]
+    }
+}
+
+/// A cloned world repository.
+pub struct WorldGit {
+    root: PathBuf,
+    remote: String,
+    git: std::sync::Arc<dyn GitBackend>,
+    auth: Option<GitAuth>,
+}
+
+impl std::fmt::Debug for WorldGit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldGit")
+            .field("root", &self.root)
+            .field("remote", &self.remote)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorldGit {
+    pub async fn clone(
+        git: std::sync::Arc<dyn GitBackend>,
+        remote: &str,
+        dest: &Path,
+        auth: Option<GitAuth>,
+    ) -> Result<Self> {
+        if dest.exists() {
+            let mut entries = std::fs::read_dir(dest)?;
+            if entries.next().is_some() {
+                return Err(Error::conflict(format!(
+                    "{} already exists and is not empty. Delete the local copy first.",
+                    dest.display()
+                )));
+            }
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let env = auth.as_ref().map(GitAuth::env).unwrap_or_default();
+        let args: Vec<String> = vec![
+            "clone".into(),
+            "--depth".into(),
+            "1".into(),
+            "--no-tags".into(),
+            "--".into(),
+            remote.to_string(),
+            dest.to_string_lossy().to_string(),
+        ];
+        let output = git.run(Path::new("."), &args, &env).await?;
+        if !output.success {
+            return Err(git_failure("clone the world", &output));
+        }
+        let repo = Self {
+            root: dest.to_path_buf(),
+            remote: remote.to_string(),
+            git,
+            auth,
+        };
+        repo.configure().await?;
+        Ok(repo)
+    }
+
+    pub fn open(
+        git: std::sync::Arc<dyn GitBackend>,
+        root: &Path,
+        remote: &str,
+        auth: Option<GitAuth>,
+    ) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            remote: remote.to_string(),
+            git,
+            auth,
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub async fn is_repo(&self) -> bool {
+        self.root.join(".git").exists()
+    }
+
+    async fn configure(&self) -> Result<()> {
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.safecrlf", "false"),
+            ("core.eol", "lf"),
+            ("user.name", "Syncraft"),
+            ("user.email", "syncraft@users.noreply.github.com"),
+        ] {
+            self.run_checked(&["config".into(), key.into(), value.into()])
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        self.auth.as_ref().map(GitAuth::env).unwrap_or_default()
+    }
+
+    pub async fn run(&self, args: &[String]) -> Result<GitOutput> {
+        self.git.run(&self.root, args, &self.env()).await
+    }
+
+    pub async fn run_checked(&self, args: &[String]) -> Result<String> {
+        let output = self.run(args).await?;
+        if !output.success {
+            return Err(git_failure(
+                &format!("git {}", args.first().map(String::as_str).unwrap_or("")),
+                &output,
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    pub async fn current_branch(&self) -> Result<String> {
+        let branch = self
+            .run_checked(&["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()])
+            .await?;
+        Ok(branch.trim().to_string())
+    }
+
+    pub async fn head(&self) -> Result<String> {
+        let head = self
+            .run_checked(&["rev-parse".into(), "HEAD".into()])
+            .await?;
+        Ok(head.trim().to_string())
+    }
+
+    pub async fn is_clean(&self) -> Result<bool> {
+        let status = self
+            .run_checked(&[
+                "status".into(),
+                "--porcelain=v1".into(),
+                "--untracked-files=all".into(),
+            ])
+            .await?;
+        Ok(status.trim().is_empty())
+    }
+
+    pub async fn dirty_files(&self) -> Result<Vec<String>> {
+        let status = self
+            .run_checked(&[
+                "status".into(),
+                "--porcelain=v1".into(),
+                "--untracked-files=all".into(),
+            ])
+            .await?;
+        Ok(status
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line[3.min(line.len())..].trim().to_string())
+            .collect())
+    }
+
+    pub async fn fetch(&self) -> Result<()> {
+        self.run_checked(&["fetch".into(), "--prune".into(), "origin".into()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fast_forward(&self) -> Result<()> {
+        let branch = self.current_branch().await?;
+        let remote_ref = format!("origin/{branch}");
+        let output = self
+            .run(&["merge".into(), "--ff-only".into(), remote_ref])
+            .await?;
+        if !output.success {
+            return Err(Error::conflict(
+                "Your local copy and the GitHub copy have diverged; Syncraft will not merge or overwrite your world.",
+            )
+            .with_action(
+                "Open the world folder and reconcile the Git history manually, or delete the local copy and clone it again (this discards local changes).",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn ahead_behind(&self) -> Result<(u32, u32)> {
+        let branch = self.current_branch().await?;
+        let spec = format!("origin/{branch}...HEAD");
+        let output = self
+            .run(&[
+                "rev-list".into(),
+                "--left-right".into(),
+                "--count".into(),
+                spec,
+            ])
+            .await?;
+        if !output.success {
+            return Ok((0, 0));
+        }
+        let mut parts = output.stdout.split_whitespace();
+        let behind = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let ahead = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok((ahead, behind))
+    }
+
+    pub async fn last_commit(&self) -> Option<String> {
+        self.run(&["log".into(), "-1".into(), "--format=%h %s".into()])
+            .await
+            .ok()
+            .filter(|o| o.success)
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn add_all(&self) -> Result<()> {
+        self.run_checked(&["add".into(), "-A".into()]).await?;
+        Ok(())
+    }
+
+    pub async fn add(&self, path: &str) -> Result<()> {
+        self.run_checked(&["add".into(), "--".into(), path.into()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn has_staged_changes(&self) -> Result<bool> {
+        let output = self
+            .run(&["diff".into(), "--cached".into(), "--quiet".into()])
+            .await?;
+        Ok(!output.success)
+    }
+
+    pub async fn commit(&self, message: &str) -> Result<String> {
+        self.run_checked(&["commit".into(), "-m".into(), message.into()])
+            .await?;
+        self.head().await
+    }
+
+    pub async fn push(&self) -> Result<()> {
+        let branch = self.current_branch().await?;
+        let output = self
+            .run(&["push".into(), "origin".into(), format!("HEAD:{branch}")])
+            .await?;
+        if !output.success {
+            let err = git_failure("push the world", &output);
+            let err = if err.kind == ErrorKind::Conflict {
+                err.with_status(409)
+            } else {
+                err
+            };
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn reset_hard(&self, rev: &str) -> Result<()> {
+        self.run_checked(&["reset".into(), "--hard".into(), rev.into()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remote_head(&self) -> Result<String> {
+        let branch = self.current_branch().await?;
+        let output = self
+            .run_checked(&["rev-parse".into(), format!("origin/{branch}")])
+            .await?;
+        Ok(output.trim().to_string())
+    }
+
+    /// Writes `host.lock.json` to the working tree (without committing).
+    pub async fn write_lock(&self, lock: &crate::models::LockFile) -> Result<()> {
+        lock.save(&self.root.join(crate::sync::gitignore::LOCK_FILE))
+    }
+
+    pub async fn remove_lock(&self) -> Result<()> {
+        match tokio::fs::remove_file(self.root.join(crate::sync::gitignore::LOCK_FILE)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn read_lock(&self) -> Result<Option<crate::models::LockFile>> {
+        crate::models::LockFile::load(&self.root.join(crate::sync::gitignore::LOCK_FILE))
+    }
+}
+
+fn git_failure(action: &str, output: &GitOutput) -> Error {
+    let stderr = output.stderr.trim();
+    let summary = if stderr.is_empty() {
+        output.stdout.trim()
+    } else {
+        stderr
+    };
+    let summary = sanitize_git_message(summary);
+    let mut err = Error::git(format!("Could not {action}: {summary}"));
+    if summary.contains("Authentication failed") || summary.contains("could not read Username") {
+        err = Error::auth(
+            "GitHub rejected Git authentication. Sign in again so Syncraft can refresh its token.",
+        )
+        .with_action("Sign out, then sign in with GitHub.");
+    } else if summary.contains("not a git repository") {
+        err = Error::git("This folder is not a Git repository.")
+            .with_action("Delete the local copy and retry.");
+    } else if summary.contains("non-fast-forward") || summary.contains("fetch first") {
+        err = Error::conflict("GitHub has newer changes. Syncraft will not force-push.")
+            .with_action("Fetch and try again.");
+    }
+    err
+}
+
+fn sanitize_git_message(message: &str) -> String {
+    let mut text = message.lines().take(6).collect::<Vec<_>>().join("\n");
+    for marker in ["ghu_", "ghs_", "ghp_", "github_pat_"] {
+        while let Some(pos) = text.find(marker) {
+            let end = text[pos..]
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+                .map(|i| pos + i)
+                .unwrap_or(text.len());
+            text.replace_range(pos..end, "[redacted]");
+        }
+    }
+    text
+}
+
+pub fn system_git_available() -> Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| {
+            Error::git("Git was not found on this computer.").with_action(
+                "Install Git from https://git-scm.com/downloads, then restart Syncraft.",
+            )
+        })?;
+    if !output.status.success() {
+        return Err(Error::git("Git is installed but not working.")
+            .with_action("Reinstall Git from https://git-scm.com/downloads."));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[allow(dead_code)]
+fn _is_git_error(kind: ErrorKind) -> bool {
+    kind == ErrorKind::Git
+}

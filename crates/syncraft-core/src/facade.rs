@@ -1,0 +1,1846 @@
+//! The async facade the Rune UI calls. All logic stays here or in the modules below it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use tokio::sync::{Mutex, RwLock, broadcast};
+
+use crate::config::{self, DeviceConfig, WorldPrefs};
+use crate::error::{Error, ErrorKind, Result};
+use crate::events::{CoreEvent, WorldCard};
+use crate::github::api::GithubApi;
+use crate::github::auth::{AuthManager, DeviceCode, GithubUser, KeyringTokenStore, TokenStore};
+use crate::github::invites::AcceptOutcome;
+use crate::http::{HttpClient, ProgressCallback};
+use crate::jre::{JavaInstall, JreManager};
+use crate::members::{
+    GithubRemoteWorld, add_member, read_join_state, remove_member, update_my_member,
+};
+use crate::models::{
+    JoinState, LockFile, PendingInvite, ServerPhase, ServerStatus, SyncStatus, VersionEntry,
+    WorldConfig, WorldIndex, WorldRecord, WorldState, repo_name_for, repo_name_is_syncraft,
+    validate_github, validate_minecraft,
+};
+use crate::mojang::MojangClient;
+use crate::net::client::ClientBridge;
+use crate::net::host::HostBridge;
+use crate::net::identity::DeviceIdentity;
+use crate::paths::DataPaths;
+use crate::server::eula;
+use crate::server::supervisor::{LineSink, ServerSpec, ServerSupervisor};
+use crate::server::whitelist::{MojangNameResolver, generate_whitelist};
+use crate::sync::git::{GitAuth, GitBackend, SystemGit, WorldGit, system_git_available};
+use crate::sync::lock;
+
+const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub struct CoreOptions {
+    pub data_dir: Option<PathBuf>,
+    pub client_id: Option<String>,
+    pub git: Option<Arc<dyn GitBackend>>,
+    pub token_store: Option<Arc<dyn TokenStore>>,
+    pub allow_browser_open: bool,
+    pub api_base: Option<String>,
+}
+
+impl CoreOptions {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: Some(data_dir.into()),
+            allow_browser_open: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CoreHealth {
+    pub git_version: Option<String>,
+    pub git_error: Option<String>,
+    pub github_configured: bool,
+    pub user: Option<GithubUser>,
+    pub data_dir: PathBuf,
+    pub device_name: String,
+    pub iroh_id: Option<String>,
+    pub iroh_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeArtifacts {
+    pub jar: PathBuf,
+    pub java: JavaInstall,
+    pub java_major: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InstalledJre {
+    pub major: u32,
+    pub version: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AcceptInviteResult {
+    pub world: Option<WorldRecord>,
+    pub needs_browser: bool,
+    pub browser_url: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone)]
+pub struct Core {
+    inner: Arc<CoreInner>,
+}
+
+struct CoreInner {
+    options: CoreOptions,
+    paths: DataPaths,
+    http: HttpClient,
+    mojang: MojangClient,
+    jre: JreManager,
+    git: Arc<dyn GitBackend>,
+    auth: Arc<AuthManager>,
+    events: broadcast::Sender<CoreEvent>,
+    config: RwLock<DeviceConfig>,
+    index: RwLock<WorldIndex>,
+    servers: Mutex<HashMap<String, Arc<HostSession>>>,
+    clients: Mutex<HashMap<String, Arc<ClientBridge>>>,
+    last_server: RwLock<HashMap<String, ServerStatus>>,
+    join_cache: Mutex<HashMap<String, JoinState>>,
+    console_history: Mutex<HashMap<String, Vec<String>>>,
+    identity: Mutex<Option<Arc<DeviceIdentity>>>,
+    git_version: RwLock<Option<String>>,
+    git_error: RwLock<Option<String>>,
+    iroh_error: RwLock<Option<String>>,
+}
+
+struct HostSession {
+    lock: LockFile,
+    server: Arc<ServerSupervisor>,
+    bridge: Mutex<Option<Arc<HostBridge>>>,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("paths", &self.inner.paths)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Core {
+    pub async fn load(options: CoreOptions) -> Result<Self> {
+        let paths = match options.data_dir.clone() {
+            Some(path) => DataPaths::at(path),
+            None => DataPaths::discover()?,
+        };
+        paths.ensure()?;
+        let config = DeviceConfig::load(&paths)?;
+        let mut index = WorldIndex::load(&paths.index_file())?;
+        refresh_index_from_disk(&paths, &mut index);
+        index.save(&paths.index_file())?;
+        let http = HttpClient::new()?;
+        let client_id = options
+            .client_id
+            .clone()
+            .or_else(|| config::github_client_id(&paths));
+        let store: Arc<dyn TokenStore> = options
+            .token_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(KeyringTokenStore::new(paths.secrets_file())));
+        let mut auth_manager = AuthManager::new(http.clone(), client_id, store);
+        if let Some(base) = &options.api_base {
+            auth_manager = auth_manager.with_api_base(base);
+        }
+        let auth = Arc::new(auth_manager);
+        let git: Arc<dyn GitBackend> = options.git.clone().unwrap_or_else(|| Arc::new(SystemGit));
+        let events = broadcast::channel(1024).0;
+        let core = Self {
+            inner: Arc::new(CoreInner {
+                options,
+                paths: paths.clone(),
+                http: http.clone(),
+                mojang: MojangClient::new(http.clone(), paths.clone()),
+                jre: JreManager::new(http, paths.clone()),
+                git,
+                auth: auth.clone(),
+                events,
+                config: RwLock::new(config),
+                index: RwLock::new(index),
+                servers: Mutex::new(HashMap::new()),
+                clients: Mutex::new(HashMap::new()),
+                last_server: RwLock::new(HashMap::new()),
+                join_cache: Mutex::new(HashMap::new()),
+                console_history: Mutex::new(HashMap::new()),
+                identity: Mutex::new(None),
+                git_version: RwLock::new(None),
+                git_error: RwLock::new(None),
+                iroh_error: RwLock::new(None),
+            }),
+        };
+        match system_git_available() {
+            Ok(version) => *core.inner.git_version.write().await = Some(version),
+            Err(err) => {
+                *core.inner.git_error.write().await = Some(err.to_string());
+                core.emit(CoreEvent::Error {
+                    world: None,
+                    error: err,
+                });
+            }
+        }
+        if auth.configured() {
+            match auth.restore().await {
+                Ok(Some(user)) => {
+                    core.emit(CoreEvent::LoggedIn { login: user });
+                }
+                Ok(None) => {}
+                Err(err) => core.emit(CoreEvent::Error {
+                    world: None,
+                    error: err,
+                }),
+            }
+        }
+        Ok(core)
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<CoreEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn paths(&self) -> &DataPaths {
+        &self.inner.paths
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.paths.root().to_path_buf()
+    }
+
+    pub async fn health(&self) -> CoreHealth {
+        let config = self.inner.config.read().await.clone();
+        let identity = self.identity().await.ok();
+        CoreHealth {
+            git_version: self.inner.git_version.read().await.clone(),
+            git_error: self.inner.git_error.read().await.clone(),
+            github_configured: self.inner.auth.configured(),
+            user: self.inner.auth.user().await,
+            data_dir: self.inner.paths.root().to_path_buf(),
+            device_name: config.device_name,
+            iroh_id: identity.as_ref().map(|i| i.public_id()),
+            iroh_error: self.inner.iroh_error.read().await.clone(),
+        }
+    }
+
+    pub async fn config(&self) -> DeviceConfig {
+        self.inner.config.read().await.clone()
+    }
+
+    pub async fn save_config(&self, config: DeviceConfig) -> Result<()> {
+        config.save(&self.inner.paths)?;
+        *self.inner.config.write().await = config;
+        Ok(())
+    }
+
+    pub async fn set_prefs(&self, world: &str, prefs: WorldPrefs) -> Result<()> {
+        let mut config = self.inner.config.read().await.clone();
+        config.set_prefs(world, prefs);
+        self.save_config(config).await
+    }
+
+    pub async fn versions(&self, include_snapshots: bool) -> Result<Vec<VersionEntry>> {
+        let result = self.inner.mojang.versions(include_snapshots).await?;
+        if result.from_cache {
+            self.emit(CoreEvent::Progress {
+                world: None,
+                task: "Minecraft versions".into(),
+                pct: None,
+                detail: Some("Offline: using the cached official version list.".into()),
+            });
+        }
+        Ok(result.versions)
+    }
+
+    pub async fn set_snapshots(&self, include: bool) -> Result<()> {
+        let mut config = self.inner.config.read().await.clone();
+        config.include_snapshots = include;
+        self.save_config(config).await
+    }
+
+    pub async fn login(&self) -> Result<DeviceCode> {
+        if !self.inner.auth.configured() {
+            return Err(Error::github_not_configured());
+        }
+        if self.inner.auth.user().await.is_some() {
+            return Err(Error::auth("You are already signed in to GitHub."));
+        }
+        let device = self.inner.auth.start_device_flow().await?;
+        let core = self.clone();
+        let device_for_task = device.clone();
+        tokio::spawn(async move {
+            match core
+                .inner
+                .auth
+                .wait_for_login(&device_for_task, |_| {})
+                .await
+            {
+                Ok(Some(user)) => {
+                    core.emit(CoreEvent::LoggedIn { login: user });
+                    if core.inner.paths.secrets_file().exists() {
+                        core.emit(CoreEvent::Error {
+                            world: None,
+                            error: Error::config(
+                                "Your OS keychain was unavailable, so the GitHub token was saved in a private local file.",
+                            )
+                            .with_action(format!(
+                                "Keep {} safe, or install a Secret Service/keychain and sign in again.",
+                                core.inner.paths.secrets_file().display()
+                            )),
+                        });
+                    }
+                    let _ = core.refresh_invites().await;
+                }
+                Ok(None) => core.emit(CoreEvent::Error {
+                    world: None,
+                    error: Error::auth("GitHub sign-in expired or was cancelled. Try again."),
+                }),
+                Err(err) => core.emit(CoreEvent::Error {
+                    world: None,
+                    error: err,
+                }),
+            }
+        });
+        Ok(device)
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        if !self.inner.servers.lock().await.is_empty() {
+            return Err(Error::conflict(
+                "Stop hosting before signing out; the world still needs to be pushed and unlocked.",
+            ));
+        }
+        self.stop_all_bridges().await;
+        self.inner.auth.logout().await?;
+        self.warn_tests_only("logged out");
+        self.emit(CoreEvent::LoggedOut);
+        Ok(())
+    }
+
+    pub async fn user(&self) -> Option<GithubUser> {
+        self.inner.auth.user().await
+    }
+
+    pub async fn pending_invites(&self) -> Result<Vec<PendingInvite>> {
+        let api = self.api().await?;
+        let mut invites = api.pending_invitations().await?;
+        invites.retain(|invite| {
+            invite
+                .repo_full_name
+                .rsplit('/')
+                .next()
+                .map(repo_name_is_syncraft)
+                .unwrap_or(false)
+        });
+        Ok(invites)
+    }
+
+    pub async fn accept_invite(
+        &self,
+        invite: &PendingInvite,
+        minecraft: &str,
+    ) -> Result<AcceptInviteResult> {
+        if !minecraft.is_empty() {
+            validate_minecraft(minecraft)?;
+        }
+        let api = self.api().await?;
+        let owner = invite
+            .repo_full_name
+            .split_once('/')
+            .map(|(owner, _)| owner)
+            .unwrap_or(&invite.owner);
+        let repo = invite.repo_full_name.rsplit('/').next().unwrap_or_default();
+        if !repo_name_is_syncraft(repo) {
+            return Err(Error::github(
+                "Syncraft will not accept an invitation to a repository it did not create.",
+            ));
+        }
+        match crate::github::invites::accept_invitation(
+            &api,
+            invite.id,
+            owner,
+            repo,
+            self.inner.options.allow_browser_open,
+        )
+        .await?
+        {
+            AcceptOutcome::AcceptedByApi => {
+                let record = self.import_repo(&invite.repo_full_name, minecraft).await?;
+                Ok(AcceptInviteResult {
+                    world: Some(record),
+                    needs_browser: false,
+                    browser_url: None,
+                    message: "Invitation accepted.".into(),
+                })
+            }
+            AcceptOutcome::NeedsBrowser { url } => Ok(AcceptInviteResult {
+                world: None,
+                needs_browser: true,
+                browser_url: Some(url),
+                message: "GitHub did not allow the app to accept this invitation. Accept it in your browser, then press I accepted.".into(),
+            }),
+        }
+    }
+
+    /// Use after the browser fallback has been accepted.
+    pub async fn import_repo(&self, full_name: &str, minecraft: &str) -> Result<WorldRecord> {
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let repo_name = full_name.rsplit('/').next().unwrap_or_default();
+        if !repo_name_is_syncraft(repo_name) {
+            return Err(Error::github(
+                "Syncraft only joins repositories named syncraft-*.",
+            ));
+        }
+        let api = self.api().await?;
+        let mut config = None;
+        let mut last_error = None;
+        for attempt in 0..8 {
+            match api.verify_syncraft_repo(full_name).await {
+                Ok(Some(value)) => {
+                    config = Some(value);
+                    break;
+                }
+                Ok(None) => {
+                    return Err(Error::github(
+                        "That repository is not a Syncraft world (missing syncraft.toml or wrong name).",
+                    ));
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                    if attempt < 7 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+        let config = config.ok_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                Error::github("GitHub has not granted access to the repository yet.").with_action(
+                    "Accept the invitation in your browser, wait a moment, then retry.",
+                )
+            })
+        })?;
+        if !config.is_member(&user.login) {
+            return Err(Error::conflict(
+                "The invitation is accepted, but your GitHub user is not in syncraft.toml. Ask the host to add you.",
+            ));
+        }
+        self.ensure_remote_unlocked(full_name).await?;
+        let identity_id = self.identity_id_optional().await.unwrap_or_default();
+        update_my_member(
+            &self.remote_world().await?,
+            full_name,
+            &user.login,
+            if minecraft.is_empty() {
+                None
+            } else {
+                Some(minecraft)
+            },
+            Some(&identity_id),
+        )
+        .await?;
+        let (owner, repo_name) = full_name
+            .split_once('/')
+            .ok_or_else(|| Error::invalid("Repository name is malformed."))?;
+        let config = read_join_state(&self.remote_world().await?, full_name)
+            .await
+            .config
+            .unwrap_or(config);
+        let record = WorldRecord {
+            repo_name: repo_name.to_string(),
+            repo_full_name: full_name.to_string(),
+            owner: owner.to_string(),
+            name: config.name,
+            minecraft_version: config.minecraft_version,
+            added_at: Utc::now(),
+        };
+        self.index_upsert(record.clone()).await?;
+        self.emit(CoreEvent::WorldsChanged);
+        Ok(record)
+    }
+
+    pub async fn list_worlds(&self) -> Vec<WorldCard> {
+        let records = self.inner.index.read().await.worlds.clone();
+        let servers = self.inner.last_server.read().await.clone();
+        let clients = self.inner.clients.lock().await.clone();
+        let cache = self.inner.join_cache.lock().await.clone();
+        let mut cards = Vec::new();
+        for record in records {
+            let dir = self.world_dir(&record).ok();
+            let config = dir
+                .as_ref()
+                .and_then(|d| WorldConfig::load(&d.join("syncraft.toml")).ok());
+            let local_lock = dir
+                .as_ref()
+                .and_then(|d| LockFile::load(&d.join("host.lock.json")).ok().flatten());
+            let remote_lock = cache.get(&record.repo_name).and_then(|c| c.lock.clone());
+            let server = servers.get(&record.repo_name).cloned().unwrap_or_default();
+            let local_copy = dir
+                .as_ref()
+                .map(|d| d.join(".git").exists())
+                .unwrap_or(false);
+            let _ = clients.get(&record.repo_name);
+            cards.push(WorldCard {
+                record,
+                config,
+                lock: remote_lock.or(local_lock),
+                local_copy,
+                server,
+            });
+        }
+        cards
+    }
+
+    pub async fn world_state(&self, world: &str) -> Result<WorldState> {
+        self.world_state_inner(world, false).await
+    }
+
+    pub async fn refresh_world_state(&self, world: &str) -> Result<WorldState> {
+        self.world_state_inner(world, true).await
+    }
+
+    async fn world_state_inner(&self, world: &str, force: bool) -> Result<WorldState> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        let local_copy = dir.join(".git").exists();
+        let mut local_config = None;
+        let mut local_lock = None;
+        let mut sync = SyncStatus::default();
+        if local_copy {
+            let repo = self.world_git(&record, None);
+            local_config = WorldConfig::load(&dir.join("syncraft.toml")).ok();
+            local_lock = repo.read_lock().await.unwrap_or(None);
+            let clean = repo.is_clean().await.unwrap_or(false);
+            let (ahead, behind) = repo.ahead_behind().await.unwrap_or((0, 0));
+            sync = SyncStatus {
+                has_clone: true,
+                clean,
+                ahead,
+                behind,
+                branch: repo.current_branch().await.ok(),
+                last_commit: repo.last_commit().await,
+                detail: None,
+            };
+        }
+        let mut remote_config = None;
+        let mut remote_lock = None;
+        let mut remote_error = None;
+        if self.user().await.is_some()
+            && let Ok(state) = self.remote_join_state(&record, force).await
+        {
+            remote_config = state.config;
+            remote_lock = state.lock;
+            remote_error = state.error;
+        }
+        let hosting = self.inner.servers.lock().await.contains_key(world);
+        let lock = if hosting {
+            local_lock.clone()
+        } else {
+            remote_lock.or(local_lock.clone())
+        };
+        let config = local_config.or(remote_config).ok_or_else(|| {
+            Error::not_ready(format!(
+                "Could not read syncraft.toml for {}. {}",
+                record.name,
+                remote_error.unwrap_or_default()
+            ))
+        })?;
+        let server = self
+            .inner
+            .last_server
+            .read()
+            .await
+            .get(world)
+            .cloned()
+            .unwrap_or_default();
+        let clients = self.inner.clients.lock().await;
+        let bridge_location = clients.get(world).map(|b| b.address()).or_else(|| {
+            lock.as_ref().map(|_| {
+                let prefs = self
+                    .inner
+                    .config
+                    .try_read()
+                    .ok()
+                    .map(|c| c.prefs(world))
+                    .unwrap_or_default();
+                format!("localhost:{}", prefs.bridge_port.unwrap_or(25565))
+            })
+        });
+        Ok(WorldState {
+            record,
+            config,
+            lock,
+            server,
+            sync,
+            bridge_location,
+            local_copy,
+        })
+    }
+
+    pub async fn create_world(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+    ) -> Result<WorldRecord> {
+        if ram_mb < 512 {
+            return Err(Error::invalid("Give the server at least 512 MB of RAM."));
+        }
+        let repo_name = repo_name_for(name)?;
+        let _ = self.ensure_runtime(version, Some(&repo_name)).await?;
+        self.create_world_repository(name, version, ram_mb).await
+    }
+
+    async fn create_world_repository(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+    ) -> Result<WorldRecord> {
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        if ram_mb < 512 {
+            return Err(Error::invalid("Give the server at least 512 MB of RAM."));
+        }
+        let repo_name = repo_name_for(name)?;
+        if self.inner.index.read().await.get(&repo_name).is_some() {
+            return Err(Error::conflict(format!(
+                "You already have a world called {name}."
+            )));
+        }
+        self.emit_progress(
+            Some(&repo_name),
+            "Creating private GitHub repository",
+            None,
+            None,
+        );
+        let api = self.api().await?;
+        let repo = api
+            .create_repo(&repo_name, &format!("Syncraft world: {name}"))
+            .await?;
+        api.ensure_repo_access(&repo).await?;
+        let mut config = WorldConfig::new_owned(name, version, &user.login);
+        config.members[0].iroh_id = self.identity_id_optional().await.unwrap_or_default();
+        let files: Vec<(&str, String, &str)> = vec![
+            (
+                "syncraft.toml",
+                config.to_toml()?,
+                "syncraft: initialize world",
+            ),
+            (
+                ".gitattributes",
+                crate::models::GITATTRIBUTES.to_string(),
+                "syncraft: never rewrite line endings",
+            ),
+            (
+                ".gitignore",
+                crate::models::GITIGNORE.to_string(),
+                "syncraft: ignore generated server files",
+            ),
+        ];
+        for (path, content, message) in files {
+            api.put_file(
+                &repo.full_name,
+                path,
+                message,
+                content.as_bytes(),
+                None,
+                None,
+            )
+            .await?;
+        }
+        let record = WorldRecord {
+            repo_name: repo.name.clone(),
+            repo_full_name: repo.full_name.clone(),
+            owner: repo.owner.login.clone(),
+            name: name.to_string(),
+            minecraft_version: version.to_string(),
+            added_at: Utc::now(),
+        };
+        self.index_upsert(record.clone()).await?;
+        let mut device_config = self.inner.config.read().await.clone();
+        let mut prefs = device_config.prefs(&repo.name);
+        prefs.ram_mb = ram_mb;
+        device_config.set_prefs(&repo.name, prefs);
+        device_config.save(&self.inner.paths)?;
+        *self.inner.config.write().await = device_config;
+        self.emit(CoreEvent::WorldsChanged);
+        self.emit_progress(Some(&repo_name), "World created", Some(1.0), None);
+        Ok(record)
+    }
+
+    pub async fn delete_world(&self, world: &str) -> Result<()> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        self.stop_before_delete(world, &dir).await?;
+        let dir = self.world_dir(&record)?;
+        if dir.exists() {
+            verify_world_dir(&self.inner.paths, &dir)?;
+            tokio::fs::remove_dir_all(&dir).await?;
+        }
+        let mut index = self.inner.index.write().await;
+        index.remove(world);
+        index.save(&self.inner.paths.index_file())?;
+        drop(index);
+        self.emit(CoreEvent::WorldsChanged);
+        Ok(())
+    }
+
+    /// Remove only the clone, keeping the world in the list so it can be re-cloned or joined.
+    pub async fn delete_local_copy(&self, world: &str) -> Result<()> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        self.stop_before_delete(world, &dir).await?;
+        let dir = self.world_dir(&record)?;
+        if dir.exists() {
+            verify_world_dir(&self.inner.paths, &dir)?;
+            tokio::fs::remove_dir_all(&dir).await?;
+        }
+        self.emit(CoreEvent::WorldsChanged);
+        Ok(())
+    }
+
+    async fn stop_before_delete(&self, world: &str, dir: &Path) -> Result<()> {
+        let hosting = self.inner.servers.lock().await.contains_key(world);
+        let locked = dir.join("host.lock.json").exists();
+        if hosting || locked {
+            self.stop_hosting(world).await?;
+        }
+        self.stop_bridge(world).await?;
+        if dir.join(".git").exists() {
+            let record = self.record(world).await?;
+            let repo = self.world_git(&record, None);
+            if !repo.is_clean().await? {
+                return Err(Error::conflict(
+                    "The local world has uncommitted changes. Sync or discard them before deleting the local copy.",
+                ));
+            }
+            let (ahead, _) = repo.ahead_behind().await.unwrap_or((0, 0));
+            if ahead > 0 {
+                return Err(Error::conflict(
+                    "The local world has commits that were never pushed. Sign in, retry Save & release, then delete it.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn accept_eula(&self, world: &str) -> Result<()> {
+        let dir = self.clone_dir(world).await?;
+        eula::accept(&dir)
+    }
+
+    pub async fn needs_eula(&self, world: &str) -> bool {
+        match self.clone_dir(world).await {
+            Ok(dir) => !eula::is_accepted(&dir),
+            // Before the first clone there is nowhere to write eula.txt. Starting hosting clones
+            // first and reports the EULA then; do not offer an Accept button that cannot work.
+            Err(_) => false,
+        }
+    }
+
+    pub fn eula_url(&self) -> &'static str {
+        eula::EULA_URL
+    }
+
+    pub async fn start_hosting(&self, world: &str) -> Result<WorldState> {
+        self.start_hosting_impl(world, false).await
+    }
+
+    pub async fn force_takeover(&self, world: &str) -> Result<WorldState> {
+        self.start_hosting_impl(world, true).await
+    }
+
+    async fn start_hosting_impl(&self, world: &str, force: bool) -> Result<WorldState> {
+        if self.inner.servers.lock().await.contains_key(world) {
+            return self.world_state(world).await;
+        }
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        let artifacts = self
+            .ensure_runtime(&record.minecraft_version, Some(world))
+            .await?;
+        let repo = self.ensure_clone(&record).await?;
+        if !eula::is_accepted(repo.root()) {
+            return Err(Error::not_ready(
+                "Minecraft's EULA must be accepted before this world can start.",
+            )
+            .with_action(eula::EULA_URL));
+        }
+        let prefs = self.inner.config.read().await.prefs(world);
+        let identity_id = self.identity_id_optional().await.unwrap_or_default();
+        let device_name = self.inner.config.read().await.device_name.clone();
+        let lock = LockFile::new(&user.login, device_name, identity_id);
+        let threshold = self.inner.config.read().await.force_takeover_hours;
+        let acquired = lock::acquire(&repo, lock, force, threshold).await?;
+        self.emit(CoreEvent::LockChanged {
+            world: world.to_string(),
+            lock: Some(acquired.lock.clone()),
+        });
+        let cleanup = async {
+            let _ = lock::release(&repo, &acquired.lock.session).await;
+        };
+        // Read after acquire's fetch + fast-forward so friend/member updates are included.
+        let config = match WorldConfig::load(&repo.root().join("syncraft.toml")) {
+            Ok(config) => config,
+            Err(err) => {
+                cleanup.await;
+                self.emit(CoreEvent::LockChanged {
+                    world: world.to_string(),
+                    lock: None,
+                });
+                return Err(err);
+            }
+        };
+        // The whitelist comes from syncraft.toml after the lock's fetch/ff.
+        let resolver =
+            MojangNameResolver::new(self.inner.http.clone(), self.inner.paths.user_cache());
+        if let Err(err) = generate_whitelist(repo.root(), &config, &resolver).await {
+            cleanup.await;
+            self.emit(CoreEvent::LockChanged {
+                world: world.to_string(),
+                lock: None,
+            });
+            return Err(err);
+        }
+        let session_started = tokio::time::Instant::now();
+        let spec = ServerSpec {
+            java: artifacts.java.java.clone(),
+            jar: artifacts.jar.clone(),
+            world_dir: repo.root().to_path_buf(),
+            ram_mb: prefs.ram_mb,
+            server_port: prefs.server_port,
+            motd: prefs.motd.clone(),
+            log_path: self.inner.paths.logs_dir().join(format!("{world}.log")),
+            session: acquired.lock.session.clone(),
+        };
+        let sink = self.server_line_sink(world);
+        let server = match ServerSupervisor::start(spec, sink).await {
+            Ok(server) => Arc::new(server),
+            Err(err) => {
+                cleanup.await;
+                self.set_server_status(world, ServerStatus::default()).await;
+                return Err(err);
+            }
+        };
+        self.set_server_status(
+            world,
+            ServerStatus {
+                phase: ServerPhase::Starting,
+                detail: None,
+                exit_code: None,
+            },
+        )
+        .await;
+        let mut phase = server.subscribe_phase();
+        let ready = tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                match *phase.borrow() {
+                    ServerPhase::Running => return true,
+                    ServerPhase::Crashed | ServerPhase::Stopped => return false,
+                    _ => {}
+                }
+                if phase.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !ready {
+            let _ = server.stop(Duration::from_secs(5)).await;
+            cleanup.await;
+            self.set_server_status(
+                world,
+                ServerStatus {
+                    phase: ServerPhase::Crashed,
+                    detail: Some(format!(
+                        "The server did not reach Done within 180 seconds (or exited first). See {}.",
+                        self.inner.paths.logs_dir().join(format!("{world}.log")).display()
+                    )),
+                    exit_code: None,
+                },
+            )
+            .await;
+            self.emit(CoreEvent::LockChanged {
+                world: world.to_string(),
+                lock: None,
+            });
+            return Err(Error::server(
+                "The Minecraft server did not finish starting. Check the Console tab for the reason.",
+            )
+            .with_action("Fix the server error shown in Console, then start hosting again."));
+        }
+        let mut allowed = config.allowed_iroh_ids();
+        if let Some(id) = Some(acquired.lock.iroh_id.clone()).filter(|id| !id.is_empty()) {
+            allowed.insert(id);
+        }
+        let bridge_log = self.bridge_log_sink(world);
+        let bridge = match HostBridge::start(
+            self.identity().await?.as_ref(),
+            allowed,
+            prefs.server_port,
+            bridge_log,
+        )
+        .await
+        {
+            Ok(bridge) => Arc::new(bridge),
+            Err(err) => {
+                let _ = server.stop(Duration::from_secs(10)).await;
+                cleanup.await;
+                self.set_server_status(world, ServerStatus::default()).await;
+                self.emit(CoreEvent::LockChanged {
+                    world: world.to_string(),
+                    lock: None,
+                });
+                return Err(err);
+            }
+        };
+        let session = Arc::new(HostSession {
+            lock: acquired.lock.clone(),
+            server: server.clone(),
+            bridge: Mutex::new(Some(bridge.clone())),
+        });
+        self.inner
+            .servers
+            .lock()
+            .await
+            .insert(world.to_string(), session.clone());
+        let _ = session_started;
+        self.set_server_status(
+            world,
+            ServerStatus {
+                phase: ServerPhase::Running,
+                detail: None,
+                exit_code: None,
+            },
+        )
+        .await;
+        self.spawn_server_monitor(world, session, bridge);
+        self.emit(CoreEvent::WorldsChanged);
+        self.world_state(world).await
+    }
+
+    pub async fn stop_hosting(&self, world: &str) -> Result<WorldState> {
+        let record = self.record(world).await?;
+        let session = self.inner.servers.lock().await.get(world).cloned();
+        if let Some(session) = session {
+            self.set_server_status(
+                world,
+                ServerStatus {
+                    phase: ServerPhase::Stopping,
+                    detail: None,
+                    exit_code: None,
+                },
+            )
+            .await;
+            let exit = session.server.stop(Duration::from_secs(60)).await?;
+            if let Some(bridge) = session.bridge.lock().await.take() {
+                bridge.stop().await;
+            }
+            {
+                let mut servers = self.inner.servers.lock().await;
+                if servers
+                    .get(world)
+                    .map(|s| s.lock.session == session.lock.session)
+                    .unwrap_or(false)
+                {
+                    servers.remove(world);
+                }
+            }
+            self.set_server_status(world, exit.status()).await;
+            let token = self.inner.auth.token().await?;
+            let repo = self.world_git(&record, Some(GitAuth::new(token)));
+            let released = lock::release(&repo, &session.lock.session).await?;
+            self.emit(CoreEvent::LockChanged {
+                world: world.to_string(),
+                lock: None,
+            });
+            for warning in released.warnings {
+                self.emit(CoreEvent::Warning {
+                    world: Some(world.to_string()),
+                    message: warning,
+                });
+            }
+            self.emit(CoreEvent::WorldsChanged);
+            return self.world_state(world).await;
+        }
+        // Recovery path: the server crashed or the app was restarted, but a lock is still local.
+        let dir = self.world_dir(&record)?;
+        if !dir.join(".git").exists() {
+            return Err(Error::not_ready("There is no local clone to save."));
+        }
+        let token = self.inner.auth.token().await?;
+        let repo = self.world_git(&record, Some(GitAuth::new(token)));
+        if let Some(lock) = repo.read_lock().await? {
+            let session = lock.session.clone();
+            lock::release(&repo, &session).await?;
+            self.emit(CoreEvent::LockChanged {
+                world: world.to_string(),
+                lock: None,
+            });
+        } else {
+            repo.add_all().await?;
+            if repo.has_staged_changes().await? {
+                repo.commit("syncraft: save world (retry)").await?;
+            }
+            lock::push_pending(&repo).await?;
+        }
+        self.emit(CoreEvent::WorldsChanged);
+        self.world_state(world).await
+    }
+
+    pub async fn console_send(&self, world: &str, line: &str) -> Result<()> {
+        if line.trim() == "stop" {
+            self.stop_hosting(world).await?;
+            return Ok(());
+        }
+        let session = self.inner.servers.lock().await.get(world).cloned();
+        let session = session.ok_or_else(|| {
+            Error::not_ready("The console is only available while this device is hosting.")
+        })?;
+        if line.len() > 4096 {
+            return Err(Error::invalid("Console command is too long."));
+        }
+        session.server.send_command(line).await
+    }
+
+    pub async fn console_history(&self, world: &str) -> Vec<String> {
+        self.inner
+            .console_history
+            .lock()
+            .await
+            .get(world)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn start_bridge(&self, world: &str, preferred_port: Option<u16>) -> Result<u16> {
+        if let Some(bridge) = self.inner.clients.lock().await.get(world).cloned() {
+            return Ok(bridge.local_port());
+        }
+        let record = self.record(world).await?;
+        let state = self.remote_join_state(&record, true).await?;
+        let lock = state
+            .lock
+            .or_else(|| {
+                LockFile::load(&self.world_dir(&record).ok()?.join("host.lock.json"))
+                    .ok()
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                Error::not_ready("Nobody is hosting this world right now.")
+                    .with_action("Ask a friend to start hosting, or start hosting yourself.")
+            })?;
+        if lock.iroh_id.trim().is_empty() {
+            return Err(Error::not_ready(
+                "The host has not published an iroh id yet. Ask them to start hosting with the current Syncraft.",
+            ));
+        }
+        let identity = self.identity().await?;
+        let prefs = self.inner.config.read().await.prefs(world);
+        let port = preferred_port.or(prefs.bridge_port).unwrap_or(25565);
+        let log = self.bridge_log_sink(world);
+        let bridge = Arc::new(ClientBridge::start(&identity, &lock.iroh_id, port, log).await?);
+        let actual = bridge.local_port();
+        let mut config = self.inner.config.read().await.clone();
+        let mut prefs = config.prefs(world);
+        prefs.bridge_port = Some(actual);
+        config.set_prefs(world, prefs);
+        config.save(&self.inner.paths)?;
+        *self.inner.config.write().await = config;
+        self.inner
+            .clients
+            .lock()
+            .await
+            .insert(world.to_string(), bridge);
+        self.emit(CoreEvent::BridgeState {
+            world: world.to_string(),
+            address: Some(format!("localhost:{actual}")),
+            detail: Some(format!("{} is hosting.", lock.holder)),
+        });
+        Ok(actual)
+    }
+
+    pub async fn stop_bridge(&self, world: &str) -> Result<()> {
+        let bridge = self.inner.clients.lock().await.remove(world);
+        if let Some(bridge) = bridge {
+            bridge.stop().await;
+        }
+        self.emit(CoreEvent::BridgeState {
+            world: world.to_string(),
+            address: None,
+            detail: None,
+        });
+        Ok(())
+    }
+
+    pub async fn invite(
+        &self,
+        world: &str,
+        github: &str,
+        minecraft: &str,
+    ) -> Result<crate::models::InviteResult> {
+        validate_github(github)?;
+        if !minecraft.is_empty() {
+            validate_minecraft(minecraft)?;
+        }
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        if !user.login.eq_ignore_ascii_case(&record.owner) {
+            return Err(Error::auth(
+                "Only the world owner can invite or remove members.",
+            ));
+        }
+        self.ensure_remote_unlocked(&record.repo_full_name).await?;
+        let (owner, repo) = split_full_name(&record)?;
+        let api = self.api().await?;
+        let invitation = api.add_collaborator(owner, repo, github).await?;
+        let remote = self.remote_world().await?;
+        match add_member(&remote, &record.repo_full_name, github, minecraft, "").await {
+            Ok(_) => Ok(crate::models::InviteResult {
+                repo_full_name: record.repo_full_name.clone(),
+                github: github.to_string(),
+                minecraft: minecraft.to_string(),
+                collaborator_status: if invitation.is_some() {
+                    "Invitation sent".into()
+                } else {
+                    "Already had access".into()
+                },
+            }),
+            Err(err) => {
+                if invitation.is_some() {
+                    let _ = api.remove_collaborator(owner, repo, github).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn remove_member(&self, world: &str, github: &str) -> Result<()> {
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        if !user.login.eq_ignore_ascii_case(&record.owner) {
+            return Err(Error::auth(
+                "Only the world owner can invite or remove members.",
+            ));
+        }
+        self.ensure_remote_unlocked(&record.repo_full_name).await?;
+        let (owner, repo) = split_full_name(&record)?;
+        let api = self.api().await?;
+        match api.remove_collaborator(owner, repo, github).await {
+            Ok(()) => {}
+            Err(err) if err.status == Some(404) => {}
+            Err(err) => return Err(err),
+        }
+        remove_member(&self.remote_world().await?, &record.repo_full_name, github).await?;
+        self.emit(CoreEvent::WorldsChanged);
+        Ok(())
+    }
+
+    pub async fn set_my_minecraft_name(&self, world: &str, name: &str) -> Result<WorldConfig> {
+        validate_minecraft(name)?;
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        self.ensure_remote_unlocked(&record.repo_full_name).await?;
+        let identity_id = self.identity_id_optional().await.unwrap_or_default();
+        let config = update_my_member(
+            &self.remote_world().await?,
+            &record.repo_full_name,
+            &user.login,
+            Some(name),
+            Some(&identity_id),
+        )
+        .await?;
+        Ok(config)
+    }
+
+    pub async fn decline_invite(&self, id: u64) -> Result<()> {
+        let api = self.api().await?;
+        api.decline_invitation(id).await?;
+        self.emit(CoreEvent::InvitationsChanged {
+            invitations: self.pending_invites().await?,
+        });
+        Ok(())
+    }
+
+    /// Re-read remote lock/member state for every known world, respecting the 15 second cache.
+    pub async fn refresh_all_remote_states(&self) -> Vec<WorldCard> {
+        if self.user().await.is_some() {
+            let records = self.inner.index.read().await.worlds.clone();
+            for record in records {
+                let _ = self.remote_join_state(&record, false).await;
+            }
+        }
+        self.list_worlds().await
+    }
+
+    pub async fn installed_jres(&self) -> Vec<InstalledJre> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.inner.paths.jre_dir()) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(java) = crate::jre::JavaInstall::load_metadata(&path) {
+                out.push(InstalledJre {
+                    major: java.major,
+                    version: java.version_line,
+                    path,
+                });
+            }
+        }
+        out.sort_by_key(|j| j.major);
+        out
+    }
+
+    pub async fn refresh_invites(&self) -> Result<Vec<PendingInvite>> {
+        match self.pending_invites().await {
+            Ok(invites) => {
+                self.emit(CoreEvent::InvitationsChanged {
+                    invitations: invites.clone(),
+                });
+                Ok(invites)
+            }
+            Err(err) => {
+                if err.kind != ErrorKind::Auth {
+                    self.emit(CoreEvent::Error {
+                        world: None,
+                        error: err.clone(),
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Graceful shutdown for the app quit hook: stop every server, save/push, release locks, and
+    /// stop client bridges. Errors are returned only in aggregate through events; quitting must
+    /// continue.
+    pub async fn shutdown(&self) {
+        let ids: Vec<String> = self.inner.servers.lock().await.keys().cloned().collect();
+        for id in ids {
+            if let Err(err) = self.stop_hosting(&id).await {
+                self.emit(CoreEvent::Error {
+                    world: Some(id),
+                    error: err,
+                });
+            }
+        }
+        self.stop_all_bridges().await;
+    }
+
+    pub async fn hosted_worlds(&self) -> Vec<String> {
+        self.inner.servers.lock().await.keys().cloned().collect()
+    }
+
+    pub async fn open_data_folder(&self) -> Result<()> {
+        open::that(self.inner.paths.root()).map_err(|e| {
+            Error::storage(format!(
+                "Could not open {}: {e}",
+                self.inner.paths.root().display()
+            ))
+        })
+    }
+
+    pub async fn ensure_runtime(
+        &self,
+        version: &str,
+        world: Option<&str>,
+    ) -> Result<RuntimeArtifacts> {
+        self.emit_progress(
+            world,
+            &format!("Reading Minecraft {version} metadata"),
+            None,
+            None,
+        );
+        let details = self.inner.mojang.version_details(version).await?;
+        let jar_progress = self.progress_callback(
+            world,
+            "Downloading Minecraft server jar",
+            Some(details.server.size),
+        );
+        let (jar, details) = self
+            .inner
+            .mojang
+            .ensure_server_jar(version, Some(jar_progress))
+            .await?;
+        let jre_progress = self.progress_callback(
+            world,
+            &format!("Downloading Java {}+ (Temurin JRE)", details.java_major),
+            None,
+        );
+        let java = self
+            .inner
+            .jre
+            .ensure_java(details.java_major, Some(jre_progress))
+            .await?;
+        self.emit_progress(world, "Runtime ready", Some(1.0), None);
+        Ok(RuntimeArtifacts {
+            jar,
+            java_major: java.major,
+            java,
+        })
+    }
+
+    async fn api(&self) -> Result<GithubApi> {
+        if !self.inner.auth.configured() {
+            return Err(Error::github_not_configured());
+        }
+        let token = self.inner.auth.token().await?;
+        let mut api = GithubApi::new(self.inner.http.clone(), token);
+        if let Some(base) = &self.inner.options.api_base {
+            api = api.with_base(base);
+        }
+        Ok(api)
+    }
+
+    async fn remote_world(&self) -> Result<GithubRemoteWorld> {
+        Ok(GithubRemoteWorld::new(self.api().await?))
+    }
+
+    /// Member metadata is committed through the Contents API. Those commits must not race a
+    /// host's final world push, so membership edits are blocked while host.lock.json exists.
+    async fn ensure_remote_unlocked(&self, repo_full_name: &str) -> Result<()> {
+        let api = self.api().await?;
+        if api
+            .get_file(repo_full_name, "host.lock.json", None)
+            .await?
+            .is_some()
+        {
+            return Err(Error::conflict(
+                "Someone is hosting this world. Stop hosting before changing members or Minecraft names.",
+            )
+            .with_action(
+                "Ask the host to stop, then retry. Syncraft blocks member edits during hosting so the host's final push never diverges.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn remote_join_state(&self, record: &WorldRecord, force: bool) -> Result<JoinState> {
+        if !force {
+            let cache = self.inner.join_cache.lock().await;
+            if let Some(state) = cache.get(&record.repo_name)
+                && let Some(checked) = state.checked_at
+                && Utc::now().signed_duration_since(checked)
+                    < chrono::Duration::from_std(REMOTE_POLL_INTERVAL).unwrap()
+            {
+                return Ok(state.clone());
+            }
+        }
+        let remote = self.remote_world().await?;
+        let state = read_join_state(&remote, &record.repo_full_name).await;
+        self.inner
+            .join_cache
+            .lock()
+            .await
+            .insert(record.repo_name.clone(), state.clone());
+        Ok(state)
+    }
+
+    async fn ensure_clone(&self, record: &WorldRecord) -> Result<WorldGit> {
+        let dir = self.world_dir(record)?;
+        if dir.join(".git").exists() {
+            let repo = self.world_git(record, None);
+            return Ok(repo);
+        }
+        self.emit_progress(
+            Some(&record.repo_name),
+            "Cloning world from GitHub",
+            None,
+            None,
+        );
+        let token = self.inner.auth.token().await?;
+        let auth = GitAuth::new(token);
+        let url = format!("https://github.com/{}.git", record.repo_full_name);
+        let repo = WorldGit::clone(self.inner.git.clone(), &url, &dir, Some(auth)).await?;
+        self.emit_progress(Some(&record.repo_name), "World cloned", Some(1.0), None);
+        Ok(repo)
+    }
+
+    fn world_git(&self, record: &WorldRecord, auth: Option<GitAuth>) -> WorldGit {
+        let dir = self.inner.paths.world_dir(&record.repo_name);
+        let url = format!("https://github.com/{}.git", record.repo_full_name);
+        WorldGit::open(self.inner.git.clone(), &dir, &url, auth)
+    }
+
+    async fn clone_dir(&self, world: &str) -> Result<PathBuf> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        if !dir.join(".git").exists() {
+            return Err(Error::not_ready(
+                "The world has not been cloned yet. Start hosting once to download it.",
+            ));
+        }
+        Ok(dir)
+    }
+
+    pub async fn record(&self, world: &str) -> Result<WorldRecord> {
+        self.inner
+            .index
+            .read()
+            .await
+            .get(world)
+            .cloned()
+            .ok_or_else(|| Error::invalid(format!("Unknown world: {world}")))
+    }
+
+    async fn index_upsert(&self, record: WorldRecord) -> Result<()> {
+        let mut index = self.inner.index.write().await;
+        index.upsert(record);
+        index.save(&self.inner.paths.index_file())
+    }
+
+    fn world_dir(&self, record: &WorldRecord) -> Result<PathBuf> {
+        if !repo_name_is_syncraft(&record.repo_name) || record.repo_name.contains(['/', '\\']) {
+            return Err(Error::invalid(
+                "World id is not a valid Syncraft repository.",
+            ));
+        }
+        Ok(self.inner.paths.world_dir(&record.repo_name))
+    }
+
+    async fn identity(&self) -> Result<Arc<DeviceIdentity>> {
+        let mut guard = self.inner.identity.lock().await;
+        if let Some(identity) = guard.as_ref() {
+            return Ok(identity.clone());
+        }
+        match DeviceIdentity::load_or_create(&self.inner.paths.iroh_key_file()) {
+            Ok(identity) => {
+                let identity = Arc::new(identity);
+                *guard = Some(identity.clone());
+                Ok(identity)
+            }
+            Err(err) => {
+                *self.inner.iroh_error.write().await = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn identity_id_optional(&self) -> Option<String> {
+        self.identity().await.ok().map(|i| i.public_id())
+    }
+
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.inner.events.send(event);
+    }
+
+    fn emit_progress(
+        &self,
+        world: Option<&str>,
+        task: &str,
+        pct: Option<f32>,
+        detail: Option<String>,
+    ) {
+        self.emit(CoreEvent::Progress {
+            world: world.map(str::to_string),
+            task: task.to_string(),
+            pct,
+            detail,
+        });
+    }
+
+    fn progress_callback(
+        &self,
+        world: Option<&str>,
+        task: &str,
+        _total_hint: Option<u64>,
+    ) -> ProgressCallback {
+        let sender = self.inner.events.clone();
+        let world = world.map(str::to_string);
+        let task = task.to_string();
+        let last = Arc::new(std::sync::Mutex::new(101u8));
+        Arc::new(move |done, total| {
+            let pct = total
+                .filter(|t| *t > 0)
+                .map(|t| ((done as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8);
+            let changed = {
+                let mut guard = last.lock().unwrap();
+                if pct.is_some() && Some(*guard) != pct {
+                    *guard = pct.unwrap_or(0);
+                    true
+                } else {
+                    pct.is_none()
+                }
+            };
+            if changed {
+                let _ = sender.send(CoreEvent::Progress {
+                    world: world.clone(),
+                    task: task.clone(),
+                    pct: pct.map(|p| p as f32 / 100.0),
+                    detail: None,
+                });
+            }
+        })
+    }
+
+    fn server_line_sink(&self, world: &str) -> LineSink {
+        let core = self.clone();
+        let world = world.to_string();
+        Arc::new(move |line, _stderr| {
+            {
+                if let Ok(mut history) = core.inner.console_history.try_lock() {
+                    let entry = history.entry(world.clone()).or_default();
+                    entry.push(line.clone());
+                    if entry.len() > 2000 {
+                        entry.drain(0..entry.len() - 2000);
+                    }
+                }
+            }
+            core.emit(CoreEvent::ConsoleLine {
+                world: world.clone(),
+                line: line.clone(),
+            });
+            if line.contains("Done (") {
+                let core = core.clone();
+                let world = world.clone();
+                tokio::spawn(async move {
+                    core.set_server_status(
+                        &world,
+                        ServerStatus {
+                            phase: ServerPhase::Running,
+                            detail: None,
+                            exit_code: None,
+                        },
+                    )
+                    .await;
+                });
+            }
+        })
+    }
+
+    fn bridge_log_sink(&self, world: &str) -> Arc<dyn Fn(String) + Send + Sync> {
+        let core = self.clone();
+        let world = world.to_string();
+        Arc::new(move |line| {
+            core.emit(CoreEvent::ConsoleLine {
+                world: world.clone(),
+                line,
+            });
+        })
+    }
+
+    async fn set_server_status(&self, world: &str, status: ServerStatus) {
+        self.inner
+            .last_server
+            .write()
+            .await
+            .insert(world.to_string(), status.clone());
+        self.emit(CoreEvent::ServerState {
+            world: world.to_string(),
+            status,
+        });
+    }
+
+    fn spawn_server_monitor(
+        &self,
+        world: &str,
+        session: Arc<HostSession>,
+        bridge: Arc<HostBridge>,
+    ) {
+        let core = self.clone();
+        let world = world.to_string();
+        let session_id = session.lock.session.clone();
+        tokio::spawn(async move {
+            let exit = session.server.wait().await;
+            bridge.stop().await;
+            {
+                let mut servers = core.inner.servers.lock().await;
+                if servers
+                    .get(&world)
+                    .map(|s| s.lock.session == session_id)
+                    .unwrap_or(false)
+                {
+                    servers.remove(&world);
+                }
+            }
+            let status = exit.status();
+            core.inner
+                .last_server
+                .write()
+                .await
+                .insert(world.clone(), status.clone());
+            core.emit(CoreEvent::ServerState {
+                world: world.clone(),
+                status,
+            });
+            core.emit(CoreEvent::WorldsChanged);
+        });
+    }
+
+    async fn stop_all_bridges(&self) {
+        let bridges: Vec<_> = self
+            .inner
+            .clients
+            .lock()
+            .await
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        for bridge in bridges {
+            bridge.stop().await;
+        }
+    }
+
+    fn warn_tests_only(&self, _what: &str) {}
+
+    pub async fn bridge_status(&self, world: &str) -> Option<String> {
+        let clients = self.inner.clients.lock().await;
+        let bridge = clients.get(world)?;
+        Some(bridge.address())
+    }
+
+    pub async fn bridge_error(&self, world: &str) -> Option<String> {
+        let clients = self.inner.clients.lock().await;
+        let bridge = clients.get(world)?.clone();
+        bridge.last_error().await
+    }
+
+    pub async fn world_members(&self, world: &str) -> Result<WorldConfig> {
+        Ok(self.world_state(world).await?.config)
+    }
+}
+
+fn refresh_index_from_disk(paths: &DataPaths, index: &mut WorldIndex) {
+    let Ok(entries) = std::fs::read_dir(paths.worlds_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !repo_name_is_syncraft(&name) || index.get(&name).is_some() {
+            continue;
+        }
+        let Ok(config) = WorldConfig::load(&entry.path().join("syncraft.toml")) else {
+            continue;
+        };
+        index.upsert(WorldRecord {
+            repo_name: name.clone(),
+            repo_full_name: format!("{}/{}", config.owner().github, name),
+            owner: config.owner().github.clone(),
+            name: config.name.clone(),
+            minecraft_version: config.minecraft_version.clone(),
+            added_at: Utc::now(),
+        });
+    }
+}
+
+fn verify_world_dir(paths: &DataPaths, dir: &Path) -> Result<()> {
+    let worlds = paths.worlds_dir();
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| Error::storage(format!("Could not resolve {}: {e}", dir.display())))?;
+    let worlds = worlds
+        .canonicalize()
+        .map_err(|e| Error::storage(format!("Could not resolve data folder: {e}")))?;
+    if !dir.starts_with(&worlds) || dir == worlds {
+        return Err(Error::storage(
+            "Refusing to delete a folder outside Syncraft's worlds directory.",
+        ));
+    }
+    Ok(())
+}
+
+fn split_full_name(record: &WorldRecord) -> Result<(&str, &str)> {
+    record.repo_full_name.split_once('/').ok_or_else(|| {
+        Error::invalid("The world's GitHub repository name is malformed. Re-add the world.")
+    })
+}
+
+#[allow(dead_code)]
+fn _keep_imports(_: BTreeMap<(), ()>) {}
+
+pub use crate::github::invites;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::auth::MemoryTokenStore;
+
+    async fn test_core(dir: &Path) -> Core {
+        Core::load(CoreOptions {
+            data_dir: Some(dir.to_path_buf()),
+            allow_browser_open: false,
+            token_store: Some(Arc::new(MemoryTokenStore::default())),
+            ..CoreOptions::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn seed_world(dir: &Path) {
+        let world = dir.join("worlds").join("syncraft-friends");
+        std::fs::create_dir_all(world.join(".git")).unwrap();
+        let mut config = WorldConfig::new_owned("Friends", "1.21.4", "alice");
+        config.members[0].minecraft = "AliceMC".into();
+        std::fs::write(world.join("syncraft.toml"), config.to_toml().unwrap()).unwrap();
+        let lock = LockFile::new("alice", "Alice-PC", "abc");
+        lock.save(&world.join("host.lock.json")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_health_without_github_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(dir.path()).await;
+        let health = core.health().await;
+        assert!(!health.github_configured);
+        assert!(health.user.is_none());
+        assert!(health.data_dir.exists());
+        let err = core.login().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+    }
+
+    #[tokio::test]
+    async fn discovers_a_cloned_world_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("worlds")).unwrap();
+        seed_world(dir.path());
+        let core = test_core(dir.path()).await;
+        let worlds = core.list_worlds().await;
+        assert_eq!(worlds.len(), 1);
+        assert_eq!(worlds[0].record.repo_name, "syncraft-friends");
+        assert!(worlds[0].local_copy);
+        assert_eq!(worlds[0].lock.as_ref().unwrap().holder, "alice");
+    }
+
+    #[tokio::test]
+    async fn world_state_reads_local_members_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("worlds")).unwrap();
+        seed_world(dir.path());
+        let core = test_core(dir.path()).await;
+        let state = core.world_state("syncraft-friends").await.unwrap();
+        assert_eq!(state.config.name, "Friends");
+        assert_eq!(state.lock.unwrap().device, "Alice-PC");
+        assert!(state.local_copy);
+        assert_eq!(state.bridge_location.as_deref(), Some("localhost:25565"));
+    }
+
+    #[tokio::test]
+    async fn eula_and_delete_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("worlds")).unwrap();
+        seed_world(dir.path());
+        let core = test_core(dir.path()).await;
+        assert!(core.needs_eula("syncraft-friends").await);
+        core.accept_eula("syncraft-friends").await.unwrap();
+        assert!(!core.needs_eula("syncraft-friends").await);
+        std::fs::remove_file(dir.path().join("worlds/syncraft-friends/host.lock.json")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("worlds/syncraft-friends/.git")).unwrap();
+        core.delete_local_copy("syncraft-friends").await.unwrap();
+        assert!(!dir.path().join("worlds/syncraft-friends").exists());
+        assert_eq!(core.list_worlds().await.len(), 1);
+        assert!(!core.list_worlds().await[0].local_copy);
+    }
+
+    #[tokio::test]
+    async fn creates_a_private_repo_and_does_not_overwrite_the_generated_readme() {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "login": "alice", "id": 1
+            })))
+            .mount(&server)
+            .await;
+        let repo = json!({
+            "id": 42, "name": "syncraft-friends-smp",
+            "full_name": "alice/syncraft-friends-smp", "private": true,
+            "owner": {"login": "alice"}, "default_branch": "main"
+        });
+        Mock::given(method("POST"))
+            .and(path("/user/repos"))
+            .and(body_partial_json(
+                json!({"private": true, "auto_init": true}),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(repo.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/alice/syncraft-friends-smp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(repo))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(
+                r"^/repos/alice/syncraft-friends-smp/contents/.*",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": {"sha": "abc"}, "commit": {"sha": "def"}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        store
+            .seed(
+                "test-token",
+                crate::github::auth::GithubUser {
+                    login: "alice".into(),
+                    id: 1,
+                    name: None,
+                    avatar_url: None,
+                    html_url: None,
+                },
+            )
+            .await;
+        let core = Core::load(CoreOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            client_id: Some("test-client".into()),
+            token_store: Some(store),
+            api_base: Some(server.uri()),
+            allow_browser_open: false,
+            ..CoreOptions::default()
+        })
+        .await
+        .unwrap();
+        let record = core
+            .create_world_repository("Friends SMP", "1.21.4", 4096)
+            .await
+            .unwrap();
+        assert_eq!(record.repo_full_name, "alice/syncraft-friends-smp");
+        assert_eq!(core.list_worlds().await.len(), 1);
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("syncraft.toml")));
+        assert!(paths.iter().any(|p| p.ends_with(".gitattributes")));
+        assert!(paths.iter().any(|p| p.ends_with(".gitignore")));
+        assert!(!paths.iter().any(|p| p.ends_with("README.md")));
+    }
+
+    #[tokio::test]
+    async fn preferences_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(dir.path()).await;
+        let mut prefs = core.config().await.prefs("syncraft-friends");
+        prefs.ram_mb = 6144;
+        prefs.server_port = 25570;
+        core.set_prefs("syncraft-friends", prefs.clone())
+            .await
+            .unwrap();
+        let core2 = test_core(dir.path()).await;
+        assert_eq!(core2.config().await.prefs("syncraft-friends"), prefs);
+    }
+}

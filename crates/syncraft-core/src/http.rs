@@ -1,0 +1,330 @@
+//! Shared HTTP and streaming-download plumbing.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::header::{ACCEPT, USER_AGENT};
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::error::{Error, Result};
+
+pub const USER_AGENT_VALUE: &str = "Syncraft/0.1 (+https://github.com/syncraft/syncraft)";
+
+pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checksum {
+    Sha1(String),
+    Sha256(String),
+}
+
+impl Checksum {
+    pub fn verify(&self, path: &Path) -> Result<()> {
+        let actual = match self {
+            Self::Sha1(_) => crate::fsutil::sha1_file(path)?,
+            Self::Sha256(expected) => sha256_file(path, expected)?,
+        };
+        let expected = match self {
+            Self::Sha1(value) | Self::Sha256(value) => value.to_ascii_lowercase(),
+        };
+        if actual.to_ascii_lowercase() != expected {
+            return Err(Error::network(format!(
+                "The download was corrupted (checksum mismatch: expected {expected}, got {actual}). Try again."
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn sha256_file(path: &Path, _expected: &str) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Clone)]
+pub struct HttpClient {
+    client: Client,
+}
+
+impl HttpClient {
+    pub fn new() -> Result<Self> {
+        let client = Client::builder()
+            .user_agent(USER_AGENT_VALUE)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
+        Ok(Self { client })
+    }
+
+    pub fn raw(&self) -> &Client {
+        &self.client
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let response = self.get(url).await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::network(format!("The server returned unexpected JSON: {e}")))
+    }
+
+    pub async fn get(&self, url: &str) -> Result<Response> {
+        let response = self
+            .client
+            .get(url)
+            .header(ACCEPT, "application/json")
+            .send()
+            .await?;
+        Self::ensure_success(response).await
+    }
+
+    async fn ensure_success(response: Response) -> Result<Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(http_status_error(status, &body))
+    }
+
+    /// Download to `destination`, retrying transient failures up to three times.
+    /// The checksum is verified before the file is moved into place.
+    pub async fn download(
+        &self,
+        url: &str,
+        destination: &Path,
+        checksum: Option<Checksum>,
+        progress: Option<ProgressCallback>,
+    ) -> Result<()> {
+        if let (Some(parent), Some(checksum)) = (destination.parent(), checksum.as_ref()) {
+            std::fs::create_dir_all(parent)?;
+            if destination.exists() && checksum.verify(destination).is_ok() {
+                if let Some(cb) = &progress {
+                    let len = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
+                    cb(len, Some(len));
+                }
+                return Ok(());
+            }
+        }
+        let mut last_error = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            }
+            match self
+                .download_once(url, destination, checksum.as_ref(), progress.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = matches!(err.kind, crate::error::ErrorKind::Network);
+                    last_error = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::network("Download failed.")))
+    }
+
+    async fn download_once(
+        &self,
+        url: &str,
+        destination: &Path,
+        checksum: Option<&Checksum>,
+        progress: Option<ProgressCallback>,
+    ) -> Result<()> {
+        let response = self.client.get(url).send().await?;
+        let response = Self::ensure_success(response).await?;
+        let total = response.content_length();
+        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".download-{}.part", uuid::Uuid::new_v4()));
+        let result = async {
+            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut stream = response.bytes_stream();
+            let mut downloaded = 0u64;
+            if let Some(cb) = &progress {
+                cb(0, total);
+            }
+            while let Some(chunk) = stream.next().await {
+                let chunk =
+                    chunk.map_err(|e| Error::network(format!("Download interrupted: {e}")))?;
+                file.write_all(&chunk).await?;
+                downloaded += chunk.len() as u64;
+                if let Some(cb) = &progress {
+                    cb(downloaded, total);
+                }
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+            drop(file);
+            if let Some(checksum) = checksum {
+                checksum.verify(&tmp)?;
+            }
+            // Windows cannot rename over an existing file.
+            if destination.exists() {
+                std::fs::remove_file(destination)?;
+            }
+            std::fs::rename(&tmp, destination)?;
+            if let Some(cb) = &progress {
+                cb(downloaded, total);
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result
+    }
+
+    pub async fn request_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&serde_json::Value>,
+        accept: &str,
+    ) -> Result<T> {
+        let bytes = self.request_bytes(method, url, token, body, accept).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::github(format!("GitHub returned unexpected JSON: {e}")))
+    }
+
+    pub async fn request_bytes(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&serde_json::Value>,
+        accept: &str,
+    ) -> Result<Vec<u8>> {
+        let (_, bytes) = self
+            .request_status(method, url, token, body, accept)
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Perform a GitHub request and return its status and body. Errors include the status so
+    /// callers can treat 404/409 specially.
+    pub async fn request_status(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&serde_json::Value>,
+        accept: &str,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header(ACCEPT, accept)
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(github_status_error(status, &headers, &bytes));
+        }
+        Ok((status, bytes.to_vec()))
+    }
+}
+
+pub fn http_status_error(status: StatusCode, body: &str) -> Error {
+    let detail = body.lines().next().unwrap_or("").trim();
+    let error = match status {
+        StatusCode::NOT_FOUND => Error::network("The requested file was not found (HTTP 404).")
+            .with_action("Check your connection, or pick a different Minecraft version."),
+        StatusCode::TOO_MANY_REQUESTS => Error::network(
+            "The server is rate-limiting requests. Syncraft will not hammer it; wait a minute and retry.",
+        ),
+        s if s.is_server_error() => Error::network(format!(
+            "The server is having trouble (HTTP {}). Try again shortly.",
+            s.as_u16()
+        )),
+        s => Error::network(format!("HTTP {}: {detail}", s.as_u16())),
+    };
+    error.with_status(status.as_u16())
+}
+
+fn github_status_error(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Error {
+    let text = String::from_utf8_lossy(body);
+    let message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.lines().next().unwrap_or("").to_string());
+    let error = match status {
+        StatusCode::UNAUTHORIZED => {
+            Error::auth("GitHub rejected the saved sign-in. Sign in again to refresh access.")
+                .with_action("Sign out, then sign in with GitHub.")
+        }
+        StatusCode::FORBIDDEN => {
+            if let Some(reset) = headers
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+            {
+                Error::github(format!(
+                    "GitHub denied the request or the rate limit was reached (resets at Unix time {reset}): {message}"
+                ))
+                .with_action("Wait for the rate limit to reset, or check the GitHub App permissions.")
+            } else {
+                Error::github(format!("GitHub denied the request: {message}"))
+                    .with_action("Check that the Syncraft GitHub App has the required permissions.")
+            }
+        }
+        StatusCode::NOT_FOUND => Error::github(format!(
+            "GitHub could not find that repository or file. If you were invited, accept the invitation first. ({message})"
+        )),
+        StatusCode::CONFLICT => Error::conflict(format!(
+            "GitHub rejected the update because the file changed remotely. Refresh and try again. ({message})"
+        )),
+        s => Error::github(format!("GitHub API error (HTTP {}): {message}", s.as_u16())),
+    };
+    error.with_status(status.as_u16())
+}
+
+pub fn temp_download_path(parent: &Path, hint: &str) -> PathBuf {
+    let safe: String = hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    parent.join(format!(".stage-{}-{safe}", uuid::Uuid::new_v4()))
+}

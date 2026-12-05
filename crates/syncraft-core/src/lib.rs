@@ -1,0 +1,33 @@
+//! UI-free core logic for Syncraft.
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod facade;
+pub mod fsutil;
+pub mod github;
+pub mod http;
+pub mod jre;
+pub mod members;
+pub mod models;
+pub mod mojang;
+pub mod net;
+pub mod paths;
+pub mod secret;
+pub mod server;
+pub mod sync;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub use error::{Error, ErrorKind, Result};
+pub use events::{CoreEvent, ProgressView, WorldCard};
+pub use facade::{
+    AcceptInviteResult, Core, CoreHealth, CoreOptions, InstalledJre, RuntimeArtifacts,
+};
+pub use models::{
+    InviteResult, JoinState, LockFile, Member, PendingInvite, ServerPhase, ServerStatus,
+    SyncStatus, VersionEntry, WorldConfig, WorldRecord, WorldState,
+};
