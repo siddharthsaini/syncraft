@@ -16,6 +16,8 @@ use crate::secret::SecretString;
 
 pub const KEYRING_SERVICE: &str = "syncraft";
 pub const KEYRING_ACCOUNT: &str = "github";
+/// Separate keychain entry for the classic OAuth token used only for repository invitations.
+pub const INVITE_KEYRING_ACCOUNT: &str = "github-invites";
 pub const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 pub const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 pub const DEFAULT_API_URL: &str = "https://api.github.com";
@@ -91,11 +93,24 @@ pub trait TokenStore: Send + Sync {
 
 pub struct KeyringTokenStore {
     fallback_path: PathBuf,
+    account: String,
 }
 
 impl KeyringTokenStore {
     pub fn new(fallback_path: PathBuf) -> Self {
-        Self { fallback_path }
+        Self {
+            fallback_path,
+            account: KEYRING_ACCOUNT.to_string(),
+        }
+    }
+
+    /// A second, independent keychain item (for example the invitation OAuth token) so it never
+    /// overwrites the main GitHub App session.
+    pub fn with_account(account: impl Into<String>, fallback_path: PathBuf) -> Self {
+        Self {
+            fallback_path,
+            account: account.into(),
+        }
     }
 }
 
@@ -103,8 +118,9 @@ impl KeyringTokenStore {
 impl TokenStore for KeyringTokenStore {
     async fn load(&self) -> Result<Option<(String, GithubUser)>> {
         let fallback = self.fallback_path.clone();
+        let account = self.account.clone();
         let from_keyring = tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)?;
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)?;
             entry.get_password()
         })
         .await
@@ -123,8 +139,9 @@ impl TokenStore for KeyringTokenStore {
 
     async fn save(&self, payload: &str) -> Result<bool> {
         let payload_owned = payload.to_string();
+        let account = self.account.clone();
         let keyring_result = tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)?;
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)?;
             entry.set_password(&payload_owned)
         })
         .await
@@ -139,8 +156,9 @@ impl TokenStore for KeyringTokenStore {
     }
 
     async fn clear(&self) -> Result<()> {
-        let deletion = tokio::task::spawn_blocking(|| {
-            let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) else {
+        let account = self.account.clone();
+        let deletion = tokio::task::spawn_blocking(move || {
+            let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account) else {
                 // No OS store available means no keychain copy could exist.
                 return Ok::<(), String>(());
             };
@@ -250,6 +268,9 @@ pub struct AuthManager {
     device_code_url: String,
     token_url: String,
     api_base: String,
+    /// OAuth scope requested in the device flow. `None` for the GitHub App (apps use fine-grained
+    /// permissions, not scopes); `Some("repo:invite")` for the invitation OAuth app.
+    scope: Option<String>,
 }
 
 struct Session {
@@ -268,7 +289,14 @@ impl AuthManager {
             device_code_url: DEVICE_CODE_URL.to_string(),
             token_url: TOKEN_URL.to_string(),
             api_base: DEFAULT_API_URL.to_string(),
+            scope: None,
         }
+    }
+
+    /// Request an OAuth scope during the device flow. Only classic OAuth apps honour this.
+    pub fn with_scope(mut self, scope: &str) -> Self {
+        self.scope = Some(scope.to_string());
+        self
     }
 
     #[cfg(test)]
@@ -357,20 +385,24 @@ impl AuthManager {
 
     pub async fn start_device_flow(&self) -> Result<DeviceCode> {
         let client_id = self.client_id()?;
+        let mut form = vec![("client_id", client_id)];
+        if let Some(scope) = self.scope.as_deref() {
+            form.push(("scope", scope));
+        }
         let response = self
             .http
             .raw()
             .post(&self.device_code_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::USER_AGENT, crate::http::USER_AGENT_VALUE)
-            .form(&[("client_id", client_id)])
+            .form(&form)
             .send()
             .await?;
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
             return Err(Error::auth(format!(
-                "GitHub did not start the sign-in flow (HTTP {}). Check that Device Flow is enabled for the GitHub App.",
+                "GitHub did not start the sign-in flow (HTTP {}). Check that Device Flow is enabled for the app.",
                 status.as_u16()
             )));
         }
@@ -707,6 +739,61 @@ mod flow_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn invite_flow_requests_the_repo_invite_scope() {
+        let server = MockServer::start().await;
+        // The invitation device flow must ask for `repo:invite`, otherwise the OAuth token cannot
+        // see private repository invitations before acceptance.
+        Mock::given(method("POST"))
+            .and(path("/login/device/code"))
+            .and(wiremock::matchers::body_string_contains(
+                "scope=repo%3Ainvite",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "invite-device",
+                "user_code": "INVT-1234",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 900,
+                "interval": 1
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "gho_invite_token",
+                "token_type": "bearer",
+                "scope": "repo:invite"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "login": "alice", "id": 1, "name": "Alice"
+            })))
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(MemoryTokenStore::default());
+        let auth = AuthManager::new(
+            HttpClient::new().unwrap(),
+            Some("invite-client-id".into()),
+            store.clone(),
+        )
+        .with_scope("repo:invite")
+        .with_endpoints(
+            &format!("{}/login/device/code", server.uri()),
+            &format!("{}/login/oauth/access_token", server.uri()),
+        )
+        .with_api_base(&server.uri());
+        let code = auth.start_device_flow().await.unwrap();
+        let poll = auth.poll_once(&code).await.unwrap();
+        assert!(matches!(poll, LoginPoll::Authorized { .. }));
+        let payload = store.load().await.unwrap().unwrap().0;
+        assert!(payload.contains("gho_invite_token"));
+    }
 
     #[tokio::test]
     async fn device_flow_authorizes_and_persists() {

@@ -119,6 +119,16 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   `.gitattributes` and `.gitignore`; it does not overwrite GitHub's generated README.
 - **Invitation listing** is `GET /user/repository_invitations`; accepting is
   `PATCH /user/repository_invitations/{id}`; declining is `DELETE /user/repository_invitations/{id}`.
+- **Private invitations are invisible to a GitHub App user token before acceptance.** Live evidence
+  (2026-12-07, account `sidxharth`): the app token listed an invitation to the **public**
+  `esp32-smart-air-purifier` repo but not the active invitation to the **private**
+  `siddharthsaini/syncraft-test-server`, while GitHub's web page showed it. This is the user-access
+  side of the user/app intersection, not an app permission: granting every app permission does not
+  fix it. The documented remedy is a classic OAuth token with `repo:invite` (a plain user token),
+  used only for the invitation endpoints. Syncraft implements this as an optional second device
+  flow (`SYNCRAFT_INVITE_CLIENT_ID` / `[github] invite_client_id`), stored under a separate keychain
+  item (`syncraft/github-invites`). Without it, private pending requests are handled by the
+  `syncraft:invite` link or the browser accept fallback.
 - **Authorization is not installation.** A friend authorizing the app does not install it on their
   own account, and does not grant access to other repos.
 
@@ -133,6 +143,11 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
 5. No runtime Client ID setup is needed: `Iv23li5LAvR6NvPq92G3` is embedded in
    `config::BUNDLED_GITHUB_CLIENT_ID`. To use a different app, replace that constant (or set
    `SYNCRAFT_GITHUB_CLIENT_ID` for development). Never add a client secret; Syncraft never reads one.
+6. Optional: register a **classic OAuth app** with Device Flow and the `repo:invite` scope, and set
+   `SYNCRAFT_INVITE_CLIENT_ID` or `[github] invite_client_id` in `config/app.toml`. Disable
+   expiring tokens (refresh would need the client secret). This token is used only for
+   `GET/PATCH/DELETE /user/repository_invitations*`; it is what makes private pending invitations
+   visible before acceptance. Never embed its client secret.
 
 ## Mojang and Java (plan §4.1)
 

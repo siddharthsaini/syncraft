@@ -289,12 +289,19 @@ struct AppFile {
 #[derive(Debug, Clone, Deserialize, Default)]
 struct GithubFile {
     client_id: Option<String>,
+    /// Client ID of the classic OAuth app used only for `repo:invite` (private invitations).
+    invite_client_id: Option<String>,
 }
 
 /// Public Client ID of Syncraft's registered GitHub App. A Client ID is not a secret; it is the
 /// public identifier that lets "Continue with GitHub" start the official device flow without any
 /// end-user configuration.
 pub const BUNDLED_GITHUB_CLIENT_ID: Option<&str> = Some("Iv23li5LAvR6NvPq92G3");
+
+/// Public Client ID of the classic OAuth app used only for `repo:invite` (private invitation
+/// listing). The release builder registers that app and sets this constant; it is not a secret.
+/// `None` until then, in which case Syncraft falls back to the link/browser flow.
+pub const BUNDLED_INVITE_CLIENT_ID: Option<&str> = Some("Ov23liagtuQNMzSObcqK");
 
 /// Resolve the GitHub App Client ID.
 ///
@@ -315,6 +322,34 @@ pub fn github_client_id(paths: &DataPaths) -> Option<String> {
     }
     for candidate in app_config_candidates(paths) {
         if let Some(id) = read_client_id(&candidate) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Resolve the classic OAuth app Client ID used only for repository invitations.
+///
+/// GitHub App user tokens cannot see private repository invitations before the invitee accepts
+/// (the user has no access to the repo yet), so a `repo:invite` OAuth token is used for
+/// `GET/PATCH/DELETE /user/repository_invitations*`. There is no bundled ID: register a small
+/// classic OAuth app (Device Flow + `repo:invite`) and set `SYNCRAFT_INVITE_CLIENT_ID` or
+/// `[github] invite_client_id` in `config/app.toml`.
+pub fn github_invite_client_id(paths: &DataPaths) -> Option<String> {
+    if let Ok(value) = std::env::var("SYNCRAFT_INVITE_CLIENT_ID") {
+        let trimmed = value.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(id) = BUNDLED_INVITE_CLIENT_ID
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    for candidate in app_config_candidates(paths) {
+        if let Some(id) = read_invite_client_id(&candidate) {
             return Some(id);
         }
     }
@@ -344,6 +379,15 @@ fn read_client_id(path: &Path) -> Option<String> {
     let app: AppFile = toml::from_str(&text).ok()?;
     app.github
         .and_then(|g| g.client_id)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+fn read_invite_client_id(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let app: AppFile = toml::from_str(&text).ok()?;
+    app.github
+        .and_then(|g| g.invite_client_id)
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
 }

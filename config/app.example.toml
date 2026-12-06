@@ -7,3 +7,11 @@
 # in this file or in the binary.
 [github]
 client_id = "Iv1.example000000000"
+
+# Optional: classic OAuth app used only for private repository invitations
+# (`repo:invite`). GitHub App user tokens cannot see a private repo invitation
+# before the invitee accepts, so this second token lists them automatically.
+# Register a classic OAuth app with Device Flow enabled and Expire user access
+# tokens disabled, then paste its public Client ID here (or set
+# SYNCRAFT_INVITE_CLIENT_ID). No client secret is ever used.
+invite_client_id = "Ov23li.example000000000"

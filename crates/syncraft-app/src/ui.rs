@@ -764,7 +764,6 @@ impl SyncraftApp {
             );
         }
         let mut card = panel_card()
-            .max_w(px(760.))
             .child(g::setting_row_stacked(
                 "World name",
                 Some(
@@ -1778,6 +1777,20 @@ impl SyncraftApp {
                 ))
                 .child(list),
         );
+        let hosting_me = world
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.holder.eq_ignore_ascii_case(&user));
+        let waiting_members = world.config.members.iter().any(|member| {
+            member.iroh_id.trim().is_empty() && !member.github.eq_ignore_ascii_case(&user)
+        });
+        if hosting_me && waiting_members {
+            page = page.child(
+                tile().child(g::card_note(
+                    "A pending member has not linked their device yet. Stop hosting, let them accept the request, then start hosting again — the bridge's allowed list is fixed for a hosting session.",
+                )),
+            );
+        }
         if is_owner {
             page = page.child(
                 tile()
@@ -2160,6 +2173,119 @@ impl SyncraftApp {
             .child(danger)
     }
 
+    /// Card for the optional `repo:invite` OAuth session. Hidden until a client ID is configured.
+    fn invite_auth_card(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.invite_auth.configured {
+            return None;
+        }
+        let connected = self.invite_auth.connected.clone();
+        let current = self.invite_auth_is_current();
+        if let Some(code) = self.invite_auth.device_code.clone() {
+            return Some(
+                tile()
+                    .gap(px(8.))
+                    .child(g::card_heading("Turn on private invite sync"))
+                    .child(g::card_note(
+                        "GitHub App tokens cannot see invitations to private repos before you accept. Enter this code at github.com/login/device to let Syncraft list them for you.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                g::text(26., FontWeight::SEMIBOLD, ink::FULL)
+                                    .font_family(g::MONO)
+                                    .child(code.user_code),
+                            )
+                            .child(
+                                g::button("copy-invite-auth-code", "Copy code", g::Kind::Secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_invite_auth_code(cx)
+                                    })),
+                            )
+                            .child(
+                                g::button("open-invite-auth", "Open GitHub", g::Kind::Primary)
+                                    .on_click(
+                                        cx.listener(|this, _, _, _| this.open_invite_auth_url()),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        if connected.is_some() && current {
+            let login = connected
+                .as_ref()
+                .map(|user| user.login.clone())
+                .unwrap_or_default();
+            return Some(
+                tile()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                g::text(13., FontWeight::NORMAL, ink::NOTE).child(format!(
+                                    "Private invite sync is on for @{login}."
+                                )),
+                            )
+                            .child(
+                                g::button("disconnect-invite-auth", "Disconnect", g::Kind::Ghost)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.disconnect_invite_auth()
+                                    })),
+                            ),
+                    )
+                    .child(g::card_note(
+                        "Private world invitations now appear here automatically, before you accept them.",
+                    )),
+            );
+        }
+        let detail = match &connected {
+            Some(old) => format!(
+                "Connected as @{}, but you are signed in as @{}. Reconnect to list this account's private invitations.",
+                old.login,
+                self.user.as_ref().map(|u| u.login.clone()).unwrap_or_default()
+            ),
+            None => "GitHub App tokens cannot see invitations to private repos before you accept. Connect an invitation-only token to list them here automatically.".to_string(),
+        };
+        Some(
+            tile().gap(px(8.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(g::card_heading("Private invites"))
+                            .child(g::card_note(detail)),
+                    )
+                    .child(
+                        g::button(
+                            "connect-invite-auth",
+                            if self.invite_auth.starting {
+                                "Connecting…"
+                            } else {
+                                "Turn on private invites"
+                            },
+                            g::Kind::Primary,
+                        )
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, _| this.start_invite_auth())),
+                    ),
+            ),
+        )
+    }
+
     fn requests_page(&mut self, cx: &mut Context<Self>) -> Div {
         let requests = self.invitations.clone();
         let worlds = self.worlds.clone();
@@ -2195,6 +2321,9 @@ impl SyncraftApp {
                     ),
                 ),
         );
+        if let Some(card) = self.invite_auth_card(cx) {
+            page = page.child(div().mb(px(12.)).child(card));
+        }
         page = page.child(
             div().mb(px(12.)).child(
                 tile()
@@ -2208,10 +2337,16 @@ impl SyncraftApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().w(px(480.)).child(self.link_input.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.link_input.clone()),
+                            )
                             .child(
                                 g::button("add-invite-link", "Add request", g::Kind::Primary)
                                     .h(px(44.))
+                                    .flex_none()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.fetch_invite_link(cx)
                                     })),

@@ -12,7 +12,9 @@ use crate::config::{self, DeviceConfig, WorldPrefs};
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{CoreEvent, WorldCard};
 use crate::github::api::GithubApi;
-use crate::github::auth::{AuthManager, DeviceCode, GithubUser, KeyringTokenStore, TokenStore};
+use crate::github::auth::{
+    AuthManager, DeviceCode, GithubUser, INVITE_KEYRING_ACCOUNT, KeyringTokenStore, TokenStore,
+};
 use crate::github::invites::AcceptOutcome;
 use crate::http::{HttpClient, ProgressCallback};
 use crate::jre::{JavaInstall, JreManager};
@@ -41,6 +43,8 @@ const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub struct CoreOptions {
     pub data_dir: Option<PathBuf>,
     pub client_id: Option<String>,
+    /// Classic OAuth app client ID used only for `repo:invite` (private invitation listing).
+    pub invite_client_id: Option<String>,
     pub git: Option<Arc<dyn GitBackend>>,
     pub token_store: Option<Arc<dyn TokenStore>>,
     pub allow_browser_open: bool,
@@ -63,6 +67,10 @@ pub struct CoreHealth {
     pub git_error: Option<String>,
     pub github_configured: bool,
     pub user: Option<GithubUser>,
+    /// Whether the invitation OAuth app client ID is configured on this device.
+    pub invite_configured: bool,
+    /// The account the invitation OAuth token belongs to (may differ from `user`).
+    pub invite_user: Option<GithubUser>,
     pub data_dir: PathBuf,
     pub device_name: String,
     pub iroh_id: Option<String>,
@@ -104,6 +112,8 @@ struct CoreInner {
     jre: JreManager,
     git: Arc<dyn GitBackend>,
     auth: Arc<AuthManager>,
+    /// Second, narrowly scoped (`repo:invite`) OAuth session used only for invitation endpoints.
+    invite_auth: Arc<AuthManager>,
     events: broadcast::Sender<CoreEvent>,
     config: RwLock<DeviceConfig>,
     index: RwLock<WorldIndex>,
@@ -160,6 +170,21 @@ impl Core {
             auth_manager = auth_manager.with_api_base(base);
         }
         let auth = Arc::new(auth_manager);
+        let invite_client_id = options
+            .invite_client_id
+            .clone()
+            .or_else(|| config::github_invite_client_id(&paths));
+        let invite_store: Arc<dyn TokenStore> = Arc::new(KeyringTokenStore::with_account(
+            INVITE_KEYRING_ACCOUNT,
+            paths.invite_secrets_file(),
+        ));
+        let mut invite_auth_manager =
+            AuthManager::new(http.clone(), invite_client_id, invite_store)
+                .with_scope("repo:invite");
+        if let Some(base) = &options.api_base {
+            invite_auth_manager = invite_auth_manager.with_api_base(base);
+        }
+        let invite_auth = Arc::new(invite_auth_manager);
         let git: Arc<dyn GitBackend> = options.git.clone().unwrap_or_else(|| Arc::new(SystemGit));
         let events = broadcast::channel(1024).0;
         let core = Self {
@@ -171,6 +196,7 @@ impl Core {
                 jre: JreManager::new(http, paths.clone()),
                 git,
                 auth: auth.clone(),
+                invite_auth: invite_auth.clone(),
                 events,
                 config: RwLock::new(config),
                 index: RwLock::new(index),
@@ -208,6 +234,11 @@ impl Core {
         if auth.configured() {
             match auth.restore().await {
                 Ok(Some(user)) => {
+                    if let Some(invite_user) = core.inner.invite_auth.user().await
+                        && !invite_user.login.eq_ignore_ascii_case(&user.login)
+                    {
+                        let _ = core.inner.invite_auth.logout().await;
+                    }
                     core.emit(CoreEvent::LoggedIn { login: user });
                 }
                 Ok(None) => {}
@@ -215,6 +246,22 @@ impl Core {
                     world: None,
                     error: err,
                 }),
+            }
+        }
+        if invite_auth.configured() {
+            match invite_auth.restore().await {
+                Ok(Some(invite_user)) => {
+                    if let Some(app_user) = auth.user().await
+                        && !app_user.login.eq_ignore_ascii_case(&invite_user.login)
+                    {
+                        // The invitation token belongs to another account; require a reconnect.
+                        let _ = invite_auth.logout().await;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not restore the invitation session")
+                }
             }
         }
         Ok(core)
@@ -240,6 +287,8 @@ impl Core {
             git_error: self.inner.git_error.read().await.clone(),
             github_configured: self.inner.auth.configured(),
             user: self.inner.auth.user().await,
+            invite_configured: self.inner.invite_auth.configured(),
+            invite_user: self.inner.invite_auth.user().await,
             data_dir: self.inner.paths.root().to_path_buf(),
             device_name: config.device_name,
             iroh_id: identity.as_ref().map(|i| i.public_id()),
@@ -335,6 +384,9 @@ impl Core {
         }
         self.stop_all_bridges().await;
         self.inner.auth.logout().await?;
+        if let Err(err) = self.inner.invite_auth.logout().await {
+            tracing::warn!(error = %err, "could not clear the invitation session");
+        }
         self.warn_tests_only("logged out");
         self.emit(CoreEvent::LoggedOut);
         Ok(())
@@ -345,7 +397,7 @@ impl Core {
     }
 
     pub async fn pending_invites(&self) -> Result<Vec<PendingInvite>> {
-        let api = self.api().await?;
+        let api = self.invite_api().await?;
         let mut invites = api.pending_invitations().await?;
         invites.retain(|invite| {
             invite
@@ -359,7 +411,7 @@ impl Core {
     }
 
     pub async fn accept_invite(&self, invite: &PendingInvite) -> Result<AcceptInviteResult> {
-        let api = self.api().await?;
+        let api = self.invite_api().await?;
         let owner = invite
             .repo_full_name
             .split_once('/')
@@ -401,6 +453,52 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Whether the classic OAuth app for private invitation sync is configured.
+    pub async fn invite_configured(&self) -> bool {
+        self.inner.invite_auth.configured()
+    }
+
+    /// The account the invitation OAuth token belongs to, if any.
+    pub async fn invite_user(&self) -> Option<GithubUser> {
+        self.inner.invite_auth.user().await
+    }
+
+    /// Start the `repo:invite` device flow (separate from the GitHub App sign-in).
+    pub async fn start_invite_login(&self) -> Result<DeviceCode> {
+        if !self.inner.invite_auth.configured() {
+            return Err(Error::github_not_configured().with_action(
+                "Register a classic OAuth app with Device Flow and the repo:invite scope, then set SYNCRAFT_INVITE_CLIENT_ID or [github] invite_client_id in config/app.toml.",
+            ));
+        }
+        self.inner.invite_auth.start_device_flow().await
+    }
+
+    /// Wait for the invitation device flow to finish. Returns the connected GitHub account.
+    pub async fn wait_invite_login(&self, device: &DeviceCode) -> Result<Option<GithubUser>> {
+        let user = self
+            .inner
+            .invite_auth
+            .wait_for_login(device, |_| {})
+            .await?;
+        if user.is_some() && self.inner.paths.invite_secrets_file().exists() {
+            self.emit(CoreEvent::Error {
+                world: None,
+                error: Error::config(
+                    "Your OS keychain was unavailable, so the invitation token was saved in a private local file.",
+                )
+                .with_action(format!(
+                    "Keep {} safe, or install a Secret Service/keychain and reconnect private invites.",
+                    self.inner.paths.invite_secrets_file().display()
+                )),
+            });
+        }
+        Ok(user)
+    }
+
+    pub async fn logout_invite_auth(&self) -> Result<()> {
+        self.inner.invite_auth.logout().await
     }
 
     /// Requests this device fetched from a friend's invite link, oldest first.
@@ -500,10 +598,8 @@ impl Core {
         let (owner, repo_name) = full_name
             .split_once('/')
             .ok_or_else(|| Error::invalid("Repository name is malformed."))?;
-        let config = read_join_state(&self.remote_world().await?, full_name)
-            .await
-            .config
-            .unwrap_or(config);
+        let remote_state = read_join_state(&self.remote_world().await?, full_name).await;
+        let config = remote_state.config.clone().unwrap_or(config);
         let record = WorldRecord {
             repo_name: repo_name.to_string(),
             repo_full_name: full_name.to_string(),
@@ -513,6 +609,13 @@ impl Core {
             added_at: Utc::now(),
         };
         self.index_upsert(record.clone()).await?;
+        // The acceptance just wrote this device's iroh id; keep the join cache fresh so the
+        // Members list does not show "Waiting for app" until the next remote poll.
+        self.inner
+            .join_cache
+            .lock()
+            .await
+            .insert(record.repo_name.clone(), remote_state);
         self.emit(CoreEvent::WorldsChanged);
         self.dismiss_incoming_invite(full_name).await;
         Ok(record)
@@ -1399,7 +1502,7 @@ impl Core {
     }
 
     pub async fn decline_invite(&self, id: u64) -> Result<()> {
-        let api = self.api().await?;
+        let api = self.invite_api().await?;
         api.decline_invitation(id).await?;
         self.emit(CoreEvent::InvitationsChanged {
             invitations: self.pending_invites().await?,
@@ -1515,6 +1618,9 @@ impl Core {
                 Ok(invites)
             }
             Err(err) => {
+                if err.status == Some(401) && self.inner.invite_auth.user().await.is_some() {
+                    let _ = self.inner.invite_auth.logout().await;
+                }
                 tracing::warn!(error = %err, "failed to refresh pending GitHub invitations");
                 if err.kind != ErrorKind::Auth {
                     self.emit(CoreEvent::Error {
@@ -1617,6 +1723,24 @@ impl Core {
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let token = self.inner.auth.token().await?;
         Ok(GitAuth::new(user.login, token))
+    }
+
+    /// GitHub API bound to the invitation token when it belongs to the signed-in account.
+    /// Falls back to the GitHub App token otherwise (the previous behaviour).
+    async fn invite_api(&self) -> Result<GithubApi> {
+        let app_user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let invite_user = self.inner.invite_auth.user().await;
+        let token = match invite_user {
+            Some(invite) if invite.login.eq_ignore_ascii_case(&app_user.login) => {
+                self.inner.invite_auth.token().await?
+            }
+            _ => self.inner.auth.token().await?,
+        };
+        let mut api = GithubApi::new(self.inner.http.clone(), token);
+        if let Some(base) = &self.inner.options.api_base {
+            api = api.with_base(base);
+        }
+        Ok(api)
     }
 
     async fn api(&self) -> Result<GithubApi> {
@@ -2216,6 +2340,20 @@ fn _keep_imports(_: BTreeMap<(), ()>) {}
 
 pub use crate::github::invites;
 
+async fn port_occupied(port: u16) -> bool {
+    for host in ["127.0.0.1", "::1"] {
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2695,19 +2833,4 @@ mod tests {
 
         assert!(core.world_performance("does-not-exist").await.is_err());
     }
-}
-
-/// Whether anything accepts a loopback connection on `port`, on either address family.
-async fn port_occupied(port: u16) -> bool {
-    for host in ["127.0.0.1", "::1"] {
-        if let Ok(Ok(_)) = tokio::time::timeout(
-            Duration::from_millis(300),
-            tokio::net::TcpStream::connect((host, port)),
-        )
-        .await
-        {
-            return true;
-        }
-    }
-    false
 }

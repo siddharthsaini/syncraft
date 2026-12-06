@@ -94,6 +94,11 @@ impl DataPaths {
         self.root.join("secrets.json")
     }
 
+    /// Fallback file for the invitation OAuth token when the OS keychain is unavailable.
+    pub fn invite_secrets_file(&self) -> PathBuf {
+        self.root.join("invite_secrets.json")
+    }
+
     pub fn iroh_key_file(&self) -> PathBuf {
         self.root.join("iroh.key")
     }

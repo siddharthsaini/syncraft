@@ -53,6 +53,16 @@ pub struct LoginUi {
     pub waiting: bool,
 }
 
+/// State for the second, invitation-only (`repo:invite`) device flow.
+#[derive(Default)]
+pub struct InviteAuthUi {
+    pub configured: bool,
+    pub connected: Option<syncraft_core::github::auth::GithubUser>,
+    pub starting: bool,
+    pub device_code: Option<syncraft_core::github::auth::DeviceCode>,
+    pub waiting: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiError {
     pub message: String,
@@ -101,6 +111,9 @@ pub enum Msg {
     LinkReviewExpired {
         generation: u64,
     },
+    InviteAuthStarted(Result<syncraft_core::github::auth::DeviceCode>),
+    InviteAuthDone(Result<Option<syncraft_core::github::auth::GithubUser>>),
+    InviteAuthCleared(Result<()>),
     Login(Result<syncraft_core::github::auth::DeviceCode>),
     Loaded {
         generation: u64,
@@ -166,6 +179,7 @@ pub struct SyncraftApp {
     pub selected_version: Option<String>,
     pub new_settings: NewWorldSettings,
     pub login: LoginUi,
+    pub invite_auth: InviteAuthUi,
     pub browser_url: Option<String>,
     pub browser_invite: Option<PendingInvite>,
     pub error: Option<UiError>,
@@ -269,6 +283,7 @@ impl SyncraftApp {
             selected_version: Some("1.21.4".into()),
             new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
+            invite_auth: InviteAuthUi::default(),
             browser_url: None,
             browser_invite: None,
             error: None,
@@ -489,6 +504,49 @@ impl SyncraftApp {
             repos.remove(world.record.repo_full_name.as_str());
         }
         repos.len()
+    }
+
+    /// True when the invitation token belongs to the currently signed-in account.
+    pub fn invite_auth_is_current(&self) -> bool {
+        match (&self.invite_auth.connected, &self.user) {
+            (Some(invite), Some(app)) => invite.login.eq_ignore_ascii_case(&app.login),
+            _ => false,
+        }
+    }
+
+    pub fn start_invite_auth(&mut self) {
+        if self.invite_auth.starting || self.invite_auth.waiting {
+            return;
+        }
+        self.clear_error();
+        self.invite_auth.starting = true;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::InviteAuthStarted(core.start_invite_login().await));
+        });
+    }
+
+    pub fn open_invite_auth_url(&mut self) {
+        if let Some(device) = &self.invite_auth.device_code {
+            let url = device.verification_uri.clone();
+            self.open_url(url);
+        }
+    }
+
+    pub fn copy_invite_auth_code(&mut self, cx: &mut Context<Self>) {
+        if let Some(device) = &self.invite_auth.device_code {
+            cx.write_to_clipboard(ClipboardItem::new_string(device.user_code.clone()));
+            self.set_notice("Invitation code copied.");
+        }
+    }
+
+    pub fn disconnect_invite_auth(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::InviteAuthCleared(core.logout_invite_auth().await));
+        });
     }
 
     pub fn refresh_performance(&mut self) {
@@ -1203,10 +1261,26 @@ impl SyncraftApp {
             }
             Msg::Health(health) => {
                 self.user = health.user.clone();
+                self.invite_auth.configured = health.invite_configured;
+                self.invite_auth.connected = health.invite_user.clone();
                 self.health = Some(health);
             }
             Msg::Config(config) => self.config = config,
-            Msg::Worlds(worlds) => self.worlds = worlds,
+            Msg::Worlds(worlds) => {
+                // The remote `syncraft.toml` changes when a friend accepts (their iroh id is
+                // written at that point). Overlay the freshly polled remote config onto the open
+                // world so Members updates without leaving and reopening the tab.
+                if let Some(selected) = self.selected.clone()
+                    && let Some(open) = self.world.as_mut()
+                    && let Some(card) = worlds.iter().find(|card| card.record.repo_name == selected)
+                {
+                    if let Some(config) = card.config.clone() {
+                        open.config = config;
+                    }
+                    open.lock = card.lock.clone();
+                }
+                self.worlds = worlds;
+            }
             Msg::Invites(Ok(invites)) => {
                 let previous: Vec<u64> = self.invitations.iter().map(|i| i.id).collect();
                 let fresh: Vec<String> = invites
@@ -1223,9 +1297,16 @@ impl SyncraftApp {
                 }
             }
             Msg::Invites(Err(err)) if err.kind != syncraft_core::ErrorKind::Auth => {
+                self.refresh_health();
                 self.set_error(err)
             }
-            Msg::Invites(Err(_)) => {}
+            Msg::Invites(Err(err)) => {
+                if err.status == Some(401) && self.invite_auth.connected.is_some() {
+                    self.invite_auth.connected = None;
+                    self.set_notice("Private invite sync expired. Turn it on again.");
+                }
+                self.refresh_health();
+            }
             Msg::IncomingList(invites) => self.incoming = invites,
             Msg::LinkFetched(Ok(invite)) => {
                 self.link_input.update(cx, |input, cx| {
@@ -1273,6 +1354,62 @@ impl SyncraftApp {
                     self.set_notice(
                         "GitHub has not granted access yet. Accept the invitation in your browser, then press Check acceptance.",
                     );
+                }
+            }
+            Msg::InviteAuthStarted(Ok(code)) => {
+                self.invite_auth.starting = false;
+                self.invite_auth.waiting = true;
+                cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
+                let url = code.verification_uri.clone();
+                self.invite_auth.device_code = Some(code.clone());
+                if let Err(err) = open::that(&url) {
+                    self.set_error(Error::storage(format!(
+                        "Could not open your browser: {err}"
+                    )));
+                } else {
+                    self.set_notice("GitHub was opened. The invitation code is on your clipboard.");
+                }
+                let core = self.core.clone();
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(Msg::InviteAuthDone(core.wait_invite_login(&code).await));
+                });
+            }
+            Msg::InviteAuthStarted(Err(err)) => {
+                self.invite_auth.starting = false;
+                self.set_error(err);
+            }
+            Msg::InviteAuthDone(result) => {
+                self.invite_auth.waiting = false;
+                self.invite_auth.device_code = None;
+                match result {
+                    Ok(Some(user)) => {
+                        self.invite_auth.connected = Some(user.clone());
+                        self.set_notice(format!(
+                            "Private invite sync is on for @{}.",
+                            user.login
+                        ));
+                        self.refresh_invites();
+                        self.refresh_health();
+                    }
+                    Ok(None) => self.set_error(Error::auth(
+                        "GitHub authorization expired or was cancelled. Try enabling private invites again.",
+                    )),
+                    Err(err) => self.set_error(err),
+                }
+            }
+            Msg::InviteAuthCleared(result) => {
+                self.invite_auth.device_code = None;
+                self.invite_auth.waiting = false;
+                self.invite_auth.starting = false;
+                match result {
+                    Ok(()) => {
+                        self.invite_auth.connected = None;
+                        self.set_notice("Private invite sync disconnected.");
+                        self.refresh_invites();
+                        self.refresh_health();
+                    }
+                    Err(err) => self.set_error(err),
                 }
             }
             Msg::Login(Ok(code)) => {
@@ -1676,6 +1813,7 @@ impl SyncraftApp {
                 self.set_notice("Signed in to GitHub.");
                 self.refresh_worlds();
                 self.refresh_invites();
+                self.refresh_health();
             }
             CoreEvent::LoggedOut => {
                 self.user = None;
@@ -1774,6 +1912,8 @@ impl SyncraftApp {
             git_error: None,
             github_configured: true,
             user: Some(user.clone()),
+            invite_configured: true,
+            invite_user: Some(user.clone()),
             data_dir: "/home/alice/.local/share/syncraft".into(),
             device_name: "Alice-PC".into(),
             iroh_id: Some("demo-device-iroh-public-key".into()),
@@ -1785,7 +1925,7 @@ impl SyncraftApp {
             tx,
             screen: Screen::Home,
             tab: WorldTab::Play,
-            user: Some(user),
+            user: Some(user.clone()),
             health: Some(health),
             config: DeviceConfig {
                 device_name: "Alice-PC".into(),
@@ -1844,6 +1984,11 @@ impl SyncraftApp {
             selected_version: Some("1.21.4".into()),
             new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
+            invite_auth: InviteAuthUi {
+                configured: true,
+                connected: Some(user.clone()),
+                ..InviteAuthUi::default()
+            },
             browser_url: None,
             browser_invite: None,
             error: None,
@@ -2007,6 +2152,14 @@ impl SyncraftApp {
                 app.tab = WorldTab::Settings;
             }
             "invitations" => app.screen = Screen::Requests,
+            "private-invites-off" => {
+                app.screen = Screen::Requests;
+                app.invite_auth.configured = true;
+                app.invite_auth.connected = None;
+                app.invite_auth.starting = false;
+                app.invite_auth.device_code = None;
+                app.invite_auth.waiting = false;
+            }
             "settings" => app.screen = Screen::Settings,
             "error" => {
                 app.error = Some(UiError {

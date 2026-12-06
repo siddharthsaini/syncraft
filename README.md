@@ -89,6 +89,9 @@ build supports sign-in without any setup. The steps below are for replacing it w
 6. On first use, install the app on the account that owns the worlds. Choose **All repositories**
    for the simplest setup. Syncraft verifies access after creating a repo and, if GitHub failed to
    auto-add it, tries to attach it to the installation; otherwise it tells you to add it manually.
+7. For a packaged release, also register the optional classic OAuth app below and set
+   `config::BUNDLED_INVITE_CLIENT_ID`, so players only see the one-time "Turn on private invites"
+   consent instead of configuring a client ID themselves.
 
 > The app can technically see every repo in its installation. Syncraft enforces "only repos it
 > created" in code: every operation requires a `syncraft-` name **and** a `syncraft.toml` marker;
@@ -97,6 +100,36 @@ build supports sign-in without any setup. The steps below are for replacing it w
 This build includes the registered Client ID, so the browser flow is available out of the box.
 There is no way to implement GitHub OAuth without a GitHub App Client ID; the URL scheme and browser
 flow cannot substitute for it.
+
+### Invitation OAuth app (optional: automatic private requests)
+
+A GitHub App user token cannot see an invitation to a **private** repository before the invitee
+accepts it — the user has no access to the repo yet, so the token's user/app intersection is empty.
+That is why a private world request is invisible to the app token while GitHub's web UI shows it.
+
+To list those requests automatically, register a second, **classic OAuth app** used only for
+`GET/PATCH/DELETE /user/repository_invitations*` with the narrow `repo:invite` scope:
+
+1. GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App**.
+2. Name it e.g. `Syncraft Invites`; any homepage/callback URL works (the device flow never uses the
+   callback).
+3. Enable **Device Flow**. If offered, deselect **Expire user access tokens** — refreshing an OAuth
+   app token requires the client secret, which Syncraft never ships.
+4. Put the **public Client ID** in `config/app.toml`:
+
+   ```toml
+   [github]
+   invite_client_id = "Ov23li..."
+   ```
+
+   or set `SYNCRAFT_INVITE_CLIENT_ID` for development. Never put the client secret anywhere.
+5. In Syncraft open **Requests** and press **Turn on private invites**; enter the shown code at
+   `https://github.com/login/device`. The token is stored in a separate keychain item
+   (`syncraft/github-invites`) and used only for invitations.
+
+The GitHub App token still handles repositories, contents, collaborators and git. Without this
+optional app, private pending requests are still joinable through the browser fallback and the
+`syncraft:invite` link.
 
 ## Build and run
 
