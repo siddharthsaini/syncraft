@@ -18,20 +18,17 @@ use syncraft_core::mojang::MojangClient;
 use syncraft_core::paths::DataPaths;
 use syncraft_core::server::eula;
 use syncraft_core::server::supervisor::{LineSink, ServerSpec, ServerSupervisor};
-use syncraft_core::server::whitelist::{MojangNameResolver, generate_whitelist};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let args = std::env::args().skip(1);
     let mut version = None;
-    let mut player = None;
     let mut accept_eula = false;
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
             "--accept-eula" => accept_eula = true,
-            "--player" => player = args.next(),
             "--help" | "-h" => {
-                println!("usage: run_server <minecraft-version> [--accept-eula] [--player NAME]");
+                println!("usage: run_server <minecraft-version> [--accept-eula]");
                 return Ok(());
             }
             other if version.is_none() => version = Some(other.to_string()),
@@ -69,17 +66,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         world_dir.join("syncraft.toml"),
         WorldConfig::new_owned("Example world", &version, "local").to_toml()?,
     )?;
-    if let Some(name) = player {
-        eprintln!("Resolving Minecraft username {name}");
-        let mut config = WorldConfig::new_owned("Example world", &version, "local");
-        config.members[0].minecraft = name;
-        let resolver = MojangNameResolver::new(http.clone(), paths.user_cache());
-        generate_whitelist(&world_dir, &config, &resolver).await?;
-    } else {
-        std::fs::write(world_dir.join("whitelist.json"), b"[]\n")?;
-        eprintln!("warning: no --player supplied, so the whitelist is empty");
-    }
-
     let session = uuid::Uuid::new_v4().to_string();
     let sink: LineSink = Arc::new(|line, stderr| {
         if stderr {

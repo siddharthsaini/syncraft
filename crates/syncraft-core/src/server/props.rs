@@ -1,4 +1,4 @@
-//! Enforce the network and whitelist invariants in `server.properties` before every start.
+//! Enforce the network invariants in `server.properties` before every start.
 
 use std::path::Path;
 
@@ -31,8 +31,8 @@ pub fn enforce(
         ("server-ip", "127.0.0.1".to_string()),
         ("server-port", server_port.to_string()),
         ("online-mode", "true".to_string()),
-        ("white-list", "true".to_string()),
-        ("enforce-whitelist", "true".to_string()),
+        ("white-list", "false".to_string()),
+        ("enforce-whitelist", "false".to_string()),
     ];
     let motd_desired = motd.map(|m| m.replace(['\n', '\r'], " ").trim().to_string());
     let mut lines: Vec<String> = Vec::new();
@@ -113,8 +113,8 @@ mod tests {
         assert!(text.contains("server-ip=127.0.0.1"));
         assert!(text.contains("server-port=25570"));
         assert!(text.contains("online-mode=true"));
-        assert!(text.contains("white-list=true"));
-        assert!(text.contains("enforce-whitelist=true"));
+        assert!(text.contains("white-list=false"));
+        assert!(text.contains("enforce-whitelist=false"));
         assert!(text.contains("max-players=10"));
         assert!(text.contains("motd=Friends SMP"));
         assert!(!text.contains("online-mode=false"));

@@ -160,24 +160,12 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
 ## Server supervision (plan §4.2)
 
 - Before each start, `server.properties` is rewritten to enforce `server-ip=127.0.0.1`,
-  `server-port=<port>`, `online-mode=true`, `white-list=true`, `enforce-whitelist=true`, preserving
-  unrelated settings and comments.
+  `server-port=<port>`, `online-mode=true`, `white-list=false`, `enforce-whitelist=false`,
+  preserving unrelated settings and comments. Membership is enforced by the authenticated iroh
+  endpoint id at the bridge, not by Minecraft usernames.
 - `eula.txt` is never committed (it is in `.gitignore`) and is only written by an explicit Accept
   action. The link is `https://aka.ms/MinecraftEULA`.
-- Whitelist entries are resolved through
-  `https://api.mojang.com/users/profiles/minecraft/<name>` and cached in
-  `<data>/cache/usercache.json`; UUIDs are formatted with dashes. Unknown names produce an actionable
-  error; members with no Minecraft name are skipped, but an all-empty whitelist is refused.
-- A clean process exit is code 0. Non-zero exits and exits before the user asked to stop are
-  classified as crashes. Windows timeout kill uses `taskkill /PID <pid> /T /F`; Unix children are put
-  in their own process group. Java is spawned with `kill_on_drop`, and the app's quit hook stops
-  servers, commits the world, pushes and releases locks before exit (90 s cap).
-- Verified with a real 1.21.4 vanilla server: reached `Done (23.964s)!`, accepted a `stop` command on
-  stdin, saved all dimensions and exited `code 0, clean=true`. The fake-server tests cover crash
-  classification, EULA refusal, properties and console round trips.
-- The default test suite is 69 passing tests, no network. The real-download test for 1.21.4 +
-  Temurin 21 and the device-code issuance test using the embedded Client ID are ignored by default;
-  both passed on 2026-12-06.
+
 
 ## Git sync and lock (plan §4.4)
 
@@ -195,13 +183,17 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
 - Release: stop server → remove lock → `git add -A` → one commit → push. On a non-fast-forward push,
   the commit is kept locally and the error tells the user to retry; force-push is never used.
 - Member metadata writes (`syncraft.toml`) are refused while a remote `host.lock.json` exists.
-  Otherwise a friend accepting/setting their name during a session would advance the remote branch
-  and make the host's final save push unrecoverable. The UI action tells the user to stop hosting
+  Otherwise a friend accepting a request during a session would advance the remote branch and make
+  the host's final save push unrecoverable. The UI action tells the user to stop hosting
   first. This is a deliberate v1 serialization rule.
 - Deleting a local copy first stops hosting when needed, then refuses if the clone is dirty or has
   unpushed commits. It cannot discard the only copy of a failed release.
-- Member edits during hosting are blocked; running whitelist and iroh allowed-id sets are therefore
-  consistent for the session. Changing membership requires stopping and starting the host.
+- Member edits during hosting are blocked; the iroh allowed-id set is therefore consistent for the
+  session. Changing membership requires stopping and starting the host.
+- Invitations are GitHub-only: the owner enters a GitHub username, which creates a push collaborator
+  invitation and a member entry with an empty iroh id. The invitee's Requests tab polls every 15 s,
+  shows a notice for new requests, and tries the GitHub user-invitation accept endpoint. If GitHub
+  refuses that token path, the tab offers the single browser approval instead of auto-opening it.
 - Stale locks are reported with holder and age; force takeover is exposed only after the configured
   threshold (default 12 h) and documents that the stale host's unpushed progress can be lost.
 - Files larger than 100 MB block the push; files above 50 MB produce a warning. Local bare-repo

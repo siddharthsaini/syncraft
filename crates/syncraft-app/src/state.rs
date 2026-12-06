@@ -104,9 +104,6 @@ pub struct State {
     pub new_ram: TextEdit,
     pub console_input: TextEdit,
     pub invite_github: TextEdit,
-    pub invite_minecraft: TextEdit,
-    pub my_minecraft: TextEdit,
-    pub invite_name: TextEdit,
     pub server_port: TextEdit,
     pub world_ram: TextEdit,
     pub motd: TextEdit,
@@ -170,9 +167,6 @@ impl State {
             new_ram: TextEdit::new(default_ram),
             console_input: TextEdit::default(),
             invite_github: TextEdit::default(),
-            invite_minecraft: TextEdit::default(),
-            my_minecraft: TextEdit::default(),
-            invite_name: TextEdit::default(),
             server_port: TextEdit::new("25565"),
             world_ram: TextEdit::new(config.default_ram_mb.to_string()),
             motd: TextEdit::default(),
@@ -268,7 +262,6 @@ impl State {
         self.confirm_remove = None;
         self.console_input = TextEdit::default();
         self.invite_github = TextEdit::default();
-        self.invite_minecraft = TextEdit::default();
         self.load_world(id);
     }
 
@@ -323,12 +316,6 @@ impl State {
         {
             self.console_by_world.insert(id, loaded.history);
         }
-        self.my_minecraft.text = loaded
-            .state
-            .config
-            .member(self.user.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
-            .map(|m| m.minecraft.clone())
-            .unwrap_or_default();
         self.world = Some(loaded.state);
     }
 
@@ -443,7 +430,7 @@ impl State {
             move |s, result, _| match result {
                 Ok(record) => {
                     s.set_notice(
-                        "World created. Add your Minecraft name in Members before hosting.",
+                        "World created. Invite friends by GitHub username, then start hosting.",
                     );
                     s.versions.clear();
                     s.new_name = TextEdit::default();
@@ -607,21 +594,21 @@ impl State {
             return;
         };
         let github = self.invite_github.text.trim().to_string();
-        let minecraft = self.invite_minecraft.text.trim().to_string();
         if github.is_empty() {
             self.set_error(Error::invalid("Enter your friend's GitHub username."));
             return;
         }
-        let _ = &minecraft;
         let core = self.core.clone();
         spawn_result(
             self,
-            async move { core.invite(&id, &github, &minecraft).await },
+            async move { core.invite(&id, &github).await },
             |s, result, _| match result {
                 Ok(result) => {
                     s.invite_github = TextEdit::default();
-                    s.invite_minecraft = TextEdit::default();
-                    s.set_notice(format!("{}: {}", result.github, result.collaborator_status));
+                    s.set_notice(format!(
+                        "{}: {}. Ask them to open Requests in Syncraft.",
+                        result.github, result.collaborator_status
+                    ));
                     if let Some(id) = s.selected.clone() {
                         s.load_world(id);
                     }
@@ -643,29 +630,6 @@ impl State {
             |s, result, _| match result {
                 Ok(()) => {
                     s.set_notice("Member removed.");
-                    if let Some(id) = s.selected.clone() {
-                        s.load_world(id);
-                    }
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn save_my_name(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let name = self.my_minecraft.text.trim().to_string();
-        let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.set_my_minecraft_name(&id, &name).await },
-            |s, result, _| match result {
-                Ok(_) => {
-                    s.set_notice(
-                        "Minecraft name saved. The whitelist will include you on the next start.",
-                    );
                     if let Some(id) = s.selected.clone() {
                         s.load_world(id);
                     }
@@ -813,18 +777,11 @@ impl State {
     }
 
     pub fn accept_invite(&mut self, invite: PendingInvite) {
-        let name = self.invite_name.text.trim().to_string();
-        if name.is_empty() {
-            self.set_error(Error::invalid(
-                "Enter your Minecraft username before accepting.",
-            ));
-            return;
-        }
         let core = self.core.clone();
         let inv = invite.clone();
         spawn_result(
             self,
-            async move { core.accept_invite(&inv, &name).await },
+            async move { core.accept_invite(&inv).await },
             move |s, result, _| match result {
                 Ok(AcceptInviteResult {
                     world: Some(record),
@@ -856,16 +813,11 @@ impl State {
             self.set_error(Error::invalid("There is no pending browser acceptance."));
             return;
         };
-        let name = self.invite_name.text.trim().to_string();
-        if name.is_empty() {
-            self.set_error(Error::invalid("Enter your Minecraft username first."));
-            return;
-        }
         let core = self.core.clone();
         let full_name = invite.repo_full_name.clone();
         spawn_result(
             self,
-            async move { core.import_repo(&full_name, &name).await },
+            async move { core.import_repo(&full_name).await },
             |s, result, _| match result {
                 Ok(record) => {
                     s.browser_invite = None;
@@ -982,7 +934,19 @@ impl State {
             }
             CoreEvent::WorldsChanged => {}
             CoreEvent::InvitationsChanged { invitations } => {
+                let previous: Vec<_> = self.invitations.iter().map(|i| i.id).collect();
+                let fresh: Vec<_> = invitations
+                    .iter()
+                    .filter(|i| !previous.contains(&i.id))
+                    .map(|i| i.repo_full_name.clone())
+                    .collect();
                 self.invitations = invitations;
+                if !self.demo && !fresh.is_empty() {
+                    self.set_notice(format!(
+                        "New world request: {}. Open Requests to accept.",
+                        fresh.join(", ")
+                    ));
+                }
             }
             CoreEvent::LoggedIn { login } => {
                 self.user = Some(login);
@@ -1084,13 +1048,9 @@ pub fn start_event_listener(rt: &Arc<Runtime>, core: Core, handle: AppHandle<Sta
 
 pub fn start_poll_loop(rt: &Arc<Runtime>, core: Core, handle: AppHandle<State>) {
     rt.spawn(async move {
-        let mut ticks = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
-            ticks = ticks.wrapping_add(1);
-            if ticks.is_multiple_of(4) {
-                let _ = core.refresh_invites().await;
-            }
+            let _ = core.refresh_invites().await;
             let worlds = core.refresh_all_remote_states().await;
             let handle = handle.clone();
             handle.update(move |s, _| {

@@ -14,8 +14,9 @@ to `127.0.0.1`; nobody exposes a public port.
 - Mojang version picker (releases by default, snapshots toggle), cached and offline-aware.
 - Official server jar download with SHA-1 verification + Temurin JRE from Adoptium with SHA-256
   verification, safe archive extraction and atomic install.
-- Vanilla server supervisor: EULA gate, enforced localhost/online-mode/whitelist properties,
-  Mojang UUID whitelist, live console, graceful stop, crash classification, Windows process-tree kill.
+- Vanilla server supervisor: EULA gate, enforced localhost/online-mode properties, live console,
+  graceful stop, crash classification, Windows process-tree kill. No Minecraft whitelist or username
+  setup: the iroh member gate controls who can reach the server.
 - GitHub App device-flow login with OS keychain storage (private `0600` fallback with a warning),
   expiring-token refresh without a client secret, private repo creation, collaborators, invitations,
   and Contents-API-based join mode.
@@ -128,7 +129,7 @@ scripts/render-screens.sh
 Real vanilla server smoke test (downloads the jar/JRE if not cached, starts the server, sends `stop`):
 
 ```sh
-cargo run -p syncraft-core --example run_server -- 1.21.4 --accept-eula --player YourMCName
+cargo run -p syncraft-core --example run_server -- 1.21.4 --accept-eula
 ```
 
 Local Git/lock tests use bare repositories and need no GitHub account. iroh tests use two in-process
@@ -142,14 +143,15 @@ macOS and Windows, renders a headless screen on Linux, and uploads release binar
 1. **Create** — choose a name/version/RAM. Syncraft downloads the official jar and JRE, creates a
    private `syncraft-<slug>` repo, and commits `syncraft.toml`, `.gitattributes` (`* binary`), and
    `.gitignore`.
-2. **Invite** — add a GitHub username and Minecraft name. Syncraft adds the friend as a push
-   collaborator and writes their member entry. A friend accepts in Syncraft (or in the browser if
-   GitHub refuses the API acceptance), then sets their Minecraft name and iroh id.
+2. **Invite** — enter only the friend's **GitHub username**. Syncraft adds them as a push
+   collaborator and writes their member entry. The request appears in the friend's **Requests** tab
+   in Syncraft; accepting links their device's iroh id. No Minecraft username is needed. GitHub
+   occasionally requires the invitee to approve the collaborator invitation once; if its API refuses,
+   Syncraft shows that single fallback in the Requests tab rather than sending users through setup.
 3. **Host** — Syncraft clones on first host, fetches, fast-forwards, refuses dirty/diverged copies,
    writes `host.lock.json`, commits and pushes it. A successful push is the lock. It reloads
-   `syncraft.toml` after the fetch, generates the whitelist, starts the server, and starts the iroh
-   listener. Member/name edits are blocked while a lock exists so they cannot race the host's final
-   save push.
+   `syncraft.toml` after the fetch, starts the server, and starts the iroh listener. Member/device
+   edits are blocked while a lock exists so they cannot race the host's final save push.
 4. **Join** — join mode reads `syncraft.toml` and `host.lock.json` through the GitHub Contents API
    (no world clone). It starts a local listener; enter `localhost:<port>` in Minecraft. The client
    dials the host's iroh id; the host accepts only member ids.
@@ -184,12 +186,11 @@ syncraft/
 
 ```
 <data>/syncraft/
-  config.toml              # device name, ports, RAM, MOTD, force-takeover threshold
+  config.toml              # device name, ports, RAM, MOTD, theme, force-takeover threshold
   cache/manifest.json      # offline Mojang manifest
   cache/versions/          # per-version JSON
   cache/jars/<version>.jar
   cache/jre/<major>/       # shared Temurin JRE
-  cache/usercache.json     # Minecraft name -> UUID
   worlds/<repo-name>/      # clone + server working directory
   logs/<world>.log         # Minecraft server output
   logs/syncraft.log        # app log (no tokens, no telemetry)
@@ -198,12 +199,14 @@ syncraft/
 ```
 
 A world repo contains `.gitattributes`, `.gitignore`, `syncraft.toml`, `host.lock.json` only while
-hosting, generated server settings/whitelist, and `world/`. `eula.txt`, jars, logs, caches and
+hosting, generated server settings, and `world/`. `eula.txt`, jars, logs, caches and
 `session.lock` are gitignored.
 
 ## Security notes
 
 - The Minecraft server binds to `127.0.0.1`; the only remote path is the authenticated iroh bridge.
+- Minecraft's whitelist is intentionally off. A friend may use any valid Minecraft Java account;
+  access is controlled by their GitHub-approved device's iroh identity, not by a username list.
 - GitHub tokens stay in the OS keychain. The fallback is a `0600` file with a visible warning.
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 - Git authentication is an ephemeral `http.extraheader` environment entry for one command.

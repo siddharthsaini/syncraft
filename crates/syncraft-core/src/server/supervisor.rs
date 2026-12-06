@@ -71,8 +71,8 @@ impl std::fmt::Debug for ServerSupervisor {
 }
 
 impl ServerSupervisor {
-    /// Validate the EULA and properties, then spawn Java. The caller must have generated the
-    /// whitelist and downloaded the jar and JRE first.
+    /// Validate the EULA and properties, then spawn Java. The caller must have downloaded the jar
+    /// and JRE first.
     pub async fn start(spec: ServerSpec, lines: LineSink) -> Result<Self> {
         if !spec.world_dir.is_dir() {
             return Err(Error::not_ready(format!(

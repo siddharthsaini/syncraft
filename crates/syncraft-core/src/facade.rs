@@ -22,7 +22,7 @@ use crate::members::{
 use crate::models::{
     JoinState, LockFile, PendingInvite, ServerPhase, ServerStatus, SyncStatus, VersionEntry,
     WorldConfig, WorldIndex, WorldRecord, WorldState, repo_name_for, repo_name_is_syncraft,
-    validate_github, validate_minecraft,
+    validate_github,
 };
 use crate::mojang::MojangClient;
 use crate::net::client::ClientBridge;
@@ -31,7 +31,6 @@ use crate::net::identity::DeviceIdentity;
 use crate::paths::DataPaths;
 use crate::server::eula;
 use crate::server::supervisor::{LineSink, ServerSpec, ServerSupervisor};
-use crate::server::whitelist::{MojangNameResolver, generate_whitelist};
 use crate::sync::git::{GitAuth, GitBackend, SystemGit, WorldGit, system_git_available};
 use crate::sync::lock;
 
@@ -346,14 +345,7 @@ impl Core {
         Ok(invites)
     }
 
-    pub async fn accept_invite(
-        &self,
-        invite: &PendingInvite,
-        minecraft: &str,
-    ) -> Result<AcceptInviteResult> {
-        if !minecraft.is_empty() {
-            validate_minecraft(minecraft)?;
-        }
+    pub async fn accept_invite(&self, invite: &PendingInvite) -> Result<AcceptInviteResult> {
         let api = self.api().await?;
         let owner = invite
             .repo_full_name
@@ -371,12 +363,12 @@ impl Core {
             invite.id,
             owner,
             repo,
-            self.inner.options.allow_browser_open,
+            false,
         )
         .await?
         {
             AcceptOutcome::AcceptedByApi => {
-                let record = self.import_repo(&invite.repo_full_name, minecraft).await?;
+                let record = self.import_repo(&invite.repo_full_name).await?;
                 Ok(AcceptInviteResult {
                     world: Some(record),
                     needs_browser: false,
@@ -394,7 +386,7 @@ impl Core {
     }
 
     /// Use after the browser fallback has been accepted.
-    pub async fn import_repo(&self, full_name: &str, minecraft: &str) -> Result<WorldRecord> {
+    pub async fn import_repo(&self, full_name: &str) -> Result<WorldRecord> {
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let repo_name = full_name.rsplit('/').next().unwrap_or_default();
         if !repo_name_is_syncraft(repo_name) {
@@ -442,12 +434,7 @@ impl Core {
             &self.remote_world().await?,
             full_name,
             &user.login,
-            if minecraft.is_empty() {
-                None
-            } else {
-                Some(minecraft)
-            },
-            Some(&identity_id),
+            &identity_id,
         )
         .await?;
         let (owner, repo_name) = full_name
@@ -802,17 +789,6 @@ impl Core {
                 return Err(err);
             }
         };
-        // The whitelist comes from syncraft.toml after the lock's fetch/ff.
-        let resolver =
-            MojangNameResolver::new(self.inner.http.clone(), self.inner.paths.user_cache());
-        if let Err(err) = generate_whitelist(repo.root(), &config, &resolver).await {
-            cleanup.await;
-            self.emit(CoreEvent::LockChanged {
-                world: world.to_string(),
-                lock: None,
-            });
-            return Err(err);
-        }
         let session_started = tokio::time::Instant::now();
         let spec = ServerSpec {
             java: artifacts.java.java.clone(),
@@ -1083,16 +1059,8 @@ impl Core {
         Ok(())
     }
 
-    pub async fn invite(
-        &self,
-        world: &str,
-        github: &str,
-        minecraft: &str,
-    ) -> Result<crate::models::InviteResult> {
+    pub async fn invite(&self, world: &str, github: &str) -> Result<crate::models::InviteResult> {
         validate_github(github)?;
-        if !minecraft.is_empty() {
-            validate_minecraft(minecraft)?;
-        }
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let record = self.record(world).await?;
         if !user.login.eq_ignore_ascii_case(&record.owner) {
@@ -1105,11 +1073,10 @@ impl Core {
         let api = self.api().await?;
         let invitation = api.add_collaborator(owner, repo, github).await?;
         let remote = self.remote_world().await?;
-        match add_member(&remote, &record.repo_full_name, github, minecraft, "").await {
+        match add_member(&remote, &record.repo_full_name, github).await {
             Ok(_) => Ok(crate::models::InviteResult {
                 repo_full_name: record.repo_full_name.clone(),
                 github: github.to_string(),
-                minecraft: minecraft.to_string(),
                 collaborator_status: if invitation.is_some() {
                     "Invitation sent".into()
                 } else {
@@ -1144,23 +1111,6 @@ impl Core {
         remove_member(&self.remote_world().await?, &record.repo_full_name, github).await?;
         self.emit(CoreEvent::WorldsChanged);
         Ok(())
-    }
-
-    pub async fn set_my_minecraft_name(&self, world: &str, name: &str) -> Result<WorldConfig> {
-        validate_minecraft(name)?;
-        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
-        let record = self.record(world).await?;
-        self.ensure_remote_unlocked(&record.repo_full_name).await?;
-        let identity_id = self.identity_id_optional().await.unwrap_or_default();
-        let config = update_my_member(
-            &self.remote_world().await?,
-            &record.repo_full_name,
-            &user.login,
-            Some(name),
-            Some(&identity_id),
-        )
-        .await?;
-        Ok(config)
     }
 
     pub async fn decline_invite(&self, id: u64) -> Result<()> {
@@ -1326,7 +1276,7 @@ impl Core {
             .is_some()
         {
             return Err(Error::conflict(
-                "Someone is hosting this world. Stop hosting before changing members or Minecraft names.",
+                "Someone is hosting this world. Stop hosting before changing members.",
             )
             .with_action(
                 "Ask the host to stop, then retry. Syncraft blocks member edits during hosting so the host's final push never diverges.",
@@ -1718,8 +1668,7 @@ mod tests {
     fn seed_world(dir: &Path) {
         let world = dir.join("worlds").join("syncraft-friends");
         std::fs::create_dir_all(world.join(".git")).unwrap();
-        let mut config = WorldConfig::new_owned("Friends", "1.21.4", "alice");
-        config.members[0].minecraft = "AliceMC".into();
+        let config = WorldConfig::new_owned("Friends", "1.21.4", "alice");
         std::fs::write(world.join("syncraft.toml"), config.to_toml().unwrap()).unwrap();
         let lock = LockFile::new("alice", "Alice-PC", "abc");
         lock.save(&world.join("host.lock.json")).unwrap();

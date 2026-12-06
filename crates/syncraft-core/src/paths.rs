@@ -74,10 +74,6 @@ impl DataPaths {
         self.versions_dir().join(format!("{version}.json"))
     }
 
-    pub fn user_cache(&self) -> PathBuf {
-        self.cache_dir().join("usercache.json")
-    }
-
     pub fn worlds_dir(&self) -> PathBuf {
         self.root.join("worlds")
     }

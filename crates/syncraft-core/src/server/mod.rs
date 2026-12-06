@@ -3,4 +3,3 @@
 pub mod eula;
 pub mod props;
 pub mod supervisor;
-pub mod whitelist;

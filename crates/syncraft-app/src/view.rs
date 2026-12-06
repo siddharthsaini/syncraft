@@ -119,7 +119,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
     }));
     nav = nav.child(nav_item(
         k,
-        &format!("Invitations{invitations}"),
+        &format!("Requests{invitations}"),
         s.screen == Screen::Invitations,
         |s| {
             s.screen = Screen::Invitations;
@@ -408,7 +408,7 @@ fn home_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     let mut page = col().w_full().gap(16.0);
     let mut actions = row().gap(8.0);
     actions = actions.child(
-        Button::new("Invitations")
+        Button::new("Requests")
             .variant(ButtonVariant::Outline)
             .on_press(|s: &mut State| {
                 s.screen = Screen::Invitations;
@@ -709,7 +709,7 @@ fn new_world_screen(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     page = page.child(
         Callout::info()
             .title("Before you host")
-            .description("After creating the world, open Members and add your Minecraft username. The whitelist is rebuilt before every start.")
+            .description("After creating the world, open Members and invite friends by GitHub username. Their request appears in their Syncraft Requests tab.")
             .build(k),
     );
     page
@@ -1049,7 +1049,7 @@ fn console_tab(s: &State, k: &Kit, world: &WorldState) -> El {
     let input = TextInput::new(&s.console_input)
         .label("Server command")
         .placeholder(if hosting {
-            "say hello, whitelist add Name, stop…"
+            "say hello, list, stop…"
         } else {
             "Start hosting to use the console"
         })
@@ -1116,13 +1116,13 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
                             .color(k.c.text_base),
                     )
                     .child(
-                        text(if member.minecraft.is_empty() {
-                            "Minecraft name not set".to_string()
+                        text(if member.iroh_id.is_empty() {
+                            "Waiting for their app"
                         } else {
-                            member.minecraft.clone()
+                            "Device linked"
                         })
                         .font(k.ty.caption())
-                        .color(if member.minecraft.is_empty() {
+                        .color(if member.iroh_id.is_empty() {
                             k.c.warning.fg
                         } else {
                             k.c.text_muted
@@ -1160,22 +1160,9 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
     page = page.child(
         col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
             .child(text("Members").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(text("Every member gets push access to this private repo and a whitelist entry. Minecraft names are resolved to UUIDs before each start.").font(k.ty.caption()).color(k.c.text_muted).wrap())
+            .child(text("Every member gets push access to this private repo and can join the server through their own Syncraft app. Minecraft accounts are not whitelisted.").font(k.ty.caption()).color(k.c.text_muted).wrap())
             .child(list),
     );
-    if world.config.member(&user).is_some() {
-        let input = TextInput::new(&s.my_minecraft)
-            .label("Your Minecraft username")
-            .width(Some(220.0))
-            .on_edit(|s: &mut State| &mut s.my_minecraft)
-            .build(k);
-        page = page.child(
-            col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
-                .child(text("Your Minecraft name").font(k.ty.small_medium).color(k.c.text_base))
-                .child(row().gap(8.0).center_y().child(labeled(k, "Your Minecraft username", 240.0, input)).child(Button::new("Save name").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.save_my_name()).build(k)))
-                .child(text("This also publishes your device's iroh id, so friends can let you through the bridge.").font(k.ty.caption()).color(k.c.text_faint).wrap()),
-        );
-    }
     if is_owner {
         let gh = TextInput::new(&s.invite_github)
             .label("GitHub username")
@@ -1183,17 +1170,11 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
             .width(Some(200.0))
             .on_edit(|s: &mut State| &mut s.invite_github)
             .build(k);
-        let mc = TextInput::new(&s.invite_minecraft)
-            .label("Minecraft username")
-            .placeholder("BobMC")
-            .width(Some(200.0))
-            .on_edit(|s: &mut State| &mut s.invite_minecraft)
-            .build(k);
         page = page.child(
             col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
                 .child(text("Invite a friend").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text("They need a GitHub account. Syncraft creates a collaborator invitation and adds their Minecraft name.").font(k.ty.caption()).color(k.c.text_muted).wrap())
-                .child(row().gap(8.0).center_y().child(labeled(k, "GitHub username", 220.0, gh)).child(labeled(k, "Minecraft username", 220.0, mc)).child(Button::new("Send invite").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.invite_member()).build(k))),
+                .child(text("Only their GitHub username is needed. The request will appear in their Syncraft Requests tab.").font(k.ty.caption()).color(k.c.text_muted).wrap())
+                .child(row().gap(8.0).center_y().child(labeled(k, "GitHub username", 260.0, gh)).child(Button::new("Send invite").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.invite_member()).build(k))),
         );
     }
     page
@@ -1291,35 +1272,13 @@ fn invitations_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     let mut page = col().w_full().gap(16.0);
     page = page.child(page_header(
         k,
-        "Invitations",
-        "Private world invitations from your friends. Your Minecraft username is published in syncraft.toml when you accept.",
+        "Requests",
+        "Private world requests from your friends. Accepting here adds the world and links your device.",
         Button::new("Refresh")
             .variant(ButtonVariant::Outline)
             .on_press(|s: &mut State| s.refresh_invitations())
             .build(k),
     ));
-    let name = TextInput::new(&s.invite_name)
-        .label("Your Minecraft username")
-        .placeholder("YourMCName")
-        .width(Some(260.0))
-        .on_edit(|s: &mut State| &mut s.invite_name)
-        .build(k);
-    page = page.child(
-        row()
-            .w_full()
-            .padding(16.0)
-            .gap(12.0)
-            .center_y()
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base)
-            .child(
-                text("Minecraft name")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            )
-            .child(name),
-    );
     if let Some(url) = &s.browser_url {
         page = page.child(
             Callout::warning()
@@ -1352,8 +1311,8 @@ fn invitations_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     if s.invitations.is_empty() {
         page = page.child(empty_state(
             k,
-            "No pending invitations",
-            "When a friend invites your GitHub username, it appears here.",
+            "No pending requests",
+            "When a friend adds your GitHub username to a world, the request appears here automatically.",
             "Refresh",
             |s| s.refresh_invitations(),
         ));
@@ -1381,7 +1340,7 @@ fn invitations_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
                         )
                         .child(
                             text(format!(
-                                "Invited by {}",
+                                "Requested by {}",
                                 if invite.inviter.is_empty() {
                                     &invite.owner
                                 } else {
@@ -1699,11 +1658,9 @@ fn page_header(k: &Kit, title: &str, subtitle: &str, actions: El) -> El {
 
 pub fn demo_world_card(hosted: bool) -> (WorldCard, WorldState) {
     let mut config = WorldConfig::new_owned("Friends SMP", "1.21.4", "alice");
-    config.members[0].minecraft = "AliceMC".into();
     config.members[0].iroh_id = "a1b2c3".into();
     config.members.push(syncraft_core::models::Member {
         github: "bob".into(),
-        minecraft: "BobMC".into(),
         iroh_id: "d4e5f6".into(),
     });
     let lock = if hosted {
@@ -1796,7 +1753,6 @@ fn demo_state(s: &mut State) {
     s.lock = hosted_state.lock.clone();
     s.bridge_address = Some("localhost:25565".into());
     s.world = Some(hosted_state);
-    s.my_minecraft = TextEdit::new("AliceMC");
     s.server_port = TextEdit::new("25565");
     s.world_ram = TextEdit::new("4096");
     s.motd = TextEdit::new("Friends only");
@@ -1829,7 +1785,6 @@ fn demo_state(s: &mut State) {
         html_url: String::new(),
         created_at: None,
     }];
-    s.invite_name = TextEdit::new("AliceMC");
     s.console_by_world.insert(
         "syncraft-friends-smp".into(),
         vec![
@@ -1924,7 +1879,6 @@ pub fn scene_world_members(s: &mut State) {
     s.screen = Screen::World;
     s.tab = WorldTab::Members;
     s.invite_github = TextEdit::new("charlie");
-    s.invite_minecraft = TextEdit::new("CharlieMC");
 }
 
 pub fn scene_world_settings(s: &mut State) {

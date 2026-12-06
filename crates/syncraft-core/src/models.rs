@@ -31,8 +31,6 @@ host.lock.json.tmp
 pub struct Member {
     pub github: String,
     #[serde(default)]
-    pub minecraft: String,
-    #[serde(default)]
     pub iroh_id: String,
 }
 
@@ -58,7 +56,6 @@ impl WorldConfig {
             minecraft_version: version.into(),
             members: vec![Member {
                 github: owner.to_string(),
-                minecraft: String::new(),
                 iroh_id: String::new(),
             }],
         }
@@ -109,9 +106,6 @@ impl WorldConfig {
         let mut seen = BTreeSet::new();
         for member in &self.members {
             validate_github(&member.github)?;
-            if !member.minecraft.is_empty() {
-                validate_minecraft(&member.minecraft)?;
-            }
             if !seen.insert(member.github.to_ascii_lowercase()) {
                 return Err(Error::invalid(format!(
                     "GitHub user {} appears twice in syncraft.toml.",
@@ -396,7 +390,6 @@ pub struct PendingInvite {
 pub struct InviteResult {
     pub repo_full_name: String,
     pub github: String,
-    pub minecraft: String,
     pub collaborator_status: String,
 }
 
@@ -425,21 +418,6 @@ pub fn validate_github(name: &str) -> Result<()> {
                 "GitHub username may only contain letters, numbers, and hyphens.",
             ));
         }
-    }
-    Ok(())
-}
-
-pub fn validate_minecraft(name: &str) -> Result<()> {
-    let len = name.chars().count();
-    if !(3..=16).contains(&len) {
-        return Err(Error::invalid(
-            "Minecraft username must be 3–16 characters.",
-        ));
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(Error::invalid(
-            "Minecraft username may only contain letters, numbers, and underscores.",
-        ));
     }
     Ok(())
 }
@@ -512,18 +490,13 @@ mod tests {
         assert!(validate_github("alice--bob").is_err());
         assert!(validate_github("alice-").is_err());
         assert!(validate_github("alice bob").is_err());
-        assert!(validate_minecraft("AliceMC").is_ok());
-        assert!(validate_minecraft("ab").is_err());
-        assert!(validate_minecraft("Alice MC").is_err());
     }
 
     #[test]
     fn world_config_round_trips() {
         let mut world = WorldConfig::new_owned("Friends SMP", "1.21.4", "alice");
-        world.members[0].minecraft = "AliceMC".into();
         world.members.push(Member {
             github: "bob".into(),
-            minecraft: "BobMC".into(),
             iroh_id: "abc".into(),
         });
         let text = world.to_toml().unwrap();
@@ -538,7 +511,6 @@ mod tests {
         let mut world = WorldConfig::new_owned("Friends", "1.21.4", "alice");
         world.members.push(Member {
             github: "ALICE".into(),
-            minecraft: String::new(),
             iroh_id: String::new(),
         });
         assert!(world.validate().is_err());

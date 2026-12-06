@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::github::api::GithubApi;
-use crate::models::{Member, WorldConfig, validate_github, validate_minecraft};
+use crate::models::{Member, WorldConfig, validate_github};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSnapshot {
@@ -85,13 +85,8 @@ pub async fn add_member(
     store: &dyn RemoteWorld,
     repo_full_name: &str,
     github: &str,
-    minecraft: &str,
-    iroh_id: &str,
 ) -> Result<WorldConfig> {
     validate_github(github)?;
-    if !minecraft.is_empty() {
-        validate_minecraft(minecraft)?;
-    }
     mutate_with_retry(store, repo_full_name, |config| {
         if config.is_member(github) {
             return Err(Error::conflict(format!(
@@ -100,40 +95,28 @@ pub async fn add_member(
         }
         config.members.push(Member {
             github: github.to_string(),
-            minecraft: minecraft.to_string(),
-            iroh_id: iroh_id.to_string(),
+            iroh_id: String::new(),
         });
         Ok(format!("syncraft: add {github} to members"))
     })
     .await
 }
 
-/// Update the signed-in member's Minecraft name and iroh id. Empty arguments are left unchanged.
+/// Update the signed-in member's iroh device id.
 pub async fn update_my_member(
     store: &dyn RemoteWorld,
     repo_full_name: &str,
     github: &str,
-    minecraft: Option<&str>,
-    iroh_id: Option<&str>,
+    iroh_id: &str,
 ) -> Result<WorldConfig> {
-    if let Some(name) = minecraft
-        && !name.is_empty()
-    {
-        validate_minecraft(name)?;
-    }
     mutate_with_retry(store, repo_full_name, |config| {
         let member = config.member_mut(github).ok_or_else(|| {
             Error::conflict(format!(
                 "{github} is not listed in this world's syncraft.toml. Ask the host to invite you."
             ))
         })?;
-        if let Some(name) = minecraft {
-            member.minecraft = name.to_string();
-        }
-        if let Some(id) = iroh_id {
-            member.iroh_id = id.to_string();
-        }
-        Ok(format!("syncraft: update {github} member details"))
+        member.iroh_id = iroh_id.to_string();
+        Ok(format!("syncraft: update {github} device id"))
     })
     .await
 }
@@ -300,11 +283,10 @@ mod tests {
     async fn adds_and_removes_member_remotely() {
         let store = FakeWorld::default();
         seed(&store);
-        let config = add_member(&store, "alice/syncraft-friends", "bob", "BobMC", "id")
+        let config = add_member(&store, "alice/syncraft-friends", "bob")
             .await
             .unwrap();
         assert!(config.is_member("bob"));
-        assert_eq!(config.member("bob").unwrap().minecraft, "BobMC");
         let config = remove_member(&store, "alice/syncraft-friends", "bob")
             .await
             .unwrap();
@@ -322,19 +304,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_fills_minecraft_name_and_iroh_id() {
+    async fn update_fills_iroh_id() {
         let store = FakeWorld::default();
         seed(&store);
-        let config = update_my_member(
-            &store,
-            "alice/syncraft-friends",
-            "alice",
-            Some("AliceMC"),
-            Some("endpoint"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(config.owner().minecraft, "AliceMC");
+        let config = update_my_member(&store, "alice/syncraft-friends", "alice", "endpoint")
+            .await
+            .unwrap();
         assert_eq!(config.owner().iroh_id, "endpoint");
     }
 
@@ -343,7 +318,7 @@ mod tests {
         let store = FakeWorld::default();
         seed(&store);
         *store.conflict_once.lock().unwrap() = true;
-        let config = add_member(&store, "alice/syncraft-friends", "bob", "", "")
+        let config = add_member(&store, "alice/syncraft-friends", "bob")
             .await
             .unwrap();
         assert!(config.is_member("bob"));
