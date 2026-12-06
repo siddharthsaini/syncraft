@@ -89,7 +89,10 @@ pub enum Msg {
     BridgeStopped(Result<()>),
     Invited(Result<syncraft_core::models::InviteResult>),
     MemberRemoved(Result<()>),
-    Accepted(Result<AcceptInviteResult>),
+    Accepted {
+        invite: PendingInvite,
+        result: Result<AcceptInviteResult>,
+    },
     Imported(Result<WorldRecord>),
     Declined(Result<()>),
     ConfigSaved(Result<()>),
@@ -596,18 +599,25 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         let inv = invite.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::Accepted(core.accept_invite(&inv).await));
+            let result = core.accept_invite(&inv).await;
+            let _ = tx.send(Msg::Accepted {
+                invite: inv,
+                result,
+            });
         });
         self.browser_url = None;
         self.browser_invite = None;
     }
 
     pub fn decline_invite(&mut self, id: u64) {
+        if self.browser_invite.as_ref().is_some_and(|inv| inv.id == id) {
+            self.browser_invite = None;
+            self.browser_url = None;
+        }
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = core.decline_invite(id).await;
-            let _ = tx.send(Msg::Declined(Ok(())));
+            let _ = tx.send(Msg::Declined(core.decline_invite(id).await));
         });
     }
 
@@ -616,6 +626,7 @@ impl SyncraftApp {
             self.set_error(Error::invalid("There is no pending GitHub approval."));
             return;
         };
+        self.clear_error();
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -869,13 +880,16 @@ impl SyncraftApp {
                 }
                 Err(err) => self.set_error(err),
             },
-            Msg::Accepted(result) => match result {
+            Msg::Accepted { invite, result } => match result {
                 Ok(AcceptInviteResult {
                     world: Some(record),
                     ..
                 }) => {
+                    self.browser_invite = None;
+                    self.browser_url = None;
                     self.set_notice("Request accepted. You can join when a friend hosts.");
                     self.refresh_worlds();
+                    self.refresh_invites();
                     self.open_world(record.repo_name, cx);
                 }
                 Ok(AcceptInviteResult {
@@ -884,6 +898,7 @@ impl SyncraftApp {
                     message,
                     ..
                 }) => {
+                    self.browser_invite = Some(invite);
                     self.browser_url = browser_url;
                     self.set_notice(message);
                 }
@@ -896,6 +911,7 @@ impl SyncraftApp {
                     self.browser_url = None;
                     self.set_notice("Request accepted. You can join when a friend hosts.");
                     self.refresh_worlds();
+                    self.refresh_invites();
                     self.open_world(record.repo_name, cx);
                 }
                 Err(err) => self.set_error(err),
