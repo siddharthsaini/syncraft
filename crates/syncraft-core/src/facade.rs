@@ -299,6 +299,7 @@ impl Core {
                             )),
                         });
                     }
+                    let _ = core.discover_worlds().await;
                     let _ = core.refresh_invites().await;
                 }
                 Ok(None) => core.emit(CoreEvent::Error {
@@ -1125,12 +1126,73 @@ impl Core {
     /// Re-read remote lock/member state for every known world, respecting the 15 second cache.
     pub async fn refresh_all_remote_states(&self) -> Vec<WorldCard> {
         if self.user().await.is_some() {
+            if let Err(err) = self.discover_worlds().await {
+                tracing::debug!(error = %err, "world discovery failed during remote refresh");
+            }
             let records = self.inner.index.read().await.worlds.clone();
             for record in records {
                 let _ = self.remote_join_state(&record, false).await;
             }
         }
         self.list_worlds().await
+    }
+
+    /// Discover `syncraft-*` repositories the signed-in user owns or collaborates on via
+    /// `GET /user/repos` and add any missing Syncraft worlds to the local index.
+    pub async fn discover_worlds(&self) -> Result<Vec<WorldRecord>> {
+        let Some(user) = self.user().await else {
+            return Ok(Vec::new());
+        };
+        let api = self.api().await?;
+        let repos = api.list_syncraft_repos().await?;
+        let mut added = Vec::new();
+        for repo in repos {
+            if self.inner.index.read().await.get(&repo.name).is_some() {
+                continue;
+            }
+            let config = match api.verify_syncraft_repo(&repo.full_name).await {
+                Ok(Some(config)) => config,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::debug!(repo = %repo.full_name, error = %err, "skipping candidate repo during discovery");
+                    continue;
+                }
+            };
+            if !config.is_member(&user.login) {
+                continue;
+            }
+            let mut updated_config = config.clone();
+            let needs_iroh_id = updated_config
+                .members
+                .iter()
+                .find(|m| m.github.eq_ignore_ascii_case(&user.login))
+                .map(|m| m.iroh_id.trim().is_empty())
+                .unwrap_or(false);
+            if needs_iroh_id
+                && let Some(identity_id) = self.identity_id_optional().await
+                && self.ensure_remote_unlocked(&repo.full_name).await.is_ok()
+                && let Ok(remote) = self.remote_world().await
+                && let Ok(saved) =
+                    update_my_member(&remote, &repo.full_name, &user.login, &identity_id).await
+            {
+                updated_config = saved;
+            }
+            let record = WorldRecord {
+                repo_name: repo.name.clone(),
+                repo_full_name: repo.full_name.clone(),
+                owner: repo.owner.login.clone(),
+                name: updated_config.name,
+                minecraft_version: updated_config.minecraft_version,
+                added_at: Utc::now(),
+            };
+            self.index_upsert(record.clone()).await?;
+            tracing::info!(repo = %record.repo_full_name, "discovered shared world");
+            added.push(record);
+        }
+        if !added.is_empty() {
+            self.emit(CoreEvent::WorldsChanged);
+        }
+        Ok(added)
     }
 
     pub async fn installed_jres(&self) -> Vec<InstalledJre> {
@@ -1158,12 +1220,17 @@ impl Core {
     pub async fn refresh_invites(&self) -> Result<Vec<PendingInvite>> {
         match self.pending_invites().await {
             Ok(invites) => {
+                tracing::debug!(
+                    count = invites.len(),
+                    "refreshed pending GitHub invitations"
+                );
                 self.emit(CoreEvent::InvitationsChanged {
                     invitations: invites.clone(),
                 });
                 Ok(invites)
             }
             Err(err) => {
+                tracing::warn!(error = %err, "failed to refresh pending GitHub invitations");
                 if err.kind != ErrorKind::Auth {
                     self.emit(CoreEvent::Error {
                         world: None,
@@ -1823,5 +1890,186 @@ mod tests {
             .unwrap();
         let core2 = test_core(dir.path()).await;
         assert_eq!(core2.config().await.prefs("syncraft-friends"), prefs);
+    }
+
+    #[tokio::test]
+    async fn discovers_shared_worlds_from_github_user_repos() {
+        use base64::Engine;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let encode_toml = |cfg: &WorldConfig| {
+            base64::engine::general_purpose::STANDARD.encode(cfg.to_toml().unwrap().as_bytes())
+        };
+
+        let mut bob_cfg = WorldConfig::new_owned("Bob SMP", "1.21.4", "bob");
+        bob_cfg.members.push(crate::models::Member {
+            github: "alice".into(),
+            iroh_id: String::new(),
+        });
+        let bob_toml_b64 = encode_toml(&bob_cfg);
+
+        let mut carol_cfg = WorldConfig::new_owned("Carol Live", "1.21.4", "carol");
+        carol_cfg.members.push(crate::models::Member {
+            github: "alice".into(),
+            iroh_id: String::new(),
+        });
+        let carol_toml_b64 = encode_toml(&carol_cfg);
+
+        let other_cfg = WorldConfig::new_owned("Other", "1.21.4", "bob");
+        let other_toml_b64 = encode_toml(&other_cfg);
+
+        let lock_b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&LockFile::new("carol", "Carol-PC", "iroh-carol")).unwrap());
+
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "login": "alice", "id": 1
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "id": 1, "name": "not-a-world", "full_name": "alice/not-a-world",
+                    "private": true, "owner": {"login": "alice"}, "default_branch": "main"
+                },
+                {
+                    "id": 2, "name": "syncraft-empty", "full_name": "alice/syncraft-empty",
+                    "private": true, "owner": {"login": "alice"}, "default_branch": "main"
+                },
+                {
+                    "id": 3, "name": "syncraft-other", "full_name": "bob/syncraft-other",
+                    "private": true, "owner": {"login": "bob"}, "default_branch": "main"
+                },
+                {
+                    "id": 4, "name": "syncraft-smp", "full_name": "bob/syncraft-smp",
+                    "private": true, "owner": {"login": "bob"}, "default_branch": "main"
+                },
+                {
+                    "id": 5, "name": "syncraft-live", "full_name": "carol/syncraft-live",
+                    "private": true, "owner": {"login": "carol"}, "default_branch": "main"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        for (id, name, full, owner) in [
+            (2, "syncraft-empty", "alice/syncraft-empty", "alice"),
+            (3, "syncraft-other", "bob/syncraft-other", "bob"),
+            (4, "syncraft-smp", "bob/syncraft-smp", "bob"),
+            (5, "syncraft-live", "carol/syncraft-live", "carol"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{full}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id, "name": name, "full_name": full,
+                    "private": true, "owner": {"login": owner}, "default_branch": "main"
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/repos/alice/syncraft-empty/contents/syncraft.toml"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/bob/syncraft-other/contents/syncraft.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "syncraft.toml", "path": "syncraft.toml", "sha": "s1",
+                "content": other_toml_b64, "encoding": "base64"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/bob/syncraft-smp/contents/syncraft.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "syncraft.toml", "path": "syncraft.toml", "sha": "s2",
+                "content": bob_toml_b64, "encoding": "base64"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/bob/syncraft-smp/contents/host.lock.json"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/bob/syncraft-smp/contents/syncraft.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": {"sha": "s2-new"}, "commit": {"sha": "c1"}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/carol/syncraft-live/contents/syncraft.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "syncraft.toml", "path": "syncraft.toml", "sha": "s3",
+                "content": carol_toml_b64, "encoding": "base64"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/carol/syncraft-live/contents/host.lock.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "host.lock.json", "path": "host.lock.json", "sha": "l1",
+                "content": lock_b64, "encoding": "base64"
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        store
+            .seed(
+                "test-token",
+                crate::github::auth::GithubUser {
+                    login: "alice".into(),
+                    id: 1,
+                    name: None,
+                    avatar_url: None,
+                    html_url: None,
+                },
+            )
+            .await;
+        let core = Core::load(CoreOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            client_id: Some("test-client".into()),
+            token_store: Some(store),
+            api_base: Some(server.uri()),
+            allow_browser_open: false,
+            ..CoreOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let discovered = core.discover_worlds().await.unwrap();
+        assert_eq!(discovered.len(), 2);
+        let worlds = core.list_worlds().await;
+        let names: Vec<&str> = worlds
+            .iter()
+            .map(|w| w.record.repo_full_name.as_str())
+            .collect();
+        assert!(names.contains(&"bob/syncraft-smp"));
+        assert!(names.contains(&"carol/syncraft-live"));
+
+        // Second pass is idempotent and does not duplicate worlds.
+        let second = core.discover_worlds().await.unwrap();
+        assert!(second.is_empty());
+        assert_eq!(core.list_worlds().await.len(), 2);
+
+        // Persisted in worlds.json across restarts.
+        let reloaded = WorldIndex::load(&dir.path().join("worlds.json")).unwrap();
+        assert_eq!(reloaded.worlds.len(), 2);
     }
 }

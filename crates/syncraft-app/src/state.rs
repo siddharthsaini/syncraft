@@ -240,6 +240,7 @@ impl SyncraftApp {
 
     pub fn bootstrap(&mut self) {
         self.refresh_worlds();
+        self.refresh_remote_worlds();
         self.refresh_invites();
         self.refresh_health();
         self.refresh_config();
@@ -315,6 +316,14 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Worlds(core.list_worlds().await));
+        });
+    }
+
+    pub fn refresh_remote_worlds(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Worlds(core.refresh_all_remote_states().await));
         });
     }
 

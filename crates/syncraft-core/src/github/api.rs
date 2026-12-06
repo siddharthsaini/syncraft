@@ -207,6 +207,35 @@ impl GithubApi {
             .await
     }
 
+    /// List `syncraft-*` repositories the signed-in user owns or collaborates on.
+    pub async fn list_syncraft_repos(&self) -> Result<Vec<RepoInfo>> {
+        let mut out = Vec::new();
+        for page in 1..=10u32 {
+            let repos: Vec<RepoInfo> = self
+                .http
+                .request_json(
+                    Method::GET,
+                    &self.url(&format!(
+                        "/user/repos?affiliation=owner,collaborator&sort=updated&per_page=100&page={page}"
+                    )),
+                    self.token(),
+                    None,
+                    ACCEPT,
+                )
+                .await?;
+            let count = repos.len();
+            out.extend(
+                repos
+                    .into_iter()
+                    .filter(|r| crate::models::repo_name_is_syncraft(&r.name)),
+            );
+            if count < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn add_collaborator(
         &self,
         owner: &str,
