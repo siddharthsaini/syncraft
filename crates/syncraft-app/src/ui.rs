@@ -89,6 +89,29 @@ fn button(
         .child(label.into())
 }
 
+fn switch(theme: Theme, on: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(36.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded_full()
+        .bg(if on { theme.accent } else { theme.panel_hover })
+        .border_1()
+        .border_color(if on {
+            theme.accent
+        } else {
+            theme.border_soft()
+        })
+        .child(
+            div()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(if on { theme.on_accent } else { theme.muted })
+                .when(on, |d| d.ml(px(16.0))),
+        )
+}
+
 fn badge(_theme: Theme, label: impl Into<SharedString>, color: Hsla) -> gpui::Div {
     div()
         .flex()
@@ -235,7 +258,6 @@ fn setting_checkbox(
         .gap(px(8.0))
         .px(px(12.0))
         .py(px(8.0))
-        .rounded(px(0.0))
         .cursor_pointer()
         .rounded(px(crate::theme::RADIUS_MD))
         .bg(if checked {
@@ -249,29 +271,7 @@ fn setting_checkbox(
         } else {
             theme.border_soft()
         })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.0))
-                .rounded(px(0.0))
-                .bg(if checked {
-                    theme.accent
-                } else {
-                    theme.panel_hover
-                })
-                .border_1()
-                .border_color(if checked {
-                    theme.accent
-                } else {
-                    theme.border_soft()
-                })
-                .text_size(px(11.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.on_accent)
-                .child(if checked { "✓" } else { "" }),
-        )
+        .child(switch(theme, checked))
         .child(
             text(12.0, if checked { theme.ink } else { theme.muted })
                 .font_weight(FontWeight::MEDIUM)
@@ -609,7 +609,7 @@ impl SyncraftApp {
                                         .items_center()
                                         .justify_center()
                                         .size(px(26.0))
-                                        .rounded(px(0.0))
+                                        .rounded(px(crate::theme::RADIUS_SM))
                                         .bg(theme.accent.opacity(0.22))
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
@@ -2034,13 +2034,17 @@ impl SyncraftApp {
             } else {
                 (sample.system_cpu_pct / 100.0).clamp(0.05, 1.0)
             };
-            bars = bars.child(div().flex_1().h(px(64.0 * pct)).rounded(px(0.0)).bg(
-                if sample.hosting {
-                    theme.accent.opacity(0.85)
-                } else {
-                    theme.blue.opacity(0.65)
-                },
-            ));
+            bars = bars.child(
+                div()
+                    .flex_1()
+                    .h(px(64.0 * pct))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .bg(if sample.hosting {
+                        theme.accent.opacity(0.85)
+                    } else {
+                        theme.blue.opacity(0.65)
+                    }),
+            );
         }
         for _ in history.len()..24 {
             bars = bars.child(div().flex_1().h(px(4.0)).bg(theme.panel_hover));
@@ -2340,14 +2344,10 @@ impl SyncraftApp {
                         div()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .size(px(15.0))
-                            .bg(if on { theme.accent } else { theme.panel })
-                            .text_size(px(9.0))
-                            .text_color(if on { theme.on_accent } else { theme.faint })
-                            .child(if on { "✓" } else { "" }),
-                    )
-                    .child(label),
+                            .gap(px(9.0))
+                            .child(switch(theme, on))
+                            .child(label),
+                    ),
             );
         }
 
