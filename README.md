@@ -1,4 +1,4 @@
-![Syncraft logo](crates/syncraft-app/logo/logo-main.png)
+<img src="crates/syncraft-app/logo/logo-main.png" alt="Syncraft logo" width="50%">
 # Syncraft
 
 **Serve Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
