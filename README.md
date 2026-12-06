@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon128.png" alt="Syncraft logo" />
+  <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" alt="Syncraft logo" />
 </p>
 <h1 align="center">Syncraft</h1>
 **Serve Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
