@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::fsutil::atomic_write;
 use crate::paths::DataPaths;
 
-pub const CONFIG_SCHEMA: u32 = 1;
+pub const CONFIG_SCHEMA: u32 = 2;
 pub const DEFAULT_SERVER_PORT: u16 = 25565;
 pub const DEFAULT_BRIDGE_PORT: u16 = 25565;
 pub const DEFAULT_RAM_MB: u32 = 4096;
@@ -167,6 +167,13 @@ pub struct DeviceConfig {
     pub theme_preset: ThemePreset,
     #[serde(default)]
     pub font: FontChoice,
+    /// The frosted-glass presentation: a gradient backdrop under translucent panels. On by
+    /// default; Settings can turn it off.
+    #[serde(default = "default_frosted_glass")]
+    pub frosted_glass: bool,
+    /// How frosted those panels are, 0 to 100.
+    #[serde(default = "default_frost")]
+    pub frost: u8,
     #[serde(default)]
     pub worlds: BTreeMap<String, WorldPrefs>,
 }
@@ -176,6 +183,12 @@ fn config_schema() -> u32 {
 }
 fn default_takeover_hours() -> u32 {
     12
+}
+fn default_frost() -> u8 {
+    60
+}
+fn default_frosted_glass() -> bool {
+    true
 }
 fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
@@ -198,6 +211,8 @@ impl Default for DeviceConfig {
             accent: Accent::Purple,
             theme_preset: ThemePreset::Horizon,
             font: FontChoice::System,
+            frosted_glass: default_frosted_glass(),
+            frost: default_frost(),
             worlds: BTreeMap::new(),
         }
     }
@@ -220,9 +235,13 @@ impl DeviceConfig {
                 config.schema
             )));
         }
-        if config.schema == 0 {
+        if config.schema < CONFIG_SCHEMA {
+            // The frosted look became the default in schema 2. Older configs could not
+            // have chosen it, so they pick it up once; turning it off afterwards sticks.
+            config.frosted_glass = true;
             config.schema = CONFIG_SCHEMA;
         }
+        config.frost = config.frost.min(100);
         config.validate()?;
         Ok(config)
     }

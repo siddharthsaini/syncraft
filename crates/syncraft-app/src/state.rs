@@ -1,9 +1,11 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use gpui::{AppContext, ClipboardItem, Context, Entity};
-use syncraft_core::config::{Accent, DeviceConfig, FontChoice, ThemeMode, ThemePreset, WorldPrefs};
+use gpui::{AppContext, Bounds, ClipboardItem, Context, Entity, Pixels, Point};
+use syncraft_core::config::{Accent, DEFAULT_SERVER_PORT, DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{
     LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
@@ -14,6 +16,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::input::TextInput;
+use crate::ports::PortOwner;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,14 @@ pub enum WorldTab {
     Performance,
     Members,
     Settings,
+}
+
+/// The host job the Play button is waiting on, so the button can show its loader and stay
+/// disabled until the job ends (successfully or with a dismissible error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAction {
+    Starting,
+    Stopping,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +119,8 @@ pub enum Msg {
     FolderOpened(Result<()>),
     PropertiesSaved(Result<()>),
     Performance(Result<PerformanceSnapshot>),
+    Ports(std::result::Result<Vec<PortOwner>, String>),
+    PortFreed(std::result::Result<Vec<PortOwner>, String>),
 }
 
 pub struct SyncraftApp {
@@ -148,10 +161,19 @@ pub struct SyncraftApp {
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
     pub busy: Option<String>,
+    pub host_action: Option<HostAction>,
     pub theme_mode: ThemeMode,
     pub theme: Theme,
-    pub sidebar_hovered: bool,
     pub account_menu_open: bool,
+    pub account_menu_closed_at: Option<gpui::Point<gpui::Pixels>>,
+    /// The Settings frost slider's track bounds, and whether it is being dragged.
+    pub frost_track: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub frost_dragging: bool,
+    pub port_checked: bool,
+    pub port_owners: Vec<PortOwner>,
+    pub port_checking: bool,
+    pub port_error: Option<String>,
+    pub confirm_free_port: bool,
     pub demo: bool,
     pub load_generation: u64,
     pub new_name: Entity<TextInput>,
@@ -236,10 +258,18 @@ impl SyncraftApp {
             confirm_force: false,
             confirm_remove: None,
             busy: None,
+            host_action: None,
             theme_mode,
             theme,
-            sidebar_hovered: false,
             account_menu_open: false,
+            account_menu_closed_at: None,
+            frost_track: Rc::new(Cell::new(None)),
+            frost_dragging: false,
+            port_checked: false,
+            port_owners: Vec::new(),
+            port_checking: false,
+            port_error: None,
+            confirm_free_port: false,
             demo: false,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "")),
@@ -308,12 +338,21 @@ impl SyncraftApp {
         }
     }
 
+    fn clear_progress(&mut self) {
+        self.progress.clear();
+        self.in_flight = 0;
+    }
+
     pub fn clear_error(&mut self) {
         self.error = None;
         self.notice = None;
     }
 
+    /// Puts an error where the in-flight run's progress was: a failure must not leave a
+    /// half-finished progress row behind, only a dismissible error.
     pub fn set_error(&mut self, error: impl Into<UiError>) {
+        self.clear_progress();
+        self.notice = None;
         self.error = Some(error.into());
     }
 
@@ -481,6 +520,10 @@ impl SyncraftApp {
         self.screen = screen;
         self.error = None;
         self.notice = None;
+        self.confirm_free_port = false;
+        if screen == Screen::Settings {
+            self.refresh_port();
+        }
         if screen == Screen::NewWorld {
             self.refresh_versions();
             self.selected_version = Some("1.21.4".into());
@@ -544,7 +587,7 @@ impl SyncraftApp {
             }
         };
         self.clear_error();
-        self.progress.clear();
+        self.clear_progress();
         let core = self.core.clone();
         let tx = self.tx.clone();
         let settings = self.new_settings.clone();
@@ -557,17 +600,16 @@ impl SyncraftApp {
     }
 
     pub fn start_hosting(&mut self, force: bool) {
-        self.begin_action(if force {
-            "Taking over host lock…"
-        } else {
-            "Starting host…"
-        });
+        if self.host_action.is_some() {
+            return;
+        }
         let Some(id) = self.selected.clone() else {
             return;
         };
         self.clear_error();
-        self.progress.clear();
+        self.clear_progress();
         self.confirm_force = false;
+        self.host_action = Some(HostAction::Starting);
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -581,11 +623,14 @@ impl SyncraftApp {
     }
 
     pub fn stop_hosting(&mut self) {
-        self.begin_action("Saving world and releasing lock…");
+        if self.host_action.is_some() {
+            return;
+        }
         let Some(id) = self.selected.clone() else {
             return;
         };
         self.clear_error();
+        self.host_action = Some(HostAction::Stopping);
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -908,46 +953,81 @@ impl SyncraftApp {
         cx.notify();
     }
 
-    pub fn set_font(&mut self, font: FontChoice, cx: &mut Context<Self>) {
-        self.config.font = font;
-        self.theme = Theme::for_prefs(
-            self.theme_mode,
-            gpui::WindowAppearance::Dark,
-            self.config.accent,
-            self.config.theme_preset,
-            font,
-        );
-        cx.set_global(self.theme);
-        let config = self.config.clone();
-        let core = self.core.clone();
-        self.rt.spawn(async move {
-            let _ = core.save_config(config).await;
-        });
+    /// Turns the opt-in frosted look on or off and saves it immediately.
+    pub fn set_frosted_glass(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.frosted_glass = on;
+        self.persist_config();
         cx.notify();
     }
 
-    pub fn set_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
-        self.config.theme_preset = preset;
-        self.config.accent = match preset {
-            ThemePreset::Horizon => Accent::Purple,
-            ThemePreset::Sunrise => Accent::Rose,
-            ThemePreset::HyprNeon => Accent::Blue,
-            ThemePreset::DeepOcean => Accent::Teal,
+    /// The frost slider's live value while it is dragged; saved on release.
+    pub(crate) fn pick_frost(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(area) = self.frost_track.get() else {
+            return;
         };
-        self.theme = Theme::for_prefs(
-            self.theme_mode,
-            gpui::WindowAppearance::Dark,
-            self.config.accent,
-            preset,
-            self.config.font,
-        );
-        cx.set_global(self.theme);
+        let width: f32 = area.size.width.into();
+        if width <= 0. {
+            return;
+        }
+        let across: f32 = (at.x - area.origin.x).into();
+        let value = ((across / width).clamp(0., 1.) * 100.).round() as u8;
+        if self.config.frost != value {
+            self.config.frost = value;
+            cx.notify();
+        }
+    }
+
+    /// Saves the frost amount once the slider is let go.
+    pub(crate) fn finish_frost(&mut self, cx: &mut Context<Self>) {
+        if self.frost_dragging {
+            self.frost_dragging = false;
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    fn persist_config(&mut self) {
         let config = self.config.clone();
         let core = self.core.clone();
         self.rt.spawn(async move {
             let _ = core.save_config(config).await;
         });
-        cx.notify();
+    }
+
+    /// Asks the platform who listens on the Minecraft port, without blocking the UI.
+    pub fn refresh_port(&mut self) {
+        if self.port_checking {
+            return;
+        }
+        self.port_checking = true;
+        self.port_checked = false;
+        self.port_error = None;
+        self.confirm_free_port = false;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::ports::listeners(DEFAULT_SERVER_PORT);
+            let _ = tx.send(Msg::Ports(result));
+        });
+    }
+
+    /// Terminates whatever occupies the Minecraft port. Only offered when Syncraft is not the
+    /// listener and not hosting; the platform helper refuses this process as a final guard.
+    pub fn free_port(&mut self) {
+        if self.port_checking {
+            return;
+        }
+        if self.is_hosting() {
+            self.port_error =
+                Some("Syncraft is hosting. Stop hosting before freeing port 25565.".into());
+            return;
+        }
+        self.port_checking = true;
+        self.port_error = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::ports::free(DEFAULT_SERVER_PORT);
+            let _ = tx.send(Msg::PortFreed(result));
+        });
     }
 
     pub fn open_path(&mut self, path: String) {
@@ -986,6 +1066,8 @@ impl SyncraftApp {
                 | Msg::Invites(_)
                 | Msg::Versions(_)
                 | Msg::Performance(_)
+                | Msg::Ports(_)
+                | Msg::PortFreed(_)
         );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),
@@ -1089,6 +1171,7 @@ impl SyncraftApp {
             }
             Msg::Created(result) => match result {
                 Ok(record) => {
+                    self.clear_progress();
                     self.new_settings = NewWorldSettings::default();
                     self.set_notice("World created. Invite friends by GitHub username.");
                     self.new_name.update(cx, |i, cx| {
@@ -1102,32 +1185,44 @@ impl SyncraftApp {
                 }
                 Err(err) => self.set_error(err),
             },
-            Msg::Hosted(result) => match result {
-                Ok(state) => {
-                    self.lock = state.lock.clone();
-                    self.world = Some(state);
-                    self.needs_eula = false;
-                    self.confirm_force = false;
-                    self.progress.clear();
-                    self.set_notice("Hosting started. Friends can join from Play.");
-                    self.refresh_worlds();
-                }
-                Err(err) => {
-                    if err.message.to_ascii_lowercase().contains("eula") {
-                        self.needs_eula = true;
+            Msg::Hosted(result) => {
+                self.host_action = None;
+                match result {
+                    Ok(state) => {
+                        self.lock = state.lock.clone();
+                        self.world = Some(state);
+                        self.needs_eula = false;
+                        self.confirm_force = false;
+                        self.clear_progress();
+                        self.set_notice("Hosting started. Friends can join from Play.");
+                        self.refresh_worlds();
                     }
-                    self.set_error(err);
+                    Err(err) => {
+                        if err.message.to_ascii_lowercase().contains("eula") {
+                            self.needs_eula = true;
+                        }
+                        self.set_error(err);
+                    }
                 }
-            },
-            Msg::Stopped(result) => match result {
-                Ok(state) => {
-                    self.lock = state.lock.clone();
-                    self.world = Some(state);
-                    self.set_notice("World saved, pushed and unlocked.");
-                    self.refresh_worlds();
+            }
+            Msg::Stopped(result) => {
+                self.host_action = None;
+                match result {
+                    Ok(mut state) => {
+                        self.clear_progress();
+                        // A successful stop released the host lock. The remote read can lag
+                        // behind the push, so never carry a stale lock back into the button.
+                        state.lock = None;
+                        self.lock = None;
+                        self.bridge_address = None;
+                        self.bridge_error = None;
+                        self.world = Some(state);
+                        self.set_notice("World saved, pushed and unlocked.");
+                        self.refresh_worlds();
+                    }
+                    Err(err) => self.set_error(err),
                 }
-                Err(err) => self.set_error(err),
-            },
+            }
             Msg::Eula(result) => match result {
                 Ok(()) => {
                     self.needs_eula = false;
@@ -1281,6 +1376,47 @@ impl SyncraftApp {
                     }
                 }
             }
+
+            Msg::Ports(result) => {
+                self.port_checking = false;
+                self.port_checked = true;
+                self.confirm_free_port = false;
+                match result {
+                    Ok(owners) => {
+                        self.port_owners = owners;
+                        self.port_error = None;
+                    }
+                    Err(err) => {
+                        self.port_owners.clear();
+                        self.port_error = Some(err);
+                    }
+                }
+            }
+            Msg::PortFreed(result) => {
+                self.port_checking = false;
+                self.confirm_free_port = false;
+                match result {
+                    Ok(owners) => {
+                        let message = if owners.is_empty() {
+                            format!("Port {DEFAULT_SERVER_PORT} was already free.")
+                        } else {
+                            format!(
+                                "Freed port {DEFAULT_SERVER_PORT} from {}.",
+                                owners
+                                    .iter()
+                                    .map(|o| format!("{} (PID {})", o.name, o.pid))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        self.port_owners.clear();
+                        self.port_error = None;
+                        self.set_notice(message);
+                        self.refresh_port();
+                    }
+                    Err(err) => self.port_error = Some(err),
+                }
+            }
         }
         if clear_busy {
             self.busy = None;
@@ -1291,7 +1427,10 @@ impl SyncraftApp {
     fn apply_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::Progress { task, pct, .. } => {
-                if let Some(item) = self.progress.iter_mut().find(|p| p.task == task) {
+                if pct.is_some_and(|p| p >= 1.0) {
+                    // A completed load leaves the card instead of sitting at 100 %.
+                    self.progress.retain(|p| p.task != task);
+                } else if let Some(item) = self.progress.iter_mut().find(|p| p.task == task) {
                     item.pct = pct;
                 } else {
                     self.progress.push(ProgressItem { task, pct });
@@ -1312,7 +1451,12 @@ impl SyncraftApp {
                     self.lock = None;
                 }
             }
-            CoreEvent::LockChanged { lock, .. } => self.lock = lock,
+            CoreEvent::LockChanged { lock, .. } => {
+                if let Some(world) = &mut self.world {
+                    world.lock = lock.clone();
+                }
+                self.lock = lock;
+            }
             CoreEvent::WorldsChanged => self.refresh_worlds(),
             CoreEvent::InvitationsChanged { invitations } => {
                 self.apply(Msg::Invites(Ok(invitations)), cx);
@@ -1327,6 +1471,7 @@ impl SyncraftApp {
             }
             CoreEvent::LoggedOut => {
                 self.user = None;
+                self.host_action = None;
                 self.screen = Screen::Login;
                 self.worlds.clear();
                 self.world = None;
@@ -1496,10 +1641,18 @@ impl SyncraftApp {
             confirm_force: false,
             confirm_remove: None,
             busy: None,
+            host_action: None,
             theme_mode: ThemeMode::Dark,
             theme: Theme::dark(),
-            sidebar_hovered: false,
             account_menu_open: false,
+            account_menu_closed_at: None,
+            frost_track: Rc::new(Cell::new(None)),
+            frost_dragging: false,
+            port_checked: true,
+            port_owners: Vec::new(),
+            port_checking: false,
+            port_error: None,
+            confirm_free_port: false,
             demo: true,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "Weekend Realm")),
@@ -1543,6 +1696,29 @@ impl SyncraftApp {
             }
         })
         .detach();
+        let snapshot = PerformanceSnapshot {
+            hosting: true,
+            server_pid: Some(48213),
+            server_cpu_pct: Some(7.2),
+            server_ram_mb: Some(1240),
+            allocated_ram_mb: 4096,
+            uptime_secs: Some(1845),
+            system_cpu_pct: 18.4,
+            system_used_ram_mb: 9216,
+            system_total_ram_mb: 16384,
+            cpu_cores: 10,
+            world_disk_bytes: 734_003_200,
+            console_lines: 5,
+        };
+        app.perf_history = (0..24)
+            .map(|i| {
+                let mut sample = snapshot.clone();
+                sample.server_ram_mb = Some(900 + i * 14);
+                sample.system_cpu_pct = 12.0 + (i % 7) as f32 * 1.6;
+                sample
+            })
+            .collect();
+        app.performance = Some(snapshot);
         match scene {
             "login" => {
                 app.user = None;
@@ -1571,6 +1747,22 @@ impl SyncraftApp {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Play;
             }
+            "busy" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Play;
+                app.host_action = Some(HostAction::Stopping);
+            }
+            "locked" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Play;
+                app.bridge_address = None;
+                let held = app.lock.clone();
+                if let Some(world) = &mut app.world {
+                    world.server = ServerStatus::default();
+                    world.bridge_location = None;
+                    world.lock = held;
+                }
+            }
             "world-console" => {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Console;
@@ -1589,30 +1781,6 @@ impl SyncraftApp {
             }
             "invitations" => app.screen = Screen::Requests,
             "settings" => app.screen = Screen::Settings,
-            "settings-sunrise" => {
-                app.screen = Screen::Settings;
-                app.config.theme_preset = ThemePreset::Sunrise;
-                app.config.accent = Accent::Rose;
-                app.theme = Theme::dark()
-                    .with_preset(ThemePreset::Sunrise)
-                    .with_accent(Accent::Rose);
-            }
-            "settings-hypr" => {
-                app.screen = Screen::Settings;
-                app.config.theme_preset = ThemePreset::HyprNeon;
-                app.config.accent = Accent::Blue;
-                app.theme = Theme::dark()
-                    .with_preset(ThemePreset::HyprNeon)
-                    .with_accent(Accent::Blue);
-            }
-            "settings-ocean" => {
-                app.screen = Screen::Settings;
-                app.config.theme_preset = ThemePreset::DeepOcean;
-                app.config.accent = Accent::Teal;
-                app.theme = Theme::dark()
-                    .with_preset(ThemePreset::DeepOcean)
-                    .with_accent(Accent::Teal);
-            }
             "error" => {
                 app.error = Some(UiError {
                     message: "A non-fast-forward push was rejected. Your local save was kept."
@@ -1624,8 +1792,48 @@ impl SyncraftApp {
                 app.theme = Theme::light();
                 app.theme_mode = ThemeMode::Light;
             }
-            "home-hover" => {
-                app.sidebar_hovered = true;
+            "frosted" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+            }
+            "frosted-world" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Play;
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+            }
+            "frosted-settings" => {
+                app.screen = Screen::Settings;
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+            }
+            "frosted-light" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+                app.theme = Theme::light();
+                app.theme_mode = ThemeMode::Light;
+            }
+            "port-busy" => {
+                app.screen = Screen::Settings;
+                app.config.frosted_glass = true;
+                app.port_checked = true;
+                app.port_owners = vec![PortOwner {
+                    pid: 4242,
+                    name: "another-server".into(),
+                }];
+                app.lock = None;
+                if let Some(world) = &mut app.world {
+                    world.server = ServerStatus::default();
+                    world.lock = None;
+                }
+            }
+            "frosted-clear" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 10;
+            }
+            "frosted-milky" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 100;
             }
             "account-menu" => {
                 app.account_menu_open = true;

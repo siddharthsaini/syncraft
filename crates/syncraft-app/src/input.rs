@@ -5,7 +5,7 @@ use gpui::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::theme::Theme;
+use crate::glass;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -124,7 +124,6 @@ impl TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
         let focused = self.focus.is_focused(window);
         let empty = self.value.is_empty();
         let (lo, hi) = self.range();
@@ -132,13 +131,14 @@ impl Render for TextInput {
         let before: String = chars[..lo].iter().collect();
         let selected: String = chars[lo..hi].iter().collect();
         let after: String = chars[hi..].iter().collect();
+        let accent = glass::color(glass::look().accent_soft);
 
         let caret_at = |at: usize| {
             div()
                 .w(px(1.0))
                 .h(px(16.0))
                 .flex_none()
-                .bg(theme.accent)
+                .bg(accent)
                 .with_animation(
                     gpui::ElementId::Name(format!("caret-{}-{at}", self.id).into()),
                     Animation::new(Duration::from_millis(1000))
@@ -150,11 +150,14 @@ impl Render for TextInput {
 
         let content: gpui::AnyElement = if empty && !focused {
             div()
-                .text_color(theme.faint)
+                .text_color(glass::white(glass::ink::PLACEHOLDER))
                 .child(self.placeholder.clone())
                 .into_any_element()
         } else {
-            let mut row = div().flex().items_center().text_color(theme.ink);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .text_color(glass::white(glass::ink::FULL));
             if !before.is_empty() {
                 row = row.child(before);
             }
@@ -165,8 +168,8 @@ impl Render for TextInput {
                 row = row.child(
                     div()
                         .rounded(px(2.0))
-                        .bg(theme.accent.opacity(0.28))
-                        .text_color(theme.ink)
+                        .bg(accent.opacity(0.28))
+                        .text_color(glass::white(glass::ink::FULL))
                         .child(selected),
                 );
             }
@@ -179,29 +182,16 @@ impl Render for TextInput {
             if empty && focused {
                 row = row.child(caret_at(self.caret)).child(
                     div()
-                        .text_color(theme.faint)
+                        .text_color(glass::white(glass::ink::PLACEHOLDER))
                         .child(self.placeholder.clone()),
                 );
             }
             row.into_any_element()
         };
 
-        div()
+        let shell = glass::field(focused, false)
             .id(("syncraft-input", self.id))
-            .flex()
-            .items_center()
-            .h(px(40.0))
             .w_full()
-            .px(px(13.0))
-            .rounded(px(10.0))
-            .bg(theme.page_deep)
-            .border_1()
-            .border_color(if focused {
-                theme.accent.opacity(0.8)
-            } else {
-                theme.border.opacity(0.10)
-            })
-            .text_size(px(14.0))
             .track_focus(&self.focus)
             .on_click(cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus, cx);
@@ -257,6 +247,11 @@ impl Render for TextInput {
                 }
                 cx.notify();
             }))
-            .child(content)
+            .child(content);
+        if focused {
+            shell.child(glass::focus_ring(glass::radius::ROW))
+        } else {
+            shell
+        }
     }
 }

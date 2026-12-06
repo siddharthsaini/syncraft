@@ -25,14 +25,17 @@ to `127.0.0.1`; nobody exposes a public port.
 - iroh bridge: members-only ALPN gate, host-side TCP forwarding, localhost client listener with port
   fallback, reconnect after host restart.
 - GPUI Fast UI for login, worlds, new world, Play/Console/Performance/Members/Settings tabs, requests
-  and settings, with **Horizon, Sunrise, Hypr Neon and Deep Ocean** presets, System/Light/Dark mode,
-  five accents, four font choices, scrollable pages, wrapped copy and generous spacing. The visual
-  direction follows Horizon Offline Launcher's Night look using bundled Bricolage Grotesque and
-  Geist Mono, a banded sunset sky, squircle plates, index-list rows and a giant faint wordmark. The
-  squircle app icons in `crates/syncraft-app/logo/` are selected by theme. The local UI reference is
-  ignored and documented in [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md). The old Rune frontend
-  remains as an experimental crate with its own workspace
-  ([README](crates/syncraft-rune/README.md)). Every GPUI screen has a deterministic headless snapshot.
+  and settings. The look is inspired by **Horizon Offline Launcher's Glass design**: a 248 px glass
+  sidebar, a top bar of glass page tabs and the account chip, frosted plates, Geist and Bricolage
+  Grotesque, one accent, System/Light/Dark mode with five accents, and the design's 150/200 ms
+  eased hovers, page arrivals, switch slides and toast. The design's pixel-sunset scene is
+  deliberately not drawn. The frosted look is the default: an accent-tinted gradient backdrop,
+  translucent frosted panels and a live frost slider in Settings → Appearance. The Frosted glass
+  switch there returns to the plain flat look. The local UI reference is ignored and
+  documented in
+  [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md). The old Rune frontend remains as an experimental
+  crate with its own workspace ([README](crates/syncraft-rune/README.md)). Every GPUI screen has a
+  deterministic headless snapshot; `scripts/render-screens.sh` regenerates `docs/screens/`.
 - No telemetry, no webview, no Electron, no client secret in the binary.
 
 ## Requirements

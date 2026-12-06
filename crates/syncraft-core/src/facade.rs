@@ -254,11 +254,9 @@ impl Core {
     pub async fn versions(&self, include_snapshots: bool) -> Result<Vec<VersionEntry>> {
         let result = self.inner.mojang.versions(include_snapshots).await?;
         if result.from_cache {
-            self.emit(CoreEvent::Progress {
+            self.emit(CoreEvent::Warning {
                 world: None,
-                task: "Minecraft versions".into(),
-                pct: None,
-                detail: Some("Offline: using the cached official version list.".into()),
+                message: "Offline: using the cached official version list.".into(),
             });
         }
         Ok(result.versions)
@@ -653,6 +651,12 @@ impl Core {
             .create_repo(&repo_name, &format!("Syncraft world: {name}"))
             .await?;
         api.ensure_repo_access(&repo).await?;
+        self.emit_progress(
+            Some(&repo_name),
+            "Creating private GitHub repository",
+            Some(1.0),
+            None,
+        );
         let mut config = WorldConfig::new_owned(name, version, &user.login);
         config.members[0].iroh_id = self.identity_id_optional().await.unwrap_or_default();
         let server_props = format!(
@@ -1137,7 +1141,10 @@ impl Core {
                 });
             }
             self.emit(CoreEvent::WorldsChanged);
-            return self.world_state(world).await;
+            // A cached remote read can still name the lock that was just released, which
+            // would leave the UI offering Stop hosting; drop it and force a fresh read.
+            self.inner.join_cache.lock().await.remove(&record.repo_name);
+            return self.refresh_world_state(world).await;
         }
         // Recovery path: the server crashed or the app was restarted, but a lock is still local.
         let dir = self.world_dir(&record)?;
@@ -1160,7 +1167,8 @@ impl Core {
             lock::push_pending(&repo).await?;
         }
         self.emit(CoreEvent::WorldsChanged);
-        self.world_state(world).await
+        self.inner.join_cache.lock().await.remove(&record.repo_name);
+        self.refresh_world_state(world).await
     }
 
     pub async fn console_send(&self, world: &str, line: &str) -> Result<()> {
@@ -1483,6 +1491,12 @@ impl Core {
             None,
         );
         let details = self.inner.mojang.version_details(version).await?;
+        self.emit_progress(
+            world,
+            &format!("Reading Minecraft {version} metadata"),
+            Some(1.0),
+            None,
+        );
         let jar_progress = self.progress_callback(
             world,
             "Downloading Minecraft server jar",
@@ -1612,7 +1626,12 @@ impl Core {
         );
         let url = format!("https://github.com/{}.git", record.repo_full_name);
         let repo = WorldGit::clone(self.inner.git.clone(), &url, &dir, Some(auth)).await?;
-        self.emit_progress(Some(&record.repo_name), "World cloned", Some(1.0), None);
+        self.emit_progress(
+            Some(&record.repo_name),
+            "Cloning world from GitHub",
+            Some(1.0),
+            None,
+        );
         Ok(repo)
     }
 

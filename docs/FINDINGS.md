@@ -229,8 +229,12 @@ Verified against the actual crate source and by running in-process tests:
   `gpui-fast-platform`). The reference implementations inspected for this pass are
   `longbridge/gpui-fast` and `the original launcher repository`. The original launcher repository is at
   `the original launcher repository`, is used only as design inspiration.
-  The visual language follows Horizon's Night look: Bricolage Grotesque, Geist Mono, banded sunset
-  sky, squircle plates, one accent, index-list rows and a giant faint wordmark.
+  The visual language is inspired by Horizon's **Glass** look: a 248 px glass sidebar, a top bar
+  of glass page tabs and the account chip, frosted plates, Geist and Bricolage Grotesque, one accent
+  and the design's 150/200 ms eased motion. The design's pixel-sunset scene is deliberately
+  not drawn; the frosted look (accent-tinted gradient backdrop and translucent panels) is the
+  default. Settings → Appearance has a **Frosted glass** switch and a **Frost** slider; turning it
+  off returns to the flat page. See `docs/UI-REFERENCE.md`.
 - macOS builds enable GPUI Fast's `runtime_shaders` feature. This compiles the Metal shaders at
   runtime through the Metal framework, so a development machine with only Command Line Tools (no
   `metal` compiler from Xcode) can still build and run the app.
@@ -242,25 +246,27 @@ Verified against the actual crate source and by running in-process tests:
 - `crates/syncraft-rune` is the previous Rune client, moved to its own workspace with its own
   Rune-specific `[patch.crates-io]` table. It is kept buildable as an experiment and rendered with
   `scripts/render-rune-screens.sh`; it is not the default client and is not in the root workspace.
-- The supplied `logo/icon-dark` and `logo/icon-light` squircle app icons are embedded through a GPUI
-  `AssetSource`; the rail and sign-in card pick the mark that contrasts with the active palette, and
-  the window icon uses the dark app icon. The full macOS/iOS/web/Android icon sets stay in
-  `crates/syncraft-app/logo/` for packaging.
-- The GPUI shell has one auto-expanding icon rail (labels on hover), no top navigation menu, a page
-  context strip and an account dropdown carrying GitHub profile/settings/installation and sign-out. All pages share one scroll viewport; long copy wraps and identifiers
-  truncate instead of overflowing. The macOS window uses the native titlebar, so the traffic lights
-  never cross app content.
-- Appearance is persisted per device as a preset (`Horizon`, `Sunrise`, `Hypr Neon`, `Deep Ocean`),
-  `system`/`light`/`dark` mode, accent and font. Themes switch immediately; light mode keeps its
-  dawn palette and AA-readable ink. Bundled Bricolage Grotesque and Geist Mono load from the app
-  bundle so typography is identical on every platform.
+- The supplied `logo/logo-main.png` mark is embedded through a GPUI `AssetSource` for the sign-in
+  plate, and the squircle app icons stay in `crates/syncraft-app/logo/` for packaging; the window
+  icon uses the dark app icon. The glass Hugeicons set is embedded from
+  `crates/syncraft-app/icons/glass/`.
+- The GPUI shell is the design's: a sidebar plate with the worlds and requests, a top bar with
+  the pages in a glass tab strip, the account chip and the Settings icon, and an account dropdown
+  carrying GitHub profile/settings/installation and sign-out. All pages share one scroll viewport;
+  long copy wraps and identifiers truncate instead of overflowing. The macOS window uses the native
+  titlebar, so the traffic lights never cross app content.
+- Appearance is the design's glass look in `system`/`light`/`dark` mode with five accents. The
+  old `theme_preset` and `font` config keys are still read for older installs but no longer change
+  the look. Themes switch immediately; light mode uses the design's washed page and AA-readable
+  ink. Bundled Geist and Bricolage Grotesque load from the app bundle so typography is identical on
+  every platform.
 - The world editor exposes `server.properties` gameplay controls (mode, difficulty, rules, player
   and distance limits); the owner can delete the private GitHub repository and local copy. Every
   mutation is routed through `syncraft-core` and guarded by loading feedback.
 - Screens are deterministic demo scenes rendered headlessly through GPUI Fast's
   `HeadlessAppContext` + Metal headless renderer at 1x: login, login-code, offline, home, home-light,
-  new world, world Play/Console/Members/Settings, requests, global settings, three preset settings
-  scenes and error. The renderer's
+  account-menu, new world, world Play/Console/Performance/Members/Settings, requests, global
+  settings, error and the busy toast. The renderer's
   half-height tile seam is smoothed only in the captured PNG. Reproduce with
   `scripts/render-screens.sh`.
 - The Rune client still has its own snapshots under `docs/rune-screens/` when the experimental script
