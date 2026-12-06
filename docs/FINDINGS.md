@@ -241,6 +241,10 @@ Verified against the actual crate source and by running in-process tests:
 - `crates/syncraft-rune` is the previous Rune client, moved to its own workspace with its own
   Rune-specific `[patch.crates-io]` table. It is kept buildable as an experiment and rendered with
   `scripts/render-rune-screens.sh`; it is not the default client and is not in the root workspace.
+- The supplied `logo-dark.png` (black) and `logo-light.png` (white) are embedded through a GPUI
+  `AssetSource`; the rail and sign-in card pick the mark that contrasts with the active palette, and
+  the window icon uses the light mark (X11 window icons; macOS app-bundle icons are outside the
+  unbundled binary).
 - The GPUI shell has a fixed left rail, a top bar with Home/Requests/Settings, a GitHub account chip,
   and a scrolling page column. All pages share one scroll viewport; long copy wraps and identifiers
   truncate instead of overflowing. The macOS window uses the native titlebar, so the traffic lights

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod assets;
 mod input;
 mod state;
 mod theme;
@@ -19,6 +20,7 @@ use syncraft_core::github::auth::TokenStore;
 use syncraft_core::paths::DataPaths;
 use syncraft_core::{Core, CoreOptions};
 
+use crate::assets::Assets;
 use crate::state::{Msg, SyncraftApp};
 use crate::theme::Theme;
 
@@ -111,7 +113,7 @@ fn run_headless(
 ) -> anyhow::Result<()> {
     use gpui::{HeadlessAppContext, px, size};
     let text_system = gpui_platform::current_platform(true).text_system();
-    let mut ctx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
+    let mut ctx = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
         gpui_platform::current_headless_renderer()
     });
     ctx.allow_parking();
@@ -147,6 +149,11 @@ fn run_headless(
     }
     println!("rendered {snap}");
     Ok(())
+}
+
+fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let image = image::load_from_memory(include_bytes!("../logo-light.png")).ok()?;
+    Some(std::sync::Arc::new(image.to_rgba8()))
 }
 
 fn main() {
@@ -209,7 +216,7 @@ fn main() {
         }
     });
 
-    application().run(move |cx: &mut App| {
+    application().with_assets(Assets).run(move |cx: &mut App| {
         let theme = Theme::for_mode(startup_theme, gpui::WindowAppearance::Dark);
         cx.set_global(theme);
         let app = if let Some(scene) = scene.clone() {
@@ -232,6 +239,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.0), px(600.0))),
                 app_id: Some("syncraft".into()),
+                icon: app_icon(),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Syncraft".into()),
                     appears_transparent: false,

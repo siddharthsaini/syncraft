@@ -1,10 +1,11 @@
 use gpui::{
-    Context, ElementId, FontWeight, Hsla, IntoElement, Render, SharedString, Stateful, Window, div,
-    prelude::*, px, rgb,
+    Context, ElementId, FontWeight, Hsla, IntoElement, ObjectFit, Render, SharedString, Stateful,
+    Window, div, img, prelude::*, px, rgb,
 };
 use syncraft_core::config::ThemeMode;
 use syncraft_core::models::{LockFile, ServerPhase, WorldState};
 
+use crate::assets::{LOGO_DARK, LOGO_LIGHT};
 use crate::state::{Screen, SyncraftApp, UiError, WorldTab};
 use crate::theme::Theme;
 
@@ -96,6 +97,14 @@ fn badge(_theme: Theme, label: impl Into<SharedString>, color: Hsla) -> gpui::Di
         .text_color(color)
         .child(div().size(px(5.0)).rounded_full().bg(color))
         .child(label.into())
+}
+
+fn logo(theme: Theme, size: f32) -> impl IntoElement {
+    img(if theme.dark { LOGO_LIGHT } else { LOGO_DARK })
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
 }
 
 fn card(theme: Theme) -> gpui::Div {
@@ -214,17 +223,8 @@ impl SyncraftApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(44.0))
-                    .rounded(px(13.0))
-                    .bg(gpui::linear_gradient(
-                        135.,
-                        gpui::linear_color_stop(theme.accent, 0.0),
-                        gpui::linear_color_stop(theme.blue, 1.0),
-                    ))
-                    .text_size(px(21.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
-                    .child("S"),
+                    .size(px(48.0))
+                    .child(logo(theme, 42.0)),
             )
             .child(div().h(px(10.0)))
             .child(self.rail_button(
@@ -636,17 +636,8 @@ impl SyncraftApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(48.0))
-                            .rounded(px(14.0))
-                            .bg(gpui::linear_gradient(
-                                135.,
-                                gpui::linear_color_stop(theme.accent, 0.0),
-                                gpui::linear_color_stop(theme.blue, 1.0),
-                            ))
-                            .text_size(px(23.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
-                            .child("S"),
+                            .size(px(56.0))
+                            .child(logo(theme, 52.0)),
                     )
                     .child(
                         div()

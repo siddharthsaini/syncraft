@@ -27,7 +27,7 @@ to `127.0.0.1`; nobody exposes a public port.
 - GPUI Fast UI for login, worlds, new world, Play/Console/Members/Settings tabs, requests and global
   settings, with **System / Light / Dark** themes, scrollable pages, wrapped copy and generous spacing.
   The visual direction follows Horizon's dark violet glass and rail layout, built with GPUI Fast
-  0.1.20. The old Rune frontend remains as an experimental crate with its own workspace
+  0.1.20. The supplied black/white brand marks are selected by theme. The old Rune frontend remains as an experimental crate with its own workspace
   ([README](crates/syncraft-rune/README.md)). Every GPUI screen has a deterministic headless snapshot.
 - No telemetry, no webview, no Electron, no client secret in the binary.
 
