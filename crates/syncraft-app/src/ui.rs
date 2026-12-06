@@ -1,13 +1,14 @@
 use gpui::{
-    Context, ElementId, FontWeight, Hsla, IntoElement, ObjectFit, Render, SharedString, Stateful,
-    Window, div, img, prelude::*, px, rgb,
+    Animation, AnimationExt, Context, ElementId, FontWeight, Hsla, IntoElement, ObjectFit, Render,
+    SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
-use syncraft_core::config::ThemeMode;
+use syncraft_core::config::{Accent, FontChoice, ThemeMode};
 use syncraft_core::models::{LockFile, ServerPhase, WorldState};
 
 use crate::assets::{LOGO_DARK, LOGO_LIGHT};
 use crate::state::{Screen, SyncraftApp, UiError, WorldTab};
 use crate::theme::Theme;
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 enum BtnKind {
@@ -105,6 +106,54 @@ fn logo(theme: Theme, size: f32) -> impl IntoElement {
         .h(px(size))
         .flex_none()
         .object_fit(ObjectFit::Contain)
+}
+
+fn menu_item(
+    theme: Theme,
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(34.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(theme.muted)
+        .hover(move |s| s.bg(theme.panel_hover).text_color(theme.ink))
+        .child(label)
+        .on_click(on_click)
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn accent_swatch(accent: Accent) -> Hsla {
+    match accent {
+        Accent::Purple => rgb(0x9b7bff).into(),
+        Accent::Blue => rgb(0x65b7ff).into(),
+        Accent::Teal => rgb(0x51dbc8).into(),
+        Accent::Orange => rgb(0xffa45e).into(),
+        Accent::Rose => rgb(0xff86b7).into(),
+    }
+}
+
+fn section_row(theme: Theme, label: &'static str, control: gpui::Div) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(field_label(theme, label))
+        .child(control)
 }
 
 fn card(theme: Theme) -> gpui::Div {
@@ -272,10 +321,11 @@ fn dot_stars(_theme: Theme) -> gpui::Div {
 }
 
 fn background(theme: Theme) -> gpui::Div {
-    div()
-        .absolute()
-        .size_full()
-        .bg(theme.page)
+    let mut root = div().absolute().size_full();
+    if let Some(family) = theme.font_family() {
+        root = root.font_family(family);
+    }
+    root.bg(theme.page)
         .child(div().absolute().size_full().bg(gpui::linear_gradient(
             142.,
             gpui::linear_color_stop(
@@ -297,52 +347,86 @@ fn background(theme: Theme) -> gpui::Div {
 
 impl SyncraftApp {
     fn refresh_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let theme = Theme::for_mode(self.theme_mode, window.appearance());
+        let theme = Theme::for_prefs(
+            self.theme_mode,
+            window.appearance(),
+            self.config.accent,
+            self.config.font,
+        );
         self.theme = theme;
         cx.set_global(theme);
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn rail(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let theme = self.theme;
-        div()
+        let expanded = self.sidebar_hovered;
+        let requests = self.invitations.len();
+        let mut rail = div()
+            .id("sidebar")
             .flex()
             .flex_col()
-            .items_center()
-            .w(px(78.0))
+            .items_start()
+            .w(px(if expanded { 224.0 } else { 78.0 }))
             .h_full()
             .py(px(16.0))
+            .px(px(10.0))
             .gap(px(8.0))
+            .overflow_hidden()
             .bg(theme.page_deep.opacity(if theme.dark { 0.72 } else { 0.7 }))
             .border_r_1()
             .border_color(theme.border_soft())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.sidebar_hovered != *hovered {
+                    this.sidebar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .size(px(48.0))
-                    .child(logo(theme, 42.0)),
+                    .gap(px(10.0))
+                    .h(px(48.0))
+                    .w_full()
+                    .child(logo(theme, 38.0))
+                    .when(expanded, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(0.0))
+                                .child(title(theme, 17.0, "Syncraft"))
+                                .child(text(8.5, theme.faint).child("PRIVATE WORLDS")),
+                        )
+                    }),
             )
-            .child(div().h(px(10.0)))
+            .child(div().h(px(8.0)))
             .child(self.rail_button(
                 "＋",
                 "New world",
                 "rail-new",
                 self.screen == Screen::NewWorld,
+                expanded,
                 cx,
             ))
             .child(self.rail_button(
                 "⌂",
-                "Home",
+                "Worlds",
                 "rail-home",
                 matches!(self.screen, Screen::Home),
+                expanded,
                 cx,
             ))
             .child(self.rail_button(
                 "◎",
-                "Requests",
+                if requests == 0 {
+                    "Requests".to_string()
+                } else {
+                    format!("Requests  {requests}")
+                },
                 "rail-requests",
                 self.screen == Screen::Requests,
+                expanded,
                 cx,
             ))
             .child(div().flex_1())
@@ -351,60 +435,96 @@ impl SyncraftApp {
                 "Settings",
                 "rail-settings",
                 self.screen == Screen::Settings,
+                expanded,
                 cx,
             ))
-            .child(text(9.0, theme.faint).font_family("Menlo").child("0.1.0"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(20.0))
+                    .when(expanded, |d| {
+                        d.child(text(9.0, theme.faint).child("Syncraft 0.1.0"))
+                    }),
+            );
+        if !expanded {
+            rail = rail.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .child(text(9.0, theme.faint).font_family("Menlo").child("0.1")),
+            );
+        }
+        rail
     }
 
     fn rail_button(
         &self,
         icon: &'static str,
-        label: &'static str,
+        label: impl Into<String>,
         id: &'static str,
         active: bool,
+        expanded: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
         let theme = self.theme;
-        div()
+        let label = label.into();
+        let mut button = div()
             .id(id)
             .flex()
-            .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .size(px(52.0))
-            .rounded(px(12.0))
+            .gap(px(11.0))
+            .h(px(42.0))
+            .w_full()
+            .px(px(11.0))
+            .rounded(px(11.0))
             .cursor_pointer()
             .bg(if active {
                 theme.panel_hover
             } else {
                 gpui::transparent_black()
             })
-            .hover(move |s| s.bg(theme.panel_hover.opacity(0.7)))
+            .hover(move |s| s.bg(theme.panel_hover.opacity(0.72)))
             .child(
-                text(
-                    18.0,
-                    if active {
-                        theme.accent_soft
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .child(
+                        text(
+                            17.0,
+                            if active {
+                                theme.accent_soft
+                            } else {
+                                theme.muted
+                            },
+                        )
+                        .line_height(px(20.0))
+                        .child(icon),
+                    ),
+            );
+        if expanded {
+            button = button.child(
+                text(12.5, if active { theme.ink } else { theme.muted })
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        theme.muted
-                    },
-                )
-                .line_height(px(20.0))
-                .child(icon),
-            )
-            .child(
-                text(8.5, if active { theme.ink } else { theme.faint })
-                    .font_weight(FontWeight::MEDIUM)
+                        FontWeight::MEDIUM
+                    })
                     .child(label),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| match id {
-                "rail-home" => this.go(Screen::Home, cx),
-                "rail-requests" => this.go(Screen::Requests, cx),
-                "rail-settings" => this.go(Screen::Settings, cx),
-                "rail-new" => this.go(Screen::NewWorld, cx),
-                _ => {}
-            }))
+            );
+        }
+        button.on_click(cx.listener(move |this, _, _, cx| match id {
+            "rail-home" => this.go(Screen::Home, cx),
+            "rail-requests" => this.go(Screen::Requests, cx),
+            "rail-settings" => this.go(Screen::Settings, cx),
+            "rail-new" => this.go(Screen::NewWorld, cx),
+            _ => {}
+        }))
     }
 
     fn topbar(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -417,128 +537,80 @@ impl SyncraftApp {
             Screen::Settings => ("SYNCRAFT", "Settings"),
             Screen::Login => ("WELCOME", "Sign in"),
         };
-        let requests = self.invitations.len();
         let user = self
             .user
             .as_ref()
             .map(|u| u.login.clone())
             .unwrap_or_default();
-        let mut nav = div().flex().items_center().gap(px(4.0));
-        for (id, label, active) in [
-            ("tab-home", "Home", self.screen == Screen::Home),
-            ("tab-requests", "Requests", self.screen == Screen::Requests),
-            ("tab-settings", "Settings", self.screen == Screen::Settings),
-        ] {
-            let count = if id == "tab-requests" && requests > 0 {
-                Some(requests)
-            } else {
-                None
-            };
-            let mut item = div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .h(px(38.0))
-                .px(px(15.0))
-                .rounded(px(10.0))
-                .cursor_pointer()
-                .bg(if active {
-                    theme.panel_hover
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_size(px(13.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if active { theme.ink } else { theme.muted })
-                .hover(move |s| s.bg(theme.panel_hover.opacity(0.65)).text_color(theme.ink))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| match id {
-                    "tab-home" => this.go(Screen::Home, cx),
-                    "tab-requests" => this.go(Screen::Requests, cx),
-                    "tab-settings" => this.go(Screen::Settings, cx),
-                    _ => {}
-                }));
-            if let Some(count) = count {
-                item = item.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(17.0))
-                        .min_w(px(17.0))
-                        .px(px(5.0))
-                        .rounded_full()
-                        .bg(theme.accent)
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.on_accent)
-                        .child(count.to_string()),
-                );
-            }
-            nav = nav.child(item);
-        }
-        div()
+        let busy = self.busy.clone();
+        let menu_open = self.account_menu_open;
+        let current = format!("{eyebrow} · {page}");
+        let mut bar = div()
+            .relative()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(68.0))
+            .h(px(58.0))
             .w_full()
             .px(px(24.0))
             .border_b_1()
             .border_color(theme.border_soft())
             .bg(theme.page.opacity(if theme.dark { 0.62 } else { 0.86 }))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(18.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                text(9.0, theme.faint)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(eyebrow),
-                            )
-                            .child(title(theme, 17.0, page)),
-                    )
-                    .child(div().w(px(1.0)).h(px(26.0)).bg(theme.border_soft()))
-                    .child(nav),
+                text(10.0, theme.faint)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(current),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .when(!user.is_empty(), |d| {
+                    .when_some(busy, |d, label| {
                         d.child(
                             div()
                                 .flex()
                                 .items_center()
+                                .gap(px(7.0))
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(theme.accent.opacity(0.14))
+                                .text_size(px(11.0))
+                                .text_color(theme.accent_soft)
+                                .child("●")
+                                .child(label),
+                        )
+                    })
+                    .when(!user.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("account-button")
+                                .flex()
+                                .items_center()
                                 .gap(px(9.0))
-                                .h(px(38.0))
+                                .h(px(36.0))
                                 .pl(px(5.0))
-                                .pr(px(12.0))
-                                .rounded(px(12.0))
+                                .pr(px(11.0))
+                                .rounded(px(11.0))
+                                .cursor_pointer()
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.border_soft())
+                                .hover(move |s| s.bg(theme.panel_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.account_menu_open = !this.account_menu_open;
+                                    cx.notify();
+                                }))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(28.0))
-                                        .rounded(px(8.0))
+                                        .size(px(26.0))
+                                        .rounded(px(7.0))
                                         .bg(theme.accent.opacity(0.22))
-                                        .text_size(px(12.0))
+                                        .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.accent_soft)
                                         .child(user[..1].to_uppercase()),
@@ -553,8 +625,9 @@ impl SyncraftApp {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(format!("@{user}")),
                                         )
-                                        .child(text(9.5, theme.faint).child("GitHub connected")),
-                                ),
+                                        .child(text(9.5, theme.faint).child("GitHub")),
+                                )
+                                .child(text(12.0, theme.muted).child("⌄")),
                         )
                     })
                     .when(user.is_empty(), |d| {
@@ -563,7 +636,67 @@ impl SyncraftApp {
                                 .on_click(cx.listener(|this, _, _, _| this.start_login())),
                         )
                     }),
-            )
+            );
+        if menu_open && !user.is_empty() {
+            let login = user.clone();
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .top(px(50.0))
+                    .right(px(22.0))
+                    .w(px(236.0))
+                    .p(px(8.0))
+                    .rounded(px(14.0))
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.border_soft())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(9.0))
+                            .pb(px(10.0))
+                            .child(
+                                text(12.5, theme.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("@{login}")),
+                            )
+                            .child(text(10.0, theme.mint).child("GitHub connected")),
+                    )
+                    .child(menu_item(
+                        theme,
+                        "github-profile",
+                        "GitHub profile",
+                        cx.listener({
+                            let login = login.clone();
+                            move |this, _, _, _| {
+                                this.account_menu_open = false;
+                                this.open_url(format!("https://github.com/{login}"));
+                            }
+                        }),
+                    ))
+                    .child(menu_item(
+                        theme,
+                        "github-app",
+                        "Manage GitHub App",
+                        cx.listener(|this, _, _, _| {
+                            this.account_menu_open = false;
+                            this.open_url("https://github.com/settings/installations".into());
+                        }),
+                    ))
+                    .child(menu_item(
+                        theme,
+                        "sign-out",
+                        "Sign out",
+                        cx.listener(|this, _, _, _| {
+                            this.account_menu_open = false;
+                            this.logout();
+                        }),
+                    )),
+            );
+        }
+        bar
     }
 
     fn page(&mut self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
@@ -1890,7 +2023,6 @@ impl SyncraftApp {
         for (member_index, member) in members.into_iter().enumerate() {
             let github = member.github.clone();
             let is_self = github.eq_ignore_ascii_case(&user);
-            let remove = github.clone();
             list = list.child(
                 div()
                     .flex()
@@ -1949,13 +2081,25 @@ impl SyncraftApp {
                             button(
                                 theme,
                                 ("remove-member", member_index),
-                                "Remove",
+                                if self.confirm_remove.as_deref() == Some(github.as_str()) {
+                                    "Confirm remove"
+                                } else {
+                                    "Remove"
+                                },
                                 BtnKind::Ghost,
                             )
                             .h(px(30.0))
                             .on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    this.remove_member(remove.clone());
+                                move |this, _, _, cx| {
+                                    if this.confirm_remove.as_deref() == Some(github.as_str()) {
+                                        this.remove_member(github.clone());
+                                    } else {
+                                        this.confirm_remove = Some(github.clone());
+                                        this.set_notice(format!(
+                                            "Remove @{github} from this world and revoke their GitHub access? Press Confirm remove."
+                                        ));
+                                        cx.notify();
+                                    }
                                 },
                             )),
                         )
@@ -2001,73 +2145,301 @@ impl SyncraftApp {
     fn world_settings_tab(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
         let world = self.world.clone().unwrap();
-        card(theme)
-            .max_w(px(760.0))
-            .child(title(theme, 17.0, "This device's server settings"))
-            .child(
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| u.login.clone())
+            .unwrap_or_default();
+        let is_owner = user.eq_ignore_ascii_case(&world.record.owner);
+
+        let mut game_modes = div().flex().flex_wrap().gap(px(6.0));
+        for (index, mode) in ["survival", "creative", "adventure", "spectator"]
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.prop_value("gamemode", "survival") == mode;
+            game_modes = game_modes.child(
                 div()
-                    .flex()
-                    .gap(px(14.0))
-                    .child(input_shell(
-                        theme,
-                        "Server port",
-                        div().w(px(190.0)).child(self.server_port.clone()),
-                    ))
-                    .child(input_shell(
-                        theme,
-                        "RAM (MB)",
-                        div().w(px(190.0)).child(self.world_ram.clone()),
-                    )),
-            )
-            .child(input_shell(theme, "MOTD", self.motd.clone()))
-            .child(
-                button(theme, "save-prefs", "Save settings", BtnKind::Primary)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_prefs(cx))),
-            )
-            .child(divider(theme))
-            .child(
-                div()
+                    .id(("gamemode", index))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                text(12.5, theme.ink)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("World files"),
-                            )
-                            .child(
-                                text(11.0, theme.faint)
-                                    .font_family("Menlo")
-                                    .child(world.record.repo_full_name),
-                            ),
-                    )
+                    .justify_center()
+                    .h(px(32.0))
+                    .px(px(13.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent.opacity(0.17)
+                    } else {
+                        theme.page_deep
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent.opacity(0.45)
+                    } else {
+                        theme.border_soft()
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.muted
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_property("gamemode", mode, cx);
+                    }))
+                    .child(capitalize(mode)),
+            );
+        }
+        let mut difficulties = div().flex().flex_wrap().gap(px(6.0));
+        for (index, difficulty) in ["peaceful", "easy", "normal", "hard"]
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.prop_value("difficulty", "normal") == difficulty;
+            difficulties = difficulties.child(
+                div()
+                    .id(("difficulty", index))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(32.0))
+                    .px(px(13.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent.opacity(0.17)
+                    } else {
+                        theme.page_deep
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent.opacity(0.45)
+                    } else {
+                        theme.border_soft()
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.muted
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_property("difficulty", difficulty, cx);
+                    }))
+                    .child(capitalize(difficulty)),
+            );
+        }
+
+        let toggles: [(&str, &str, bool); 11] = [
+            ("pvp", "PvP", true),
+            ("hardcore", "Hardcore", false),
+            ("allow-flight", "Allow flight", false),
+            ("spawn-monsters", "Spawn monsters", true),
+            ("spawn-animals", "Spawn animals", true),
+            ("spawn-npcs", "Spawn NPCs", true),
+            ("generate-structures", "Generate structures", true),
+            ("allow-nether", "Allow Nether", true),
+            ("enable-command-block", "Command blocks", true),
+            ("force-gamemode", "Force game mode", false),
+            ("online-mode", "Online mode", true),
+        ];
+        let mut toggle_grid = div().flex().flex_wrap().gap(px(6.0));
+        for (toggle_index, (key, label, default)) in toggles.into_iter().enumerate() {
+            let on = self.prop_bool(key, default);
+            toggle_grid = toggle_grid.child(
+                div()
+                    .id(("prop", toggle_index))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(if on {
+                        theme.accent.opacity(0.12)
+                    } else {
+                        theme.page_deep
+                    })
+                    .border_1()
+                    .border_color(if on {
+                        theme.accent.opacity(0.35)
+                    } else {
+                        theme.border_soft()
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if on { theme.ink } else { theme.muted })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_property(key, default, cx);
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                text(11.0, theme.faint)
-                                    .child(format!("Minecraft {}", world.config.minecraft_version)),
-                            )
-                            .child(
-                                button(
-                                    theme,
-                                    "open-world-files",
-                                    "Open local files",
-                                    BtnKind::Soft,
+                            .justify_center()
+                            .size(px(15.0))
+                            .rounded(px(4.0))
+                            .bg(if on { theme.accent } else { theme.panel })
+                            .text_size(px(9.0))
+                            .text_color(if on { theme.on_accent } else { theme.faint })
+                            .child(if on { "✓" } else { "" }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let mut page = div().flex().flex_col().w_full().gap(px(14.0));
+        page = page.child(
+            card(theme)
+                .max_w(px(820.0))
+                .child(title(theme, 17.0, "Server properties"))
+                .child(text(11.5, theme.faint).child("Stored in this world's server.properties. Changes apply on the next start; stop hosting before saving."))
+                .when(!world.local_copy, |d| {
+                    d.child(text(12.0, theme.amber).child("This device is in join mode; host once to create the local server files."))
+                })
+                .child(section_row(theme, "Game mode", game_modes))
+                .child(section_row(theme, "Difficulty", difficulties))
+                .child(section_row(theme, "Rules", toggle_grid))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(14.0))
+                        .child(input_shell(theme, "Max players", div().w(px(130.0)).child(self.max_players.clone())))
+                        .child(input_shell(theme, "View distance", div().w(px(130.0)).child(self.view_distance.clone())))
+                        .child(input_shell(theme, "Simulation distance", div().w(px(150.0)).child(self.simulation_distance.clone()))),
+                )
+                .child(
+                    button(theme, "save-properties", "Save server properties", BtnKind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_server_properties(cx))),
+                ),
+        );
+        page = page.child(
+            card(theme)
+                .max_w(px(820.0))
+                .child(title(theme, 17.0, "This device's runtime"))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(14.0))
+                        .child(input_shell(
+                            theme,
+                            "Server port",
+                            div().w(px(190.0)).child(self.server_port.clone()),
+                        ))
+                        .child(input_shell(
+                            theme,
+                            "RAM (MB)",
+                            div().w(px(190.0)).child(self.world_ram.clone()),
+                        )),
+                )
+                .child(input_shell(theme, "MOTD", self.motd.clone()))
+                .child(
+                    button(
+                        theme,
+                        "save-prefs",
+                        "Save runtime settings",
+                        BtnKind::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.save_prefs(cx))),
+                ),
+        );
+        page = page.child(
+            card(theme)
+                .max_w(px(820.0))
+                .child(title(theme, 17.0, "World files"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    text(12.5, theme.ink)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(world.record.repo_full_name.clone()),
                                 )
-                                .on_click(cx.listener(|this, _, _, _| this.open_world_folder())),
-                            ),
-                    ),
-            )
-            .child(divider(theme))
-            .child(
+                                .child(text(11.0, theme.faint).child(format!(
+                                    "Minecraft {}",
+                                    world.config.minecraft_version
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    button(theme, "copy-world-path", "Copy path", BtnKind::Ghost)
+                                        .on_click(cx.listener({
+                                            let path = world.record.repo_full_name.clone();
+                                            move |_, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(path.clone()),
+                                                );
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    button(
+                                        theme,
+                                        "open-world-files",
+                                        "Open local files",
+                                        BtnKind::Soft,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, _| this.open_world_folder()),
+                                    ),
+                                ),
+                        ),
+                ),
+        );
+        let mut danger = card(theme)
+            .max_w(px(820.0))
+            .border_color(theme.danger.opacity(0.28))
+            .child(title(theme, 17.0, "Danger zone"));
+        danger = danger.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(12.5, theme.ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Delete local copy"),
+                        )
+                        .child(
+                            text(11.0, theme.faint)
+                                .child("The GitHub world and its history stay untouched."),
+                        ),
+                )
+                .child(
+                    button(
+                        theme,
+                        "delete-local",
+                        if self.confirm_delete {
+                            "Confirm delete"
+                        } else {
+                            "Delete local copy"
+                        },
+                        BtnKind::Danger,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_local_copy(cx))),
+                ),
+        );
+        if is_owner {
+            danger = danger.child(
                 div()
                     .flex()
                     .items_center()
@@ -2081,28 +2453,28 @@ impl SyncraftApp {
                             .child(
                                 text(12.5, theme.danger)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Delete local copy"),
+                                    .child("Delete GitHub repository"),
                             )
-                            .child(
-                                text(11.0, theme.faint).child(
-                                    "The private GitHub world and its history stay untouched.",
-                                ),
-                            ),
+                            .child(text(11.0, theme.faint).child(
+                                "Permanently deletes the private repository and this local copy.",
+                            )),
                     )
                     .child(
                         button(
                             theme,
-                            "delete-local",
-                            if self.confirm_delete {
-                                "Confirm delete"
+                            "delete-repository",
+                            if self.confirm_repo_delete {
+                                "Confirm delete repository"
                             } else {
-                                "Delete local copy"
+                                "Delete repository"
                             },
                             BtnKind::Danger,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_local_copy(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_repository(cx))),
                     ),
-            )
+            );
+        }
+        page.child(danger)
     }
 
     fn requests_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2244,40 +2616,12 @@ impl SyncraftApp {
                 .child(title(theme, 30.0, "Settings"))
                 .child(body(
                     theme,
-                    "Per-device preferences. Nothing here is pushed to GitHub.",
+                    "Per-device appearance and runtime preferences. GitHub account controls are in the account menu.",
                 )),
         );
-        let user = self
-            .user
-            .as_ref()
-            .map(|u| u.login.clone())
-            .unwrap_or_default();
-        page = page.child(
-            card(theme).child(title(theme, 16.0, "Account")).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                text(13.0, theme.ink)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("@{user}")),
-                            )
-                            .child(text(11.0, theme.mint).child("GitHub connected")),
-                    )
-                    .child(
-                        button(theme, "settings-signout", "Sign out", BtnKind::Danger)
-                            .on_click(cx.listener(|this, _, _, _| this.logout())),
-                    ),
-            ),
-        );
-        let mut appearance = div().flex().gap(px(8.0));
-        for (theme_index, (label, mode)) in [
+
+        let mut modes = div().flex().gap(px(8.0));
+        for (index, (label, mode)) in [
             ("System", ThemeMode::System),
             ("Light", ThemeMode::Light),
             ("Dark", ThemeMode::Dark),
@@ -2286,9 +2630,9 @@ impl SyncraftApp {
         .enumerate()
         {
             let active = self.theme_mode == mode;
-            appearance = appearance.child(
+            modes = modes.child(
                 div()
-                    .id(("theme", theme_index))
+                    .id(("theme", index))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2322,13 +2666,97 @@ impl SyncraftApp {
                     .child(label),
             );
         }
+        let mut accents = div().flex().flex_wrap().gap(px(8.0));
+        for (index, accent) in [
+            Accent::Purple,
+            Accent::Blue,
+            Accent::Teal,
+            Accent::Orange,
+            Accent::Rose,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.config.accent == accent;
+            let color = accent_swatch(accent);
+            accents = accents.child(
+                div()
+                    .id(("accent", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.panel_hover
+                    } else {
+                        theme.page_deep
+                    })
+                    .border_1()
+                    .border_color(if active { color } else { theme.border_soft() })
+                    .text_size(px(11.5))
+                    .text_color(if active { theme.ink } else { theme.muted })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_accent(accent, cx)))
+                    .child(div().size(px(12.0)).rounded_full().bg(color))
+                    .child(accent.label()),
+            );
+        }
+        let mut fonts = div().flex().gap(px(8.0));
+        for (index, font) in [
+            FontChoice::System,
+            FontChoice::Rounded,
+            FontChoice::Mono,
+            FontChoice::Serif,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.config.font == font;
+            fonts = fonts.child(
+                div()
+                    .id(("font", index))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .rounded(px(9.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent.opacity(0.16)
+                    } else {
+                        theme.page_deep
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent.opacity(0.45)
+                    } else {
+                        theme.border_soft()
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        theme.accent_soft
+                    } else {
+                        theme.muted
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_font(font, cx)))
+                    .child(font.label()),
+            );
+        }
         page = page.child(
             card(theme)
                 .child(title(theme, 16.0, "Appearance"))
-                .child(text(12.0, theme.muted).child(
-                    "System follows your OS. Light and Dark apply immediately across Syncraft.",
-                ))
-                .child(appearance),
+                .child(text(12.0, theme.muted).child("Theme, accent and typeface. Changes apply immediately and are saved on this device."))
+                .child(section_row(theme, "Theme", modes))
+                .child(section_row(theme, "Accent", accents))
+                .child(section_row(theme, "Font", fonts)),
         );
         page = page.child(
             card(theme)
@@ -2381,28 +2809,64 @@ impl SyncraftApp {
     }
 }
 
+fn busy_toast(theme: Theme, label: String) -> gpui::Div {
+    div()
+        .absolute()
+        .bottom(px(24.0))
+        .right(px(24.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .h(px(42.0))
+        .px(px(15.0))
+        .rounded(px(12.0))
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.accent.opacity(0.35))
+        .text_size(px(12.0))
+        .text_color(theme.ink)
+        .child(
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(theme.accent)
+                .with_animation(
+                    "busy-dot",
+                    Animation::new(Duration::from_millis(850)).repeat_synced(),
+                    |d, t| d.opacity(0.35 + 0.65 * t),
+                ),
+        )
+        .child(label)
+        .child(text(11.0, theme.faint).child("…"))
+}
+
 impl Render for SyncraftApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_theme(window, cx);
         let theme = self.theme;
+        let busy = self.busy.clone();
+        let mut root = background(theme);
         if self.screen == Screen::Login {
-            return background(theme)
-                .child(
-                    div()
-                        .flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .p(px(24.0))
-                        .child(self.login_page(cx)),
-                )
-                .into_any_element();
-        }
-        let rail = self.rail(cx);
-        let topbar = self.topbar(cx);
-        let page = self.page(cx);
-        background(theme)
-            .child(
+            root = root.child(
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(self.login_page(cx)),
+            );
+        } else {
+            let rail = self.rail(cx);
+            let topbar = self.topbar(cx);
+            let page = self.page(cx);
+            let page_key = format!("page-{:?}-{:?}-{:?}", self.screen, self.tab, self.selected);
+            let page = page.with_animation(
+                ElementId::Name(page_key.into()),
+                Animation::new(Duration::from_millis(180)),
+                |d, t| d.opacity(t),
+            );
+            root = root.child(
                 div().flex().size_full().child(rail).child(
                     div()
                         .flex()
@@ -2413,7 +2877,11 @@ impl Render for SyncraftApp {
                         .child(topbar)
                         .child(page),
                 ),
-            )
-            .into_any_element()
+            );
+        }
+        if let Some(label) = busy {
+            root = root.child(busy_toast(theme, label));
+        }
+        root.into_any_element()
     }
 }

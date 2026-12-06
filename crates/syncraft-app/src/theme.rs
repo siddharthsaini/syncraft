@@ -1,4 +1,5 @@
 use gpui::{Global, Hsla, WindowAppearance, rgb};
+use syncraft_core::config::{Accent, FontChoice, ThemeMode};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -15,6 +16,8 @@ pub struct Theme {
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub on_accent: Hsla,
+    pub accent_choice: Accent,
+    pub font: FontChoice,
     pub mint: Hsla,
     pub amber: Hsla,
     pub danger: Hsla,
@@ -39,6 +42,8 @@ impl Theme {
             accent: rgb(0x9b7bff).into(),
             accent_soft: rgb(0xc4b2ff).into(),
             on_accent: rgb(0x120d22).into(),
+            accent_choice: Accent::Purple,
+            font: FontChoice::System,
             mint: rgb(0x71e8b0).into(),
             amber: rgb(0xffc56b).into(),
             danger: rgb(0xff7d92).into(),
@@ -61,6 +66,8 @@ impl Theme {
             accent: rgb(0x6f4bd8).into(),
             accent_soft: rgb(0x5a37c0).into(),
             on_accent: rgb(0xffffff).into(),
+            accent_choice: Accent::Purple,
+            font: FontChoice::System,
             mint: rgb(0x0f8a5f).into(),
             amber: rgb(0xa86100).into(),
             danger: rgb(0xc83250).into(),
@@ -68,15 +75,46 @@ impl Theme {
         }
     }
 
-    pub fn for_mode(mode: syncraft_core::config::ThemeMode, appearance: WindowAppearance) -> Self {
-        match mode {
-            syncraft_core::config::ThemeMode::Light => Self::light(),
-            syncraft_core::config::ThemeMode::Dark => Self::dark(),
-            syncraft_core::config::ThemeMode::System => match appearance {
+    pub fn for_prefs(
+        mode: ThemeMode,
+        appearance: WindowAppearance,
+        accent: Accent,
+        font: FontChoice,
+    ) -> Self {
+        let mut theme = match mode {
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::System => match appearance {
                 WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
                 _ => Self::dark(),
             },
-        }
+        };
+        theme = theme.with_accent(accent);
+        theme.font = font;
+        theme
+    }
+
+    pub fn with_accent(mut self, accent: Accent) -> Self {
+        let (base, soft) = match (self.dark, accent) {
+            (true, Accent::Purple) => (0x9b7bff, 0xc4b2ff),
+            (true, Accent::Blue) => (0x65b7ff, 0xb9ddff),
+            (true, Accent::Teal) => (0x51dbc8, 0xa8f3e7),
+            (true, Accent::Orange) => (0xffa45e, 0xffd0a6),
+            (true, Accent::Rose) => (0xff86b7, 0xffc0d7),
+            (false, Accent::Purple) => (0x6f4bd8, 0x5a37c0),
+            (false, Accent::Blue) => (0x2563eb, 0x1d4ed8),
+            (false, Accent::Teal) => (0x0f766e, 0x115e59),
+            (false, Accent::Orange) => (0xc2410c, 0x9a3412),
+            (false, Accent::Rose) => (0xbe185d, 0x9d174d),
+        };
+        self.accent = rgb(base).into();
+        self.accent_soft = rgb(soft).into();
+        self.accent_choice = accent;
+        self
+    }
+
+    pub fn font_family(self) -> Option<&'static str> {
+        self.font.family()
     }
 
     pub fn border_soft(self) -> Hsla {

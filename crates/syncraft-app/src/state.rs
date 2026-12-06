@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use gpui::{AppContext, ClipboardItem, Context, Entity};
-use syncraft_core::config::{DeviceConfig, ThemeMode, WorldPrefs};
+use syncraft_core::config::{Accent, DeviceConfig, FontChoice, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{
     LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
@@ -69,10 +70,12 @@ pub struct LoadedWorld {
     pub prefs: WorldPrefs,
     pub bridge_address: Option<String>,
     pub bridge_error: Option<String>,
+    pub properties: BTreeMap<String, String>,
 }
 
 pub enum Msg {
     Event(CoreEvent),
+    Busy(String),
     Health(CoreHealth),
     Config(DeviceConfig),
     Worlds(Vec<WorldCard>),
@@ -101,7 +104,9 @@ pub enum Msg {
     Versions(Result<Vec<syncraft_core::models::VersionEntry>>),
     ConsoleSent(Result<()>),
     LocalDeleted(Result<()>),
+    RepoDeleted(Result<()>),
     FolderOpened(Result<()>),
+    PropertiesSaved(Result<()>),
     Performance(Result<PerformanceSnapshot>),
 }
 
@@ -121,6 +126,7 @@ pub struct SyncraftApp {
     pub lock: Option<LockFile>,
     pub bridge_address: Option<String>,
     pub bridge_error: Option<String>,
+    pub server_props: BTreeMap<String, String>,
     pub invitations: Vec<PendingInvite>,
     pub versions: Vec<syncraft_core::models::VersionEntry>,
     pub versions_loading: bool,
@@ -138,10 +144,14 @@ pub struct SyncraftApp {
     pub performance: Option<PerformanceSnapshot>,
     pub perf_history: Vec<PerformanceSnapshot>,
     pub confirm_delete: bool,
+    pub confirm_repo_delete: bool,
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
+    pub busy: Option<String>,
     pub theme_mode: ThemeMode,
     pub theme: Theme,
+    pub sidebar_hovered: bool,
+    pub account_menu_open: bool,
     pub demo: bool,
     pub load_generation: u64,
     pub new_name: Entity<TextInput>,
@@ -152,6 +162,9 @@ pub struct SyncraftApp {
     pub server_port: Entity<TextInput>,
     pub world_ram: Entity<TextInput>,
     pub motd: Entity<TextInput>,
+    pub max_players: Entity<TextInput>,
+    pub view_distance: Entity<TextInput>,
+    pub simulation_distance: Entity<TextInput>,
     pub device_name: Entity<TextInput>,
     pub force_hours: Entity<TextInput>,
 }
@@ -168,7 +181,12 @@ impl SyncraftApp {
         let worlds = rt.block_on(core.list_worlds());
         let health = rt.block_on(core.health());
         let config = rt.block_on(core.config());
-        let theme = Theme::for_mode(config.theme, gpui::WindowAppearance::Dark);
+        let theme = Theme::for_prefs(
+            config.theme,
+            gpui::WindowAppearance::Dark,
+            config.accent,
+            config.font,
+        );
         let screen = if user.is_some() {
             Screen::Home
         } else {
@@ -195,6 +213,7 @@ impl SyncraftApp {
             lock: None,
             bridge_address: None,
             bridge_error: None,
+            server_props: BTreeMap::new(),
             invitations: Vec::new(),
             versions: Vec::new(),
             versions_loading: false,
@@ -212,10 +231,14 @@ impl SyncraftApp {
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
+            confirm_repo_delete: false,
             confirm_force: false,
             confirm_remove: None,
+            busy: None,
             theme_mode,
             theme,
+            sidebar_hovered: false,
+            account_menu_open: false,
             demo: false,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "")),
@@ -226,6 +249,9 @@ impl SyncraftApp {
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
             world_ram: cx.new(|cx| TextInput::new(cx, "4096", world_ram)),
             motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "")),
+            max_players: cx.new(|cx| TextInput::new(cx, "20", "20")),
+            view_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
+            simulation_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
             device_name: cx.new(|cx| TextInput::new(cx, "This device", device_name)),
             force_hours: cx.new(|cx| TextInput::new(cx, "12", force_hours)),
         };
@@ -271,6 +297,14 @@ impl SyncraftApp {
         self.refresh_invites();
         self.refresh_health();
         self.refresh_config();
+    }
+
+    fn begin_action(&mut self, label: impl Into<String>) {
+        if self.busy.is_none() {
+            let label = label.into();
+            self.busy = Some(label.clone());
+            let _ = self.tx.send(Msg::Busy(label));
+        }
     }
 
     pub fn clear_error(&mut self) {
@@ -395,6 +429,7 @@ impl SyncraftApp {
     }
 
     pub fn open_world(&mut self, id: String, cx: &mut Context<Self>) {
+        self.begin_action("Opening world…");
         self.screen = Screen::World;
         self.selected = Some(id.clone());
         self.tab = WorldTab::Play;
@@ -409,6 +444,7 @@ impl SyncraftApp {
         self.error = None;
         self.notice = None;
         self.confirm_delete = false;
+        self.confirm_repo_delete = false;
         self.confirm_force = false;
         self.confirm_remove = None;
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -423,6 +459,7 @@ impl SyncraftApp {
                 let prefs = core.config().await.prefs(&id);
                 let bridge_address = core.bridge_status(&id).await;
                 let bridge_error = core.bridge_error(&id).await;
+                let properties = core.server_properties(&id).await.unwrap_or_default();
                 Ok::<_, Error>(LoadedWorld {
                     state,
                     needs_eula,
@@ -430,6 +467,7 @@ impl SyncraftApp {
                     prefs,
                     bridge_address,
                     bridge_error,
+                    properties,
                 })
             }
             .await;
@@ -462,6 +500,7 @@ impl SyncraftApp {
             self.set_error(Error::github_not_configured());
             return;
         }
+        self.begin_action("Starting GitHub sign-in…");
         self.login.starting = true;
         self.error = None;
         let core = self.core.clone();
@@ -472,6 +511,7 @@ impl SyncraftApp {
     }
 
     pub fn logout(&mut self) {
+        self.begin_action("Signing out…");
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -516,6 +556,11 @@ impl SyncraftApp {
     }
 
     pub fn start_hosting(&mut self, force: bool) {
+        self.begin_action(if force {
+            "Taking over host lock…"
+        } else {
+            "Starting host…"
+        });
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -535,6 +580,7 @@ impl SyncraftApp {
     }
 
     pub fn stop_hosting(&mut self) {
+        self.begin_action("Saving world and releasing lock…");
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -547,6 +593,7 @@ impl SyncraftApp {
     }
 
     pub fn accept_eula(&mut self) {
+        self.begin_action("Accepting EULA…");
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -558,6 +605,7 @@ impl SyncraftApp {
     }
 
     pub fn start_bridge(&mut self) {
+        self.begin_action("Starting bridge…");
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -569,6 +617,7 @@ impl SyncraftApp {
     }
 
     pub fn stop_bridge(&mut self) {
+        self.begin_action("Stopping bridge…");
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -590,11 +639,81 @@ impl SyncraftApp {
             return;
         };
         self.confirm_delete = false;
+        self.begin_action("Removing local copy…");
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::LocalDeleted(core.delete_local_copy(&id).await));
         });
+    }
+
+    pub fn delete_repository(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_repo_delete {
+            self.confirm_repo_delete = true;
+            self.set_notice(
+                "This permanently deletes the private GitHub repository and this local copy. Press Delete repository again to confirm.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_repo_delete = false;
+        self.begin_action("Deleting GitHub repository…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::RepoDeleted(core.delete_world_repository(&id).await));
+        });
+        cx.notify();
+    }
+
+    pub fn save_server_properties(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let mut values = self.server_props.clone();
+        for (key, input) in [
+            ("max-players", &self.max_players),
+            ("view-distance", &self.view_distance),
+            ("simulation-distance", &self.simulation_distance),
+        ] {
+            values.insert(key.to_string(), input.read(cx).value().trim().to_string());
+        }
+        self.begin_action("Saving server properties…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::PropertiesSaved(
+                core.set_server_properties(&id, values).await,
+            ));
+        });
+        cx.notify();
+    }
+
+    pub fn set_property(&mut self, key: &str, value: impl Into<String>, cx: &mut Context<Self>) {
+        self.server_props.insert(key.to_string(), value.into());
+        cx.notify();
+    }
+
+    pub fn prop_bool(&self, key: &str, default: bool) -> bool {
+        self.server_props
+            .get(key)
+            .map(|value| value == "true")
+            .unwrap_or(default)
+    }
+
+    pub fn prop_value(&self, key: &str, default: &str) -> String {
+        self.server_props
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn toggle_property(&mut self, key: &str, default: bool, cx: &mut Context<Self>) {
+        let next = !self.prop_bool(key, default);
+        self.set_property(key, if next { "true" } else { "false" }, cx);
     }
 
     pub fn send_console(&mut self, cx: &mut Context<Self>) {
@@ -605,6 +724,7 @@ impl SyncraftApp {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        self.begin_action("Sending command…");
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.console_input.update(cx, |input, cx| {
@@ -626,6 +746,7 @@ impl SyncraftApp {
             return;
         }
         self.clear_error();
+        self.begin_action("Sending request…");
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -634,6 +755,7 @@ impl SyncraftApp {
     }
 
     pub fn remove_member(&mut self, github: String) {
+        self.begin_action("Removing member…");
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -641,12 +763,12 @@ impl SyncraftApp {
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = core.remove_member(&id, &github).await;
-            let _ = tx.send(Msg::MemberRemoved(Ok(())));
+            let _ = tx.send(Msg::MemberRemoved(core.remove_member(&id, &github).await));
         });
     }
 
     pub fn accept_invite(&mut self, invite: PendingInvite) {
+        self.begin_action("Accepting request…");
         self.clear_error();
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -663,6 +785,7 @@ impl SyncraftApp {
     }
 
     pub fn decline_invite(&mut self, id: u64) {
+        self.begin_action("Declining request…");
         if self.browser_invite.as_ref().is_some_and(|inv| inv.id == id) {
             self.browser_invite = None;
             self.browser_url = None;
@@ -713,6 +836,7 @@ impl SyncraftApp {
         prefs.ram_mb = ram;
         prefs.motd = (!motd.is_empty()).then_some(motd);
         self.config.set_prefs(&id, prefs.clone());
+        self.begin_action("Saving world settings…");
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -736,6 +860,7 @@ impl SyncraftApp {
             .unwrap_or(12)
             .max(1);
         config.theme = self.theme_mode;
+        self.begin_action("Saving device settings…");
         self.config = config.clone();
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -746,11 +871,50 @@ impl SyncraftApp {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
-        self.theme = Theme::for_mode(mode, gpui::WindowAppearance::Dark);
+        self.theme = Theme::for_prefs(
+            mode,
+            gpui::WindowAppearance::Dark,
+            self.config.accent,
+            self.config.font,
+        );
         cx.set_global(self.theme);
         let mut config = self.config.clone();
         config.theme = mode;
         self.config = config.clone();
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let _ = core.save_config(config).await;
+        });
+        cx.notify();
+    }
+
+    pub fn set_accent(&mut self, accent: Accent, cx: &mut Context<Self>) {
+        self.config.accent = accent;
+        self.theme = Theme::for_prefs(
+            self.theme_mode,
+            gpui::WindowAppearance::Dark,
+            accent,
+            self.config.font,
+        );
+        cx.set_global(self.theme);
+        let config = self.config.clone();
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let _ = core.save_config(config).await;
+        });
+        cx.notify();
+    }
+
+    pub fn set_font(&mut self, font: FontChoice, cx: &mut Context<Self>) {
+        self.config.font = font;
+        self.theme = Theme::for_prefs(
+            self.theme_mode,
+            gpui::WindowAppearance::Dark,
+            self.config.accent,
+            font,
+        );
+        cx.set_global(self.theme);
+        let config = self.config.clone();
         let core = self.core.clone();
         self.rt.spawn(async move {
             let _ = core.save_config(config).await;
@@ -784,8 +948,24 @@ impl SyncraftApp {
     }
 
     fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        let clear_busy = !matches!(
+            &msg,
+            Msg::Event(_)
+                | Msg::Busy(_)
+                | Msg::Health(_)
+                | Msg::Config(_)
+                | Msg::Worlds(_)
+                | Msg::Invites(_)
+                | Msg::Versions(_)
+                | Msg::Performance(_)
+        );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),
+            Msg::Busy(label) => {
+                if self.busy.is_none() {
+                    self.busy = Some(label);
+                }
+            }
             Msg::Health(health) => {
                 self.user = health.user.clone();
                 self.health = Some(health);
@@ -853,6 +1033,26 @@ impl SyncraftApp {
                         });
                         self.motd.update(cx, |input, cx| {
                             input.set_value(loaded.prefs.motd.unwrap_or_default());
+                            cx.notify();
+                        });
+                        self.server_props = loaded.properties.clone();
+                        let p = |key: &str, default: &str| {
+                            loaded
+                                .properties
+                                .get(key)
+                                .cloned()
+                                .unwrap_or_else(|| default.into())
+                        };
+                        self.max_players.update(cx, |input, cx| {
+                            input.set_value(p("max-players", "20"));
+                            cx.notify();
+                        });
+                        self.view_distance.update(cx, |input, cx| {
+                            input.set_value(p("view-distance", "10"));
+                            cx.notify();
+                        });
+                        self.simulation_distance.update(cx, |input, cx| {
+                            input.set_value(p("simulation-distance", "10"));
                             cx.notify();
                         });
                     }
@@ -1012,6 +1212,21 @@ impl SyncraftApp {
                     Err(err) => self.set_error(err),
                 }
             }
+            Msg::RepoDeleted(result) => match result {
+                Ok(()) => {
+                    self.confirm_repo_delete = false;
+                    self.set_notice("GitHub repository and local copy deleted.");
+                    self.selected = None;
+                    self.world = None;
+                    self.screen = Screen::Home;
+                    self.refresh_worlds();
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::PropertiesSaved(result) => match result {
+                Ok(()) => self.set_notice("Server properties saved. They apply on the next start."),
+                Err(err) => self.set_error(err),
+            },
             Msg::ConsoleSent(result) => {
                 if let Err(err) = result {
                     self.set_error(err);
@@ -1038,6 +1253,9 @@ impl SyncraftApp {
                     }
                 }
             }
+        }
+        if clear_busy {
+            self.busy = None;
         }
         cx.notify();
     }
@@ -1215,6 +1433,7 @@ impl SyncraftApp {
             lock: Some(lock),
             bridge_address: Some("localhost:25565".into()),
             bridge_error: None,
+            server_props: BTreeMap::new(),
             invitations: vec![PendingInvite {
                 id: 1,
                 repo_full_name: "bob/syncraft-bobs-world".into(),
@@ -1245,10 +1464,14 @@ impl SyncraftApp {
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
+            confirm_repo_delete: false,
             confirm_force: false,
             confirm_remove: None,
+            busy: None,
             theme_mode: ThemeMode::Dark,
             theme: Theme::dark(),
+            sidebar_hovered: false,
+            account_menu_open: false,
             demo: true,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "Weekend Realm")),
@@ -1259,6 +1482,9 @@ impl SyncraftApp {
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
             world_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
             motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "Friends only")),
+            max_players: cx.new(|cx| TextInput::new(cx, "20", "20")),
+            view_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
+            simulation_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
             device_name: cx.new(|cx| TextInput::new(cx, "This device", "Alice-PC")),
             force_hours: cx.new(|cx| TextInput::new(cx, "12", "12")),
         };

@@ -63,6 +63,60 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Purple,
+    Blue,
+    Teal,
+    Orange,
+    Rose,
+}
+
+impl Accent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Purple => "Purple",
+            Self::Blue => "Blue",
+            Self::Teal => "Teal",
+            Self::Orange => "Orange",
+            Self::Rose => "Rose",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FontChoice {
+    #[default]
+    System,
+    Rounded,
+    Mono,
+    Serif,
+}
+
+impl FontChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Rounded => "Rounded",
+            Self::Mono => "Mono",
+            Self::Serif => "Serif",
+        }
+    }
+
+    /// A cross-platform family with sensible fallbacks. `None` means the platform UI font.
+    pub fn family(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Rounded => Some("SF Pro Rounded"),
+            Self::Mono => Some("SF Mono"),
+            Self::Serif => Some("New York"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeviceConfig {
     #[serde(default = "config_schema")]
@@ -77,6 +131,10 @@ pub struct DeviceConfig {
     pub include_snapshots: bool,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub accent: Accent,
+    #[serde(default)]
+    pub font: FontChoice,
     #[serde(default)]
     pub worlds: BTreeMap<String, WorldPrefs>,
 }
@@ -105,6 +163,8 @@ impl Default for DeviceConfig {
             force_takeover_hours: default_takeover_hours(),
             include_snapshots: false,
             theme: ThemeMode::System,
+            accent: Accent::Purple,
+            font: FontChoice::System,
             worlds: BTreeMap::new(),
         }
     }

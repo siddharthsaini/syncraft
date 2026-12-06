@@ -274,6 +274,19 @@ impl GithubApi {
             .await
     }
 
+    pub async fn delete_repo(&self, owner: &str, repo: &str) -> Result<()> {
+        self.http
+            .request_status(
+                Method::DELETE,
+                &self.url(&format!("/repos/{owner}/{repo}")),
+                self.token(),
+                None,
+                ACCEPT,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_collaborator(&self, owner: &str, repo: &str, username: &str) -> Result<()> {
         let (_, _) = self
             .http

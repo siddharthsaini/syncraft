@@ -15,6 +15,61 @@ pub fn properties_path(world_dir: &Path) -> std::path::PathBuf {
     world_dir.join("server.properties")
 }
 
+/// Read the current `server.properties` into a key/value map, ignoring comments.
+pub fn read(world_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let existing = std::fs::read_to_string(properties_path(world_dir)).unwrap_or_default();
+    existing
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            line.split_once('=')
+                .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Merge keys into `server.properties`, preserving comments and unrelated settings.
+pub fn merge(world_dir: &Path, values: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    std::fs::create_dir_all(world_dir)?;
+    let path = properties_path(world_dir);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            lines.push(line.to_string());
+            continue;
+        }
+        let Some((key, _)) = line.split_once('=') else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let key = key.trim().to_string();
+        if let Some(value) = values.get(&key) {
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            lines.push(format!("{key}={value}"));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    for (key, value) in values {
+        if !seen.contains(key) {
+            lines.push(format!("{key}={value}"));
+        }
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    atomic_write(&path, text.as_bytes())?;
+    Ok(())
+}
+
 /// Rewrite only the keys Syncraft owns. Comments and unrelated user settings survive.
 pub fn enforce(
     world_dir: &Path,

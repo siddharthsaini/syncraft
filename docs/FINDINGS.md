@@ -245,13 +245,16 @@ Verified against the actual crate source and by running in-process tests:
   `AssetSource`; the rail and sign-in card pick the mark that contrasts with the active palette, and
   the window icon uses the light mark (X11 window icons; macOS app-bundle icons are outside the
   unbundled binary).
-- The GPUI shell has a fixed left rail, a top bar with Home/Requests/Settings, a GitHub account chip,
-  and a scrolling page column. All pages share one scroll viewport; long copy wraps and identifiers
+- The GPUI shell has one auto-expanding icon rail (labels on hover), no top navigation menu, a page
+  context strip and an account dropdown carrying GitHub profile/settings/installation and sign-out. All pages share one scroll viewport; long copy wraps and identifiers
   truncate instead of overflowing. The macOS window uses the native titlebar, so the traffic lights
   never cross app content.
 - Appearance is persisted per device as `system`, `light` or `dark`. The content palette switches
   immediately. The native title bar follows the OS; the content keeps AA-readable ink in light mode
   rather than inverting the dark palette mechanically.
+- The world editor exposes `server.properties` gameplay controls (mode, difficulty, rules, player
+  and distance limits); the owner can delete the private GitHub repository and local copy. Every
+  mutation is routed through `syncraft-core` and guarded by loading feedback.
 - Screens are deterministic demo scenes rendered headlessly through GPUI Fast's
   `HeadlessAppContext` + Metal headless renderer at 1x: login, login-code, offline, home, home-light,
   new world, world Play/Console/Members/Settings, requests, global settings and error. The renderer's
@@ -277,7 +280,7 @@ Verified against the actual crate source and by running in-process tests:
   cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
 - **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
   on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
-- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 39 MB binary
+- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 40 MB binary
   including embedded brand marks). `scripts/package-macos.sh` assembles and ad-hoc-signs a
   `Syncraft.app` and DMG; `.github/workflows/release.yml` is manual-only and attaches DMG/ZIP/tar.gz
   assets to a GitHub Release. The workflow cannot be exercised in the local sandbox because

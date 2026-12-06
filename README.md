@@ -239,6 +239,12 @@ hosting, generated server settings, and `world/`. `eula.txt`, jars, logs, caches
 - The Minecraft server binds to `127.0.0.1`; the only remote path is the authenticated iroh bridge.
 - Minecraft's whitelist is intentionally off. A friend may use any valid Minecraft Java account;
   access is controlled by their GitHub-approved device's iroh identity, not by a username list.
+- Text fields support selection, `Cmd/Ctrl+A`, copy/cut/paste and a blinking caret. Console output and
+  repository paths have explicit copy actions. GPUI Fast 0.1.20 has no built-in drag-selectable
+  static-text element, so full body-text selection still needs a dedicated text component.
+- GitHub controls collaborator acceptance. Syncraft requests collaboration and tries in-app
+  acceptance and import; if GitHub rejects the user-token path, the Requests tab shows the single
+  required browser approval.
 - GitHub tokens stay in the OS keychain. The fallback is a `0600` file with a visible warning.
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 - Git authentication is an ephemeral `http.extraheader` environment entry for one command.

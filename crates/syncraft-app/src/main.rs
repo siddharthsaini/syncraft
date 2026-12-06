@@ -194,15 +194,27 @@ fn main() {
         }
         return;
     }
-    let startup_theme = runtime.block_on(core.config()).theme;
+    let startup_config = runtime.block_on(core.config());
+    let startup_theme = startup_config.theme;
+    let startup_accent = startup_config.accent;
+    let startup_font = startup_config.font;
 
     let event_core = core.clone();
     let event_tx = tx.clone();
     runtime.spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
         let mut events = event_core.events();
-        while let Ok(event) = events.recv().await {
-            if event_tx.send(Msg::Event(event)).is_err() {
-                break;
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    if event_tx.send(Msg::Event(event)).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "UI event listener lagged; continuing");
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });
@@ -210,14 +222,24 @@ fn main() {
     let poll_tx = tx.clone();
     runtime.spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let _ = poll_core.refresh_invites().await;
-            let _ = poll_tx.send(Msg::Worlds(poll_core.refresh_all_remote_states().await));
+            let (_, worlds) = tokio::join!(
+                poll_core.refresh_invites(),
+                poll_core.refresh_all_remote_states()
+            );
+            if poll_tx.send(Msg::Worlds(worlds)).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(8)).await;
         }
     });
 
     application().with_assets(Assets).run(move |cx: &mut App| {
-        let theme = Theme::for_mode(startup_theme, gpui::WindowAppearance::Dark);
+        let theme = Theme::for_prefs(
+            startup_theme,
+            gpui::WindowAppearance::Dark,
+            startup_accent,
+            startup_font,
+        );
         cx.set_global(theme);
         let app = if let Some(scene) = scene.clone() {
             let core = core.clone();

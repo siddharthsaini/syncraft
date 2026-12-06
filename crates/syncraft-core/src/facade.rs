@@ -361,14 +361,7 @@ impl Core {
                 "Syncraft will not accept an invitation to a repository it did not create.",
             ));
         }
-        match crate::github::invites::accept_invitation(
-            &api,
-            invite.id,
-            owner,
-            repo,
-            false,
-        )
-        .await?
+        match crate::github::invites::accept_invitation(&api, invite.id, owner, repo, false).await?
         {
             AcceptOutcome::AcceptedByApi => {
                 let record = self.import_repo(&invite.repo_full_name).await?;
@@ -379,12 +372,24 @@ impl Core {
                     message: "Invitation accepted.".into(),
                 })
             }
-            AcceptOutcome::NeedsBrowser { url } => Ok(AcceptInviteResult {
-                world: None,
-                needs_browser: true,
-                browser_url: Some(url),
-                message: "GitHub did not allow the app to accept this invitation. Accept it in your browser, then press I accepted.".into(),
-            }),
+            AcceptOutcome::NeedsBrowser { url } => {
+                // The invitation may already have been accepted via email/GitHub while the app
+                // was open. If the collaborator permission is visible, finish in-app.
+                match self.import_repo(&invite.repo_full_name).await {
+                    Ok(record) => Ok(AcceptInviteResult {
+                        world: Some(record),
+                        needs_browser: false,
+                        browser_url: None,
+                        message: "Invitation accepted.".into(),
+                    }),
+                    Err(_) => Ok(AcceptInviteResult {
+                        world: None,
+                        needs_browser: true,
+                        browser_url: Some(url),
+                        message: "GitHub did not allow the app to accept this invitation. Accept it in your browser, then press I accepted.".into(),
+                    }),
+                }
+            }
         }
     }
 
@@ -720,6 +725,149 @@ impl Core {
         index.remove(world);
         index.save(&self.inner.paths.index_file())?;
         drop(index);
+        self.emit(CoreEvent::WorldsChanged);
+        Ok(())
+    }
+
+    /// Read this device's `server.properties` for the world editor.
+    pub async fn server_properties(&self, world: &str) -> Result<BTreeMap<String, String>> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        if !dir.exists() {
+            return Err(Error::conflict(
+                "This world has no local copy yet. Host or join it before editing server properties.",
+            ));
+        }
+        Ok(crate::server::props::read(&dir))
+    }
+
+    /// Merge validated `server.properties` values. The server must be stopped so the change applies
+    /// on the next start.
+    pub async fn set_server_properties(
+        &self,
+        world: &str,
+        values: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        if !dir.exists() {
+            return Err(Error::conflict(
+                "This world has no local copy yet. Host or join it before editing server properties.",
+            ));
+        }
+        if self.inner.servers.lock().await.contains_key(world) {
+            return Err(Error::conflict(
+                "Stop hosting before changing server properties.",
+            ));
+        }
+        const KEYS: &[&str] = &[
+            "difficulty",
+            "gamemode",
+            "hardcore",
+            "pvp",
+            "allow-flight",
+            "spawn-monsters",
+            "spawn-animals",
+            "spawn-npcs",
+            "generate-structures",
+            "allow-nether",
+            "enable-command-block",
+            "force-gamemode",
+            "max-players",
+            "view-distance",
+            "simulation-distance",
+            "online-mode",
+        ];
+        for (key, value) in &values {
+            if !KEYS.contains(&key.as_str()) {
+                return Err(Error::invalid(format!(
+                    "Unsupported server property: {key}."
+                )));
+            }
+            match key.as_str() {
+                "difficulty" => {
+                    if !matches!(value.as_str(), "peaceful" | "easy" | "normal" | "hard") {
+                        return Err(Error::invalid(
+                            "Difficulty must be peaceful, easy, normal or hard.",
+                        ));
+                    }
+                }
+                "gamemode" => {
+                    if !matches!(
+                        value.as_str(),
+                        "survival" | "creative" | "adventure" | "spectator"
+                    ) {
+                        return Err(Error::invalid(
+                            "Game mode must be survival, creative, adventure or spectator.",
+                        ));
+                    }
+                }
+                "max-players" => {
+                    let n: u32 = value
+                        .parse()
+                        .map_err(|_| Error::invalid("Max players must be a number."))?;
+                    if !(1..=1000).contains(&n) {
+                        return Err(Error::invalid("Max players must be between 1 and 1000."));
+                    }
+                }
+                "view-distance" | "simulation-distance" => {
+                    let n: u32 = value
+                        .parse()
+                        .map_err(|_| Error::invalid("Distance must be a number."))?;
+                    if !(2..=32).contains(&n) {
+                        return Err(Error::invalid(
+                            "View and simulation distances must be 2–32.",
+                        ));
+                    }
+                }
+                "online-mode"
+                | "hardcore"
+                | "pvp"
+                | "allow-flight"
+                | "spawn-monsters"
+                | "spawn-animals"
+                | "spawn-npcs"
+                | "generate-structures"
+                | "allow-nether"
+                | "enable-command-block"
+                | "force-gamemode"
+                    if !matches!(value.as_str(), "true" | "false") =>
+                {
+                    return Err(Error::invalid(format!("{key} must be true or false.")));
+                }
+                "online-mode"
+                | "hardcore"
+                | "pvp"
+                | "allow-flight"
+                | "spawn-monsters"
+                | "spawn-animals"
+                | "spawn-npcs"
+                | "generate-structures"
+                | "allow-nether"
+                | "enable-command-block"
+                | "force-gamemode" => {}
+                _ => {}
+            }
+        }
+        crate::server::props::merge(&dir, &values)?;
+        Ok(())
+    }
+
+    /// Delete the private GitHub repository and this device's copy. Only the repository owner may
+    /// do this.
+    pub async fn delete_world_repository(&self, world: &str) -> Result<()> {
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        if !user.login.eq_ignore_ascii_case(&record.owner) {
+            return Err(Error::auth(
+                "Only the world owner can delete the GitHub repository.",
+            ));
+        }
+        let (owner, repo) = split_full_name(&record)?;
+        let dir = self.world_dir(&record)?;
+        self.stop_before_delete(world, &dir).await?;
+        self.api().await?.delete_repo(owner, repo).await?;
+        self.delete_world(world).await?;
         self.emit(CoreEvent::WorldsChanged);
         Ok(())
     }
@@ -1170,9 +1318,10 @@ impl Core {
                 tracing::debug!(error = %err, "world discovery failed during remote refresh");
             }
             let records = self.inner.index.read().await.worlds.clone();
-            for record in records {
-                let _ = self.remote_join_state(&record, false).await;
-            }
+            let refreshes = records
+                .iter()
+                .map(|record| self.remote_join_state(record, false));
+            let _ = futures_util::future::join_all(refreshes).await;
         }
         self.list_worlds().await
     }
