@@ -9,3 +9,6 @@ run-server-data/
 dist/
 .npm-cache/
 agent/
+
+# Local read-only UI reference clones (not part of the project)
+reference/

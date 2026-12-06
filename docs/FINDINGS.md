@@ -227,9 +227,10 @@ Verified against the actual crate source and by running in-process tests:
 
 - The primary client is `crates/syncraft-app`, built on **GPUI Fast** 0.1.20 (`gpui-fast` and
   `gpui-fast-platform`). The reference implementations inspected for this pass are
-  `longbridge/gpui-fast` and `the original launcher repository`; neither is vendored into the
-  repository. The visual language follows Horizon's dark violet glass, wide cards, rail navigation
-  and restrained typography, without copying its launcher-specific code.
+  `longbridge/gpui-fast` and `the original launcher repository`. The original launcher repository is at
+  `the original launcher repository`, is used only as design inspiration.
+  The visual language follows Horizon's Night look: Bricolage Grotesque, Geist Mono, banded sunset
+  sky, squircle plates, one accent, index-list rows and a giant faint wordmark.
 - macOS builds enable GPUI Fast's `runtime_shaders` feature. This compiles the Metal shaders at
   runtime through the Metal framework, so a development machine with only Command Line Tools (no
   `metal` compiler from Xcode) can still build and run the app.
@@ -241,23 +242,25 @@ Verified against the actual crate source and by running in-process tests:
 - `crates/syncraft-rune` is the previous Rune client, moved to its own workspace with its own
   Rune-specific `[patch.crates-io]` table. It is kept buildable as an experiment and rendered with
   `scripts/render-rune-screens.sh`; it is not the default client and is not in the root workspace.
-- The supplied `logo-dark.png` (black) and `logo-light.png` (white) are embedded through a GPUI
+- The supplied `logo/icon-dark` and `logo/icon-light` squircle app icons are embedded through a GPUI
   `AssetSource`; the rail and sign-in card pick the mark that contrasts with the active palette, and
-  the window icon uses the light mark (X11 window icons; macOS app-bundle icons are outside the
-  unbundled binary).
+  the window icon uses the dark app icon. The full macOS/iOS/web/Android icon sets stay in
+  `crates/syncraft-app/logo/` for packaging.
 - The GPUI shell has one auto-expanding icon rail (labels on hover), no top navigation menu, a page
   context strip and an account dropdown carrying GitHub profile/settings/installation and sign-out. All pages share one scroll viewport; long copy wraps and identifiers
   truncate instead of overflowing. The macOS window uses the native titlebar, so the traffic lights
   never cross app content.
-- Appearance is persisted per device as `system`, `light` or `dark`. The content palette switches
-  immediately. The native title bar follows the OS; the content keeps AA-readable ink in light mode
-  rather than inverting the dark palette mechanically.
+- Appearance is persisted per device as a preset (`Horizon`, `Sunrise`, `Hypr Neon`, `Deep Ocean`),
+  `system`/`light`/`dark` mode, accent and font. Themes switch immediately; light mode keeps its
+  dawn palette and AA-readable ink. Bundled Bricolage Grotesque and Geist Mono load from the app
+  bundle so typography is identical on every platform.
 - The world editor exposes `server.properties` gameplay controls (mode, difficulty, rules, player
   and distance limits); the owner can delete the private GitHub repository and local copy. Every
   mutation is routed through `syncraft-core` and guarded by loading feedback.
 - Screens are deterministic demo scenes rendered headlessly through GPUI Fast's
   `HeadlessAppContext` + Metal headless renderer at 1x: login, login-code, offline, home, home-light,
-  new world, world Play/Console/Members/Settings, requests, global settings and error. The renderer's
+  new world, world Play/Console/Members/Settings, requests, global settings, three preset settings
+  scenes and error. The renderer's
   half-height tile seam is smoothed only in the captured PNG. Reproduce with
   `scripts/render-screens.sh`.
 - The Rune client still has its own snapshots under `docs/rune-screens/` when the experimental script

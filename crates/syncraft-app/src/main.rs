@@ -20,7 +20,7 @@ use syncraft_core::github::auth::TokenStore;
 use syncraft_core::paths::DataPaths;
 use syncraft_core::{Core, CoreOptions};
 
-use crate::assets::Assets;
+use crate::assets::{Assets, install_fonts};
 use crate::state::{Msg, SyncraftApp};
 use crate::theme::Theme;
 
@@ -118,6 +118,7 @@ fn run_headless(
     });
     ctx.allow_parking();
     let app = ctx.open_window(size(px(1180.0), px(760.0)), move |_window, cx| {
+        install_fonts(cx);
         cx.new(|cx| SyncraftApp::demo(&scene, core, runtime, tx, rx, cx))
     })?;
     ctx.simulate_window_scale_factor_change(app.into(), 1.0);
@@ -152,7 +153,8 @@ fn run_headless(
 }
 
 fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
-    let image = image::load_from_memory(include_bytes!("../logo-light.png")).ok()?;
+    let image =
+        image::load_from_memory(include_bytes!("../logo/icon-dark/macos/AppIcon512.png")).ok()?;
     Some(std::sync::Arc::new(image.to_rgba8()))
 }
 
@@ -197,6 +199,7 @@ fn main() {
     let startup_config = runtime.block_on(core.config());
     let startup_theme = startup_config.theme;
     let startup_accent = startup_config.accent;
+    let startup_preset = startup_config.theme_preset;
     let startup_font = startup_config.font;
 
     let event_core = core.clone();
@@ -234,10 +237,12 @@ fn main() {
     });
 
     application().with_assets(Assets).run(move |cx: &mut App| {
+        install_fonts(cx);
         let theme = Theme::for_prefs(
             startup_theme,
             gpui::WindowAppearance::Dark,
             startup_accent,
+            startup_preset,
             startup_font,
         );
         cx.set_global(theme);

@@ -87,6 +87,36 @@ impl Accent {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Horizon,
+    Sunrise,
+    HyprNeon,
+    DeepOcean,
+}
+
+impl ThemePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizon => "Horizon",
+            Self::Sunrise => "Sunrise",
+            Self::HyprNeon => "Hypr Neon",
+            Self::DeepOcean => "Deep Ocean",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Horizon => "The pixel sunset",
+            Self::Sunrise => "A warm dawn",
+            Self::HyprNeon => "Neon on pure black",
+            Self::DeepOcean => "Light through deep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FontChoice {
     #[default]
@@ -99,9 +129,9 @@ pub enum FontChoice {
 impl FontChoice {
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Rounded => "Rounded",
-            Self::Mono => "Mono",
+            Self::System => "Bricolage",
+            Self::Rounded => "Display",
+            Self::Mono => "Geist Mono",
             Self::Serif => "Serif",
         }
     }
@@ -109,10 +139,10 @@ impl FontChoice {
     /// A cross-platform family with sensible fallbacks. `None` means the platform UI font.
     pub fn family(self) -> Option<&'static str> {
         match self {
-            Self::System => None,
-            Self::Rounded => Some("SF Pro Rounded"),
-            Self::Mono => Some("SF Mono"),
-            Self::Serif => Some("New York"),
+            Self::System => Some("Bricolage Grotesque"),
+            Self::Rounded => Some("Bricolage Grotesque Display"),
+            Self::Mono => Some("Geist Mono"),
+            Self::Serif => Some("Georgia"),
         }
     }
 }
@@ -133,6 +163,8 @@ pub struct DeviceConfig {
     pub theme: ThemeMode,
     #[serde(default)]
     pub accent: Accent,
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
     #[serde(default)]
     pub font: FontChoice,
     #[serde(default)]
@@ -164,6 +196,7 @@ impl Default for DeviceConfig {
             include_snapshots: false,
             theme: ThemeMode::System,
             accent: Accent::Purple,
+            theme_preset: ThemePreset::Horizon,
             font: FontChoice::System,
             worlds: BTreeMap::new(),
         }

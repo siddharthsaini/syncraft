@@ -2,7 +2,7 @@ use gpui::{
     Animation, AnimationExt, Context, ElementId, FontWeight, Hsla, IntoElement, ObjectFit, Render,
     SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
-use syncraft_core::config::{Accent, FontChoice, ThemeMode};
+use syncraft_core::config::{Accent, FontChoice, ThemeMode, ThemePreset};
 use syncraft_core::models::{LockFile, ServerPhase, WorldState};
 
 use crate::assets::{LOGO_DARK, LOGO_LIGHT};
@@ -23,15 +23,21 @@ fn text(size: f32, color: Hsla) -> gpui::Div {
 }
 
 fn title(theme: Theme, size: f32, value: impl Into<SharedString>) -> gpui::Div {
+    let family = if theme.font == FontChoice::System && size >= 20.0 {
+        crate::theme::FONT_DISPLAY
+    } else {
+        theme.font_family().unwrap_or(crate::theme::FONT_UI)
+    };
     text(size, theme.ink)
-        .font_weight(FontWeight::SEMIBOLD)
-        .line_height(px(size * 1.22))
+        .font_family(family)
+        .font_weight(FontWeight::BOLD)
+        .line_height(px(size * if size >= 28.0 { 1.05 } else { 1.18 }))
         .child(value.into())
 }
 
 fn body(theme: Theme, value: impl Into<SharedString>) -> gpui::Div {
-    text(14.0, theme.muted)
-        .line_height(px(21.0))
+    text(15.0, theme.muted)
+        .line_height(px(24.0))
         .child(value.into())
 }
 
@@ -60,16 +66,17 @@ fn button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(38.0))
-        .px(px(16.0))
-        .rounded(px(10.0))
+        .h(px(34.0))
+        .px(px(14.0))
+        .rounded(px(crate::theme::RADIUS_MD))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(13.5))
+        .text_size(px(13.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
+        .rounded(px(crate::theme::RADIUS_MD))
         .hover(move |s| {
             s.bg(if matches!(kind, BtnKind::Primary) {
                 theme.accent_soft
@@ -88,8 +95,8 @@ fn badge(_theme: Theme, label: impl Into<SharedString>, color: Hsla) -> gpui::Di
         .items_center()
         .gap(px(6.0))
         .h(px(24.0))
-        .px(px(10.0))
-        .rounded_full()
+        .px(px(9.0))
+        .rounded(px(crate::theme::RADIUS_SM))
         .bg(color.opacity(0.13))
         .border_1()
         .border_color(color.opacity(0.28))
@@ -120,8 +127,9 @@ fn menu_item(
         .items_center()
         .h(px(34.0))
         .px(px(10.0))
-        .rounded(px(8.0))
+        .rounded(px(crate::theme::RADIUS_SM))
         .cursor_pointer()
+        .rounded(px(crate::theme::RADIUS_MD))
         .text_size(px(12.0))
         .text_color(theme.muted)
         .hover(move |s| s.bg(theme.panel_hover).text_color(theme.ink))
@@ -161,9 +169,9 @@ fn card(theme: Theme) -> gpui::Div {
         .flex()
         .flex_col()
         .w_full()
-        .p(px(20.0))
-        .gap(px(14.0))
-        .rounded(px(16.0))
+        .p(px(24.0))
+        .gap(px(16.0))
+        .rounded(px(crate::theme::RADIUS_LG))
         .bg(theme.card())
         .border_1()
         .border_color(theme.border_soft())
@@ -227,8 +235,9 @@ fn setting_checkbox(
         .gap(px(8.0))
         .px(px(12.0))
         .py(px(8.0))
-        .rounded(px(9.0))
+        .rounded(px(0.0))
         .cursor_pointer()
+        .rounded(px(crate::theme::RADIUS_MD))
         .bg(if checked {
             theme.accent.opacity(0.14)
         } else {
@@ -246,7 +255,7 @@ fn setting_checkbox(
                 .items_center()
                 .justify_center()
                 .size(px(16.0))
-                .rounded(px(4.0))
+                .rounded(px(0.0))
                 .bg(if checked {
                     theme.accent
                 } else {
@@ -285,39 +294,28 @@ fn input_shell(theme: Theme, label: impl Into<SharedString>, input: impl IntoEle
         .child(input)
 }
 
-fn dot_stars(_theme: Theme) -> gpui::Div {
-    let stars = [
-        (0.06, 0.10, 1.5, 0.45),
-        (0.14, 0.22, 1.0, 0.25),
-        (0.22, 0.08, 1.4, 0.35),
-        (0.32, 0.30, 1.0, 0.20),
-        (0.41, 0.12, 1.8, 0.40),
-        (0.50, 0.24, 1.0, 0.20),
-        (0.58, 0.09, 1.2, 0.30),
-        (0.66, 0.18, 1.6, 0.35),
-        (0.74, 0.32, 1.0, 0.20),
-        (0.82, 0.14, 1.3, 0.28),
-        (0.90, 0.07, 1.6, 0.35),
-        (0.95, 0.26, 1.0, 0.22),
-        (0.11, 0.44, 1.0, 0.18),
-        (0.28, 0.52, 1.4, 0.22),
-        (0.48, 0.42, 1.0, 0.18),
-        (0.71, 0.48, 1.5, 0.22),
-        (0.88, 0.40, 1.0, 0.16),
-    ];
-    let mut layer = div().absolute().size_full();
-    for (x, y, size, alpha) in stars {
-        layer = layer.child(
-            div()
-                .absolute()
-                .left(gpui::relative(x))
-                .top(gpui::relative(y))
-                .size(px(size))
-                .rounded_full()
-                .bg(rgb(0xffffff).opacity(alpha)),
-        );
+fn sky_art(theme: Theme) -> gpui::Div {
+    let mut sky = div()
+        .absolute()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden();
+    for (band, share) in theme.sky.iter().zip([0.12, 0.14, 0.15, 0.17, 0.19, 0.23]) {
+        sky = sky.child(div().w_full().h(gpui::relative(share)).bg(*band));
     }
-    layer
+    sky.child(
+        div()
+            .absolute()
+            .bottom(gpui::relative(0.20))
+            .right(gpui::relative(0.13))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(div().w(px(76.0)).h(px(18.0)).bg(theme.sun.opacity(0.92)))
+            .child(div().w(px(108.0)).h(px(18.0)).bg(theme.sun.opacity(0.76)))
+            .child(div().w(px(144.0)).h(px(18.0)).bg(theme.sun.opacity(0.55))),
+    )
 }
 
 fn background(theme: Theme) -> gpui::Div {
@@ -325,24 +323,18 @@ fn background(theme: Theme) -> gpui::Div {
     if let Some(family) = theme.font_family() {
         root = root.font_family(family);
     }
-    root.bg(theme.page)
-        .child(div().absolute().size_full().bg(gpui::linear_gradient(
-            142.,
-            gpui::linear_color_stop(
-                theme.accent.opacity(if theme.dark { 0.20 } else { 0.07 }),
-                0.0,
-            ),
-            gpui::linear_color_stop(theme.page.opacity(0.0), 0.72),
-        )))
-        .child(div().absolute().size_full().bg(gpui::linear_gradient(
-            0.,
-            gpui::linear_color_stop(gpui::transparent_black(), 0.45),
-            gpui::linear_color_stop(
-                theme.accent.opacity(if theme.dark { 0.055 } else { 0.025 }),
-                1.0,
-            ),
-        )))
-        .when(theme.dark, |d| d.child(dot_stars(theme)))
+    root.bg(theme.page).child(sky_art(theme)).child(
+        div()
+            .absolute()
+            .bottom(px(-22.0))
+            .right(px(20.0))
+            .font_family(crate::theme::FONT_DISPLAY)
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(176.0))
+            .line_height(px(160.0))
+            .text_color(theme.ink.opacity(if theme.dark { 0.045 } else { 0.05 }))
+            .child("SYNCRAFT"),
+    )
 }
 
 impl SyncraftApp {
@@ -351,6 +343,7 @@ impl SyncraftApp {
             self.theme_mode,
             window.appearance(),
             self.config.accent,
+            self.config.theme_preset,
             self.config.font,
         );
         self.theme = theme;
@@ -372,7 +365,7 @@ impl SyncraftApp {
             .px(px(10.0))
             .gap(px(8.0))
             .overflow_hidden()
-            .bg(theme.page_deep.opacity(if theme.dark { 0.72 } else { 0.7 }))
+            .bg(theme.panel.opacity(if theme.dark { 0.84 } else { 0.86 }))
             .border_r_1()
             .border_color(theme.border_soft())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -391,7 +384,7 @@ impl SyncraftApp {
                     .gap(px(10.0))
                     .h(px(48.0))
                     .w_full()
-                    .child(logo(theme, 38.0))
+                    .child(logo(theme, 46.0))
                     .when(expanded, |d| {
                         d.child(
                             div()
@@ -453,12 +446,11 @@ impl SyncraftApp {
             );
         if !expanded {
             rail = rail.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w_full()
-                    .child(text(9.0, theme.faint).font_family("Menlo").child("0.1")),
+                div().flex().items_center().justify_center().w_full().child(
+                    text(9.0, theme.faint)
+                        .font_family(crate::theme::FONT_MONO)
+                        .child("0.1"),
+                ),
             );
         }
         rail
@@ -483,14 +475,21 @@ impl SyncraftApp {
             .h(px(42.0))
             .w_full()
             .px(px(11.0))
-            .rounded(px(11.0))
+            .rounded(px(crate::theme::RADIUS_MD))
             .cursor_pointer()
+            .rounded(px(crate::theme::RADIUS_MD))
             .bg(if active {
-                theme.panel_hover
+                theme.card_hi.opacity(0.90)
             } else {
                 gpui::transparent_black()
             })
-            .hover(move |s| s.bg(theme.panel_hover.opacity(0.72)))
+            .border_1()
+            .border_color(if active {
+                theme.border_soft()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(move |s| s.bg(theme.card_hi.opacity(0.55)))
             .child(
                 div()
                     .flex()
@@ -552,12 +551,12 @@ impl SyncraftApp {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(58.0))
+            .h(px(64.0))
             .w_full()
-            .px(px(24.0))
+            .px(px(28.0))
             .border_b_1()
-            .border_color(theme.border_soft())
-            .bg(theme.page.opacity(if theme.dark { 0.62 } else { 0.86 }))
+            .border_color(theme.rule)
+            .bg(gpui::transparent_black())
             .child(
                 text(10.0, theme.faint)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -594,8 +593,8 @@ impl SyncraftApp {
                                 .h(px(36.0))
                                 .pl(px(5.0))
                                 .pr(px(11.0))
-                                .rounded(px(11.0))
                                 .cursor_pointer()
+                                .rounded(px(crate::theme::RADIUS_MD))
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.border_soft())
@@ -610,7 +609,7 @@ impl SyncraftApp {
                                         .items_center()
                                         .justify_center()
                                         .size(px(26.0))
-                                        .rounded(px(7.0))
+                                        .rounded(px(0.0))
                                         .bg(theme.accent.opacity(0.22))
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
@@ -654,7 +653,7 @@ impl SyncraftApp {
             .right(px(22.0))
             .w(px(236.0))
             .p(px(8.0))
-            .rounded(px(14.0))
+            .rounded(px(crate::theme::RADIUS_LG))
             .bg(theme.page_deep)
             .border_1()
             .border_color(theme.border_soft())
@@ -781,7 +780,7 @@ impl SyncraftApp {
                 .gap(px(16.0))
                 .w_full()
                 .p(px(14.0))
-                .rounded(px(13.0))
+                .rounded(px(crate::theme::RADIUS_MD))
                 .bg(color.opacity(0.10))
                 .border_1()
                 .border_color(color.opacity(0.28))
@@ -871,7 +870,7 @@ impl SyncraftApp {
             .w(px(440.0))
             .p(px(32.0))
             .gap(px(20.0))
-            .rounded(px(22.0))
+            .rounded(px(crate::theme::RADIUS_LG))
             .bg(theme.card())
             .border_1()
             .border_color(theme.border_soft())
@@ -885,8 +884,8 @@ impl SyncraftApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(56.0))
-                            .child(logo(theme, 52.0)),
+                            .size(px(64.0))
+                            .child(logo(theme, 64.0)),
                     )
                     .child(
                         div()
@@ -925,7 +924,7 @@ impl SyncraftApp {
                         .flex_col()
                         .gap(px(8.0))
                         .p(px(16.0))
-                        .rounded(px(13.0))
+                        .rounded(px(crate::theme::RADIUS_MD))
                         .bg(theme.page_deep)
                         .border_1()
                         .border_color(theme.border_soft())
@@ -936,7 +935,7 @@ impl SyncraftApp {
                         )
                         .child(
                             text(28.0, theme.accent_soft)
-                                .font_family("Menlo")
+                                .font_family(crate::theme::FONT_MONO)
                                 .font_weight(FontWeight::BOLD)
                                 .child(user_code),
                         )
@@ -1002,7 +1001,7 @@ impl SyncraftApp {
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
-                        .child(title(theme, 34.0, "Worlds"))
+                        .child(title(theme, 56.0, "Worlds"))
                         .child(
                             body(theme, "Private Minecraft worlds, versioned on GitHub and bridged over iroh.")
                                 .max_w(px(620.0)),
@@ -1045,7 +1044,35 @@ impl SyncraftApp {
                     ),
             );
         }
-        let mut grid = div().flex().flex_col().w_full().gap(px(12.0));
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(crate::theme::RADIUS_LG))
+            .bg(theme.panel.opacity(if theme.dark { 0.82 } else { 0.88 }))
+            .border_1()
+            .border_color(theme.border_soft());
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(36.0))
+                .px(px(16.0))
+                .border_b_1()
+                .border_color(theme.rule)
+                .child(
+                    text(11.0, theme.faint)
+                        .font_family(crate::theme::FONT_MONO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("WORLDS"),
+                )
+                .child(
+                    text(11.0, theme.faint)
+                        .font_family(crate::theme::FONT_MONO)
+                        .child(format!("{:02}", cards.len())),
+                ),
+        );
         for (index, card_state) in cards.into_iter().enumerate() {
             let record = card_state.record.clone();
             let open_id = record.repo_name.clone();
@@ -1058,7 +1085,7 @@ impl SyncraftApp {
             } else if card_state.server.phase == ServerPhase::Running {
                 ("Hosting".to_string(), theme.mint)
             } else {
-                ("Idle".to_string(), theme.faint)
+                ("Idle".to_string(), theme.muted)
             };
             let version = record.minecraft_version.clone();
             let repo = record.repo_full_name.clone();
@@ -1068,62 +1095,79 @@ impl SyncraftApp {
             } else {
                 "Join mode"
             };
-            let accent = if index % 2 == 0 {
-                theme.accent
-            } else {
-                theme.blue
-            };
-            grid = grid.child(
-                card(theme)
-                    .flex_row()
+            let row_id = open_id.clone();
+            list = list.child(
+                div()
+                    .id(("world-row", index))
+                    .flex()
                     .items_center()
                     .gap(px(18.0))
-                    .hover(move |s| s.border_color(theme.accent.opacity(0.35)))
+                    .h(px(86.0))
+                    .px(px(16.0))
+                    .rounded(px(crate::theme::RADIUS_MD))
+                    .border_b_1()
+                    .border_color(theme.rule)
+                    .cursor_pointer()
+            .rounded(px(crate::theme::RADIUS_MD))
+                    .hover(move |s| s.bg(theme.panel.opacity(0.55)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_world(row_id.clone(), cx);
+                    }))
+                    .child(
+                        text(11.0, theme.faint)
+                            .font_family(crate::theme::FONT_MONO)
+                            .child(format!("{:02}", index + 1)),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(58.0))
-                            .rounded(px(16.0))
-                            .bg(accent.opacity(0.14))
+                            .size(px(44.0))
+                            .bg(theme.accent.opacity(0.14))
                             .border_1()
-                            .border_color(accent.opacity(0.24))
-                            .text_size(px(25.0))
-                            .text_color(accent)
-                            .child(if index % 2 == 0 { "◈" } else { "▦" }),
+                            .border_color(theme.accent.opacity(0.30))
+                            .text_size(px(20.0))
+                            .text_color(theme.accent_soft)
+                            .child("◈"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(3.0))
                             .flex_1()
                             .min_w_0()
+                            .child(title(theme, 28.0, name))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .child(title(theme, 17.0, name))
-                                    .child(badge(theme, status, color)),
+                                    .gap(px(7.0))
+                                    .child(div().size(px(6.0)).bg(color))
+                                    .child(
+                                        text(12.0, theme.ink_soft).child(format!(
+                                            "{status}  ·  Minecraft {version}  ·  {members} member{}  ·  {local}",
+                                            if members == 1 { "" } else { "s" }
+                                        )),
+                                    ),
                             )
-                            .child(text(12.0, theme.muted).child(format!(
-                                "Minecraft {version}  ·  {members} member{}  ·  {local}",
-                                if members == 1 { "" } else { "s" }
-                            )))
-                            .child(text(11.0, theme.faint).font_family("Menlo").child(repo)),
+                            .child(
+                                text(11.0, theme.faint)
+                                    .font_family(crate::theme::FONT_MONO)
+                                    .truncate()
+                                    .child(repo),
+                            ),
                     )
                     .child(
-                        button(theme, ("open-world", index), "Open world", BtnKind::Soft).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        button(theme, ("open-world", index), "Open", BtnKind::Ghost)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_world(open_id.clone(), cx);
-                            }),
-                        ),
+                            })),
                     ),
             );
         }
-        page = page.child(grid);
+        page = page.child(list);
         page
     }
 
@@ -1152,8 +1196,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(34.0))
                     .px(px(13.0))
-                    .rounded(px(9.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.accent.opacity(0.18)
                     } else {
@@ -1194,7 +1238,7 @@ impl SyncraftApp {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
-                            .child(title(theme, 30.0, "New world"))
+                            .child(title(theme, 56.0, "New world"))
                             .child(body(theme, "Syncraft creates a private GitHub repository and downloads the official server runtime.")),
                     )
                     .child(
@@ -1239,6 +1283,7 @@ impl SyncraftApp {
                                             .items_center()
                                             .gap(px(8.0))
                                             .cursor_pointer()
+            .rounded(px(crate::theme::RADIUS_MD))
                                             .text_size(px(11.0))
                                             .text_color(if self.include_snapshots { theme.accent_soft } else { theme.muted })
                                             .on_click(cx.listener(|this, _, _, _| {
@@ -1351,7 +1396,6 @@ impl SyncraftApp {
                     .items_start()
                     .gap(px(10.0))
                     .p(px(15.0))
-                    .rounded(px(13.0))
                     .bg(theme.blue.opacity(0.08))
                     .border_1()
                     .border_color(theme.blue.opacity(0.20))
@@ -1403,8 +1447,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(36.0))
                     .px(px(18.0))
-                    .rounded(px(9.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.panel_hover
                     } else {
@@ -1456,13 +1500,17 @@ impl SyncraftApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(title(theme, 28.0, world.config.name.clone()))
+                                    .child(title(theme, 56.0, world.config.name.clone()))
                                     .child(badge(theme, status, color)),
                             )
-                            .child(text(11.5, theme.faint).font_family("Menlo").child(format!(
-                                "Minecraft {}  ·  {}",
-                                world.config.minecraft_version, world.record.repo_full_name
-                            ))),
+                            .child(
+                                text(11.5, theme.faint)
+                                    .font_family(crate::theme::FONT_MONO)
+                                    .child(format!(
+                                        "Minecraft {}  ·  {}",
+                                        world.config.minecraft_version, world.record.repo_full_name
+                                    )),
+                            ),
                     )
                     .child(
                         button(theme, "world-back", "Back to worlds", BtnKind::Ghost)
@@ -1475,7 +1523,7 @@ impl SyncraftApp {
                     .items_center()
                     .w_full()
                     .p(px(4.0))
-                    .rounded(px(12.0))
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(theme.panel)
                     .border_1()
                     .border_color(theme.border_soft())
@@ -1609,7 +1657,7 @@ impl SyncraftApp {
                             .gap(px(10.0))
                             .child(
                                 text(20.0, theme.ink)
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::FONT_MONO)
                                     .child(address),
                             )
                             .child(
@@ -1686,7 +1734,7 @@ impl SyncraftApp {
                             let copy = addr.clone();
                             d.child(
                                 text(18.0, theme.ink)
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::FONT_MONO)
                                     .child(addr),
                             )
                             .child(
@@ -1769,11 +1817,13 @@ impl SyncraftApp {
                     .child(text(11.5, theme.muted).child(format!("↓{} behind", sync.behind))),
             )
             .child(
-                text(11.0, theme.faint).font_family("Menlo").child(
-                    sync.last_commit
-                        .clone()
-                        .unwrap_or_else(|| "No commit information".into()),
-                ),
+                text(11.0, theme.faint)
+                    .font_family(crate::theme::FONT_MONO)
+                    .child(
+                        sync.last_commit
+                            .clone()
+                            .unwrap_or_else(|| "No commit information".into()),
+                    ),
             )
     }
 
@@ -1789,8 +1839,8 @@ impl SyncraftApp {
             .max_h(px(420.0))
             .p(px(15.0))
             .gap(px(3.0))
-            .rounded(px(14.0))
-            .bg(rgb(0x07060e))
+            .rounded(px(crate::theme::RADIUS_MD))
+            .bg(theme.page_deep)
             .border_1()
             .border_color(theme.border_soft())
             .overflow_y_scroll()
@@ -1813,7 +1863,7 @@ impl SyncraftApp {
                         theme.ink_soft.opacity(0.78)
                     },
                 )
-                .font_family("Menlo")
+                .font_family(crate::theme::FONT_MONO)
                 .line_height(px(17.0))
                 .child(line.clone()),
             );
@@ -1984,7 +2034,7 @@ impl SyncraftApp {
             } else {
                 (sample.system_cpu_pct / 100.0).clamp(0.05, 1.0)
             };
-            bars = bars.child(div().flex_1().h(px(64.0 * pct)).rounded(px(3.0)).bg(
+            bars = bars.child(div().flex_1().h(px(64.0 * pct)).rounded(px(0.0)).bg(
                 if sample.hosting {
                     theme.accent.opacity(0.85)
                 } else {
@@ -1993,13 +2043,7 @@ impl SyncraftApp {
             ));
         }
         for _ in history.len()..24 {
-            bars = bars.child(
-                div()
-                    .flex_1()
-                    .h(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(theme.panel_hover),
-            );
+            bars = bars.child(div().flex_1().h(px(4.0)).bg(theme.panel_hover));
         }
 
         page.child(
@@ -2048,7 +2092,7 @@ impl SyncraftApp {
                     .items_center()
                     .gap(px(12.0))
                     .p(px(13.0))
-                    .rounded(px(12.0))
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(theme.page_deep)
                     .border_1()
                     .border_color(theme.border_soft())
@@ -2185,8 +2229,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(32.0))
                     .px(px(13.0))
-                    .rounded(px(8.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.accent.opacity(0.17)
                     } else {
@@ -2224,8 +2268,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(32.0))
                     .px(px(13.0))
-                    .rounded(px(8.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.accent.opacity(0.17)
                     } else {
@@ -2274,8 +2318,8 @@ impl SyncraftApp {
                     .gap(px(8.0))
                     .h(px(34.0))
                     .px(px(10.0))
-                    .rounded(px(8.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if on {
                         theme.accent.opacity(0.12)
                     } else {
@@ -2298,7 +2342,6 @@ impl SyncraftApp {
                             .items_center()
                             .justify_center()
                             .size(px(15.0))
-                            .rounded(px(4.0))
                             .bg(if on { theme.accent } else { theme.panel })
                             .text_size(px(9.0))
                             .text_color(if on { theme.on_accent } else { theme.faint })
@@ -2510,7 +2553,7 @@ impl SyncraftApp {
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
-                        .child(title(theme, 30.0, "Requests"))
+                        .child(title(theme, 56.0, "Requests"))
                         .child(body(theme, "Private world requests from your friends. Accepting here adds the world and links your device.")),
                 )
                 .child(
@@ -2582,7 +2625,6 @@ impl SyncraftApp {
                                 .items_center()
                                 .justify_center()
                                 .size(px(42.0))
-                                .rounded(px(12.0))
                                 .bg(theme.accent.opacity(0.16))
                                 .text_color(theme.accent_soft)
                                 .text_size(px(18.0))
@@ -2632,13 +2674,79 @@ impl SyncraftApp {
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .child(title(theme, 30.0, "Settings"))
+                .child(title(theme, 56.0, "Settings"))
                 .child(body(
                     theme,
                     "Per-device appearance and runtime preferences. GitHub account controls are in the account menu.",
                 )),
         );
 
+        let mut presets = div().flex().flex_wrap().gap(px(8.0));
+        for (index, preset) in [
+            ThemePreset::Horizon,
+            ThemePreset::Sunrise,
+            ThemePreset::HyprNeon,
+            ThemePreset::DeepOcean,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.config.theme_preset == preset;
+            let look = Theme::dark().with_preset(preset);
+            presets = presets.child(
+                div()
+                    .id(("preset", index))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w(px(174.0))
+                    .p(px(10.0))
+                    .rounded(px(crate::theme::RADIUS_MD))
+                    .cursor_pointer()
+                    .bg(look.page)
+                    .border_1()
+                    .border_color(if active {
+                        look.accent
+                    } else {
+                        theme.border_soft()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_preset(preset, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(12.0, look.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Aa"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(20.0))
+                                    .px(px(8.0))
+                                    .rounded(px(crate::theme::RADIUS_SM))
+                                    .bg(look.accent)
+                                    .text_size(px(10.0))
+                                    .text_color(look.on_accent)
+                                    .child("Play"),
+                            ),
+                    )
+                    .child(
+                        text(10.5, look.ink_soft)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if active {
+                                format!("{}  ✓", preset.label())
+                            } else {
+                                preset.label().to_string()
+                            }),
+                    )
+                    .child(text(9.5, look.muted).child(preset.subtitle())),
+            );
+        }
         let mut modes = div().flex().gap(px(8.0));
         for (index, (label, mode)) in [
             ("System", ThemeMode::System),
@@ -2657,8 +2765,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(36.0))
                     .px(px(18.0))
-                    .rounded(px(9.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.accent.opacity(0.18)
                     } else {
@@ -2706,8 +2814,8 @@ impl SyncraftApp {
                     .gap(px(7.0))
                     .h(px(34.0))
                     .px(px(10.0))
-                    .rounded(px(9.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.panel_hover
                     } else {
@@ -2741,8 +2849,8 @@ impl SyncraftApp {
                     .justify_center()
                     .h(px(34.0))
                     .px(px(14.0))
-                    .rounded(px(9.0))
                     .cursor_pointer()
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(if active {
                         theme.accent.opacity(0.16)
                     } else {
@@ -2773,6 +2881,7 @@ impl SyncraftApp {
             card(theme)
                 .child(title(theme, 16.0, "Appearance"))
                 .child(text(12.0, theme.muted).child("Theme, accent and typeface. Changes apply immediately and are saved on this device."))
+                .child(section_row(theme, "Preset", presets))
                 .child(section_row(theme, "Theme", modes))
                 .child(section_row(theme, "Accent", accents))
                 .child(section_row(theme, "Font", fonts)),
@@ -2815,7 +2924,7 @@ impl SyncraftApp {
                 .child(title(theme, 16.0, "Data folder"))
                 .child(
                     text(12.0, theme.muted)
-                        .font_family("Menlo")
+                        .font_family(crate::theme::FONT_MONO)
                         .child(data_dir.clone()),
                 )
                 .child(
@@ -2838,7 +2947,7 @@ fn busy_toast(theme: Theme, label: String) -> gpui::Div {
         .gap(px(10.0))
         .h(px(42.0))
         .px(px(15.0))
-        .rounded(px(12.0))
+        .rounded(px(crate::theme::RADIUS_MD))
         .bg(theme.panel)
         .border_1()
         .border_color(theme.accent.opacity(0.35))

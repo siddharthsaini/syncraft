@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use gpui::{AppContext, ClipboardItem, Context, Entity};
-use syncraft_core::config::{Accent, DeviceConfig, FontChoice, ThemeMode, WorldPrefs};
+use syncraft_core::config::{Accent, DeviceConfig, FontChoice, ThemeMode, ThemePreset, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{
     LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
@@ -185,6 +185,7 @@ impl SyncraftApp {
             config.theme,
             gpui::WindowAppearance::Dark,
             config.accent,
+            config.theme_preset,
             config.font,
         );
         let screen = if user.is_some() {
@@ -875,6 +876,7 @@ impl SyncraftApp {
             mode,
             gpui::WindowAppearance::Dark,
             self.config.accent,
+            self.config.theme_preset,
             self.config.font,
         );
         cx.set_global(self.theme);
@@ -894,6 +896,7 @@ impl SyncraftApp {
             self.theme_mode,
             gpui::WindowAppearance::Dark,
             accent,
+            self.config.theme_preset,
             self.config.font,
         );
         cx.set_global(self.theme);
@@ -911,7 +914,32 @@ impl SyncraftApp {
             self.theme_mode,
             gpui::WindowAppearance::Dark,
             self.config.accent,
+            self.config.theme_preset,
             font,
+        );
+        cx.set_global(self.theme);
+        let config = self.config.clone();
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let _ = core.save_config(config).await;
+        });
+        cx.notify();
+    }
+
+    pub fn set_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.config.theme_preset = preset;
+        self.config.accent = match preset {
+            ThemePreset::Horizon => Accent::Purple,
+            ThemePreset::Sunrise => Accent::Rose,
+            ThemePreset::HyprNeon => Accent::Blue,
+            ThemePreset::DeepOcean => Accent::Teal,
+        };
+        self.theme = Theme::for_prefs(
+            self.theme_mode,
+            gpui::WindowAppearance::Dark,
+            self.config.accent,
+            preset,
+            self.config.font,
         );
         cx.set_global(self.theme);
         let config = self.config.clone();
@@ -1561,6 +1589,30 @@ impl SyncraftApp {
             }
             "invitations" => app.screen = Screen::Requests,
             "settings" => app.screen = Screen::Settings,
+            "settings-sunrise" => {
+                app.screen = Screen::Settings;
+                app.config.theme_preset = ThemePreset::Sunrise;
+                app.config.accent = Accent::Rose;
+                app.theme = Theme::dark()
+                    .with_preset(ThemePreset::Sunrise)
+                    .with_accent(Accent::Rose);
+            }
+            "settings-hypr" => {
+                app.screen = Screen::Settings;
+                app.config.theme_preset = ThemePreset::HyprNeon;
+                app.config.accent = Accent::Blue;
+                app.theme = Theme::dark()
+                    .with_preset(ThemePreset::HyprNeon)
+                    .with_accent(Accent::Blue);
+            }
+            "settings-ocean" => {
+                app.screen = Screen::Settings;
+                app.config.theme_preset = ThemePreset::DeepOcean;
+                app.config.accent = Accent::Teal;
+                app.theme = Theme::dark()
+                    .with_preset(ThemePreset::DeepOcean)
+                    .with_accent(Accent::Teal);
+            }
             "error" => {
                 app.error = Some(UiError {
                     message: "A non-fast-forward push was rejected. Your local save was kept."
