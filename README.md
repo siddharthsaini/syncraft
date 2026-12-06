@@ -24,7 +24,8 @@ to `127.0.0.1`; nobody exposes a public port.
 - iroh bridge: members-only ALPN gate, host-side TCP forwarding, localhost client listener with port
   fallback, reconnect after host restart.
 - Rune UI for login, worlds, new world, Play/Console/Members/Settings tabs, invitations and global
-  settings; every screen has a deterministic headless snapshot.
+  settings, with **System / Light / Dark** themes, scrollable pages, wrapped copy, generous spacing
+  and macOS traffic-light clearance. Every screen has a deterministic headless snapshot.
 - No telemetry, no webview, no Electron, no client secret in the binary.
 
 ## Requirements

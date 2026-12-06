@@ -167,6 +167,26 @@ impl TokenStore for KeyringTokenStore {
     }
 }
 
+/// A token store that never reads or writes the OS keychain. Used by headless UI tooling so a
+/// snapshot cannot block on a Keychain prompt.
+#[derive(Default)]
+pub struct NoopTokenStore;
+
+#[async_trait]
+impl TokenStore for NoopTokenStore {
+    async fn load(&self) -> Result<Option<(String, GithubUser)>> {
+        Ok(None)
+    }
+
+    async fn save(&self, _payload: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn clear(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryTokenStore {
     value: RwLock<Option<String>>,

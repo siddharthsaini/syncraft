@@ -240,8 +240,17 @@ Verified against the actual crate source and by running in-process tests:
   Tokio runtime, and applies `CoreEvent`s through `AppHandle::update`. All decisions and I/O live in
   `syncraft-core`. Quitting the app runs a 90-second graceful shutdown that stops servers, saves,
   pushes and releases locks before the process exits.
+- The main content column is a single-child Rune scroll viewport with padding on the content column
+  (Rune measures the first child). Pages therefore start at the top, grow naturally, and scroll only
+  when taller than the window. Long descriptions wrap and identifiers truncate instead of
+  overflowing. The macOS sidebar has a 42 pt top inset so the native red/yellow/green traffic lights
+  never overlap the Syncraft mark.
+- Appearance is persisted per device as `system`, `light` or `dark`. The content palette switches
+  immediately; `App::color_scheme` applies the saved choice to native window chrome at launch and
+  `Tx::set_color_scheme` applies it when changed in Global Settings. Headless runs use an isolated
+  no-op token store so a Keychain prompt can never block a snapshot.
 - Every screen has a deterministic scene and a rendered PNG in `docs/screens/`: login (button),
-  login-code, offline, home, new world, world Play, Console, Members, Settings, invitations, global
+  login-code, offline, home, home-light, new world, world Play, Console, Members, Settings, invitations, global
   settings, and an error state. Reproduce with `scripts/render-screens.sh`.
 - The app stores its data via `directories` under `<data>/syncraft`; `SYNCRAFT_DATA_DIR` overrides
   the location for portable/test use. Quitting runs a synchronous graceful shutdown (`on_quit`) that

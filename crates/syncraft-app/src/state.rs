@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{AppHandle, TextEdit, Tx};
-use syncraft_core::config::{DeviceConfig, WorldPrefs};
+use syncraft_core::config::{DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{LockFile, PendingInvite, VersionEntry, WorldState};
 use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, InstalledJre};
@@ -112,6 +112,7 @@ pub struct State {
     pub motd: TextEdit,
     pub device_name: TextEdit,
     pub force_hours: TextEdit,
+    pub theme: ThemeMode,
     pub takeover_hours: u32,
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
@@ -177,6 +178,7 @@ impl State {
             motd: TextEdit::default(),
             device_name: TextEdit::new(config.device_name.clone()),
             force_hours: TextEdit::new(config.force_takeover_hours.to_string()),
+            theme: config.theme,
             takeover_hours: config.force_takeover_hours,
             confirm_force: false,
             confirm_remove: None,
@@ -713,6 +715,28 @@ impl State {
                 Err(err) => s.set_error(err),
             },
         );
+    }
+
+    pub fn apply_theme(&self, tx: &mut Tx) {
+        tx.set_color_scheme(match self.theme {
+            ThemeMode::System => rune::ColorScheme::System,
+            ThemeMode::Light => rune::ColorScheme::Light,
+            ThemeMode::Dark => rune::ColorScheme::Dark,
+        });
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode, tx: &mut Tx) {
+        self.theme = theme;
+        self.apply_theme(tx);
+        let core = self.core.clone();
+        let handle = self.handle.clone();
+        self.rt.spawn(async move {
+            let mut config = core.config().await;
+            config.theme = theme;
+            if let Err(err) = core.save_config(config).await {
+                handle.update(move |s, _| s.set_error(err));
+            }
+        });
     }
 
     pub fn save_global_settings(&mut self) {

@@ -14,6 +14,7 @@ use syncraft_core::models::{
 };
 
 use crate::state::{Screen, State, WorldTab};
+use syncraft_core::config::ThemeMode;
 
 fn kit(dark: bool) -> &'static Kit {
     static DARK: OnceLock<Kit> = OnceLock::new();
@@ -26,7 +27,15 @@ fn kit(dark: bool) -> &'static Kit {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = s.dark.unwrap_or(cx.system_dark());
+    let dark = if s.demo {
+        s.dark.unwrap_or(cx.system_dark())
+    } else {
+        match s.theme {
+            ThemeMode::System => cx.system_dark(),
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    };
     let k = kit(dark);
     let mut layer: Vec<El> = Vec::new();
     let body = match s.screen {
@@ -46,27 +55,20 @@ fn shell(
     _layer: &mut Vec<El>,
     content: fn(&State, &Kit, &mut Vec<El>) -> El,
 ) -> El {
-    let body = row()
+    let body = el()
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
         .child(sidebar(s, k));
-    let main = col()
-        .key("main")
-        .grow(1.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(26.0)
-        .gap(16.0);
-    let mut main = main;
+    let mut content_column = col().key("main").w_full().padding(26.0).gap(16.0);
     if s.in_flight > 0 {
-        main = main.child(working_strip(k));
+        content_column = content_column.child(working_strip(k));
     }
     if let Some(error) = &s.error {
-        main = main.child(error_callout(k, error));
+        content_column = content_column.child(error_callout(k, error));
     }
     if let Some(notice) = &s.notice {
-        main = main.child(
+        content_column = content_column.child(
             Callout::success()
                 .title("Done")
                 .description(notice.clone())
@@ -75,9 +77,28 @@ fn shell(
         );
     }
     let content_el = content(s, k, _layer);
-    let main = main.child(content_el);
-    body.child(el().w(1.0).h_full().fill(k.c.border_base))
-        .child(main)
+    let content_column = content_column.child(content_el);
+    // Rune measures a scroll's first child. Keep the padding/margins on this content column,
+    // never on the scroll viewport itself.
+    let viewport = col()
+        .key("page-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_bar(k)
+        .child(content_column);
+    let main_area = col()
+        .pin(Some(229.0), Some(0.0), Some(0.0), Some(0.0))
+        .min_h(0.0)
+        .child(viewport);
+    body.child(
+        el().absolute(228.0, 0.0)
+            .w(1.0)
+            .h_full()
+            .fill(k.c.border_base),
+    )
+    .child(main_area)
 }
 
 fn sidebar(s: &State, k: &Kit) -> El {
@@ -157,11 +178,17 @@ fn sidebar(s: &State, k: &Kit) -> El {
             })
             .build(k),
         );
+    let top_inset = if cfg!(target_os = "macos") {
+        42.0
+    } else {
+        16.0
+    };
     col()
         .key("sidebar")
         .w(228.0)
         .h_full()
         .padding(16.0)
+        .pt(top_inset)
         .gap(14.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
@@ -267,7 +294,8 @@ fn login_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
         .child(
             text("Minecraft worlds with friends, without port forwarding.")
                 .font(k.ty.body)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap(),
         );
     if let Some(error) = &s.error {
         card = card.child(error_callout(k, error));
@@ -325,7 +353,11 @@ fn login_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
                         })
                         .build(k),
                 )
-                .child(Spinner::new().size(16.0).color(k.c.text_accent).build(k))
+                .child(if s.demo {
+                    el().size(16.0, 16.0).radius(8.0).fill(k.c.text_accent)
+                } else {
+                    Spinner::new().size(16.0).color(k.c.text_accent).build(k)
+                })
                 .child(
                     text("Waiting for authorization…")
                         .font(k.ty.caption())
@@ -497,7 +529,12 @@ fn world_card(s: &State, k: &Kit, card: &WorldCard) -> El {
                 )
                 .child(Badge::new(status).variant(variant).build(k)),
         )
-        .child(text(lock_line).font(k.ty.caption()).color(k.c.text_muted))
+        .child(
+            text(lock_line)
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        )
         .child(
             row()
                 .gap(8.0)
@@ -980,15 +1017,14 @@ fn console_tab(s: &State, k: &Kit, world: &WorldState) -> El {
         .and_then(|id| s.console_by_world.get(id))
         .cloned()
         .unwrap_or_default();
-    let mut inner = col()
-        .key("console-log-inner")
+    let mut log = col()
+        .key("console-log")
         .w_full()
-        .h_full()
-        .min_h(0.0)
+        .padding(12.0)
         .gap(2.0)
-        .scroll(ScrollSpec::stick_bottom())
-        .scroll_bar(k);
-    inner = inner.child(
+        .radius(k.radius.md)
+        .fill(k.c.bg_deep);
+    log = log.child(
         text(if hosting {
             "Server console"
         } else {
@@ -998,7 +1034,7 @@ fn console_tab(s: &State, k: &Kit, world: &WorldState) -> El {
         .color(k.c.text_muted),
     );
     for line in lines.iter().rev().take(400).rev() {
-        inner = inner.child(
+        log = log.child(
             text(line.clone())
                 .font(k.ty.mono)
                 .color(if line.starts_with("[MC!]") {
@@ -1006,19 +1042,10 @@ fn console_tab(s: &State, k: &Kit, world: &WorldState) -> El {
                 } else {
                     k.c.text_muted
                 })
-                .w_full(),
+                .w_full()
+                .wrap(),
         );
     }
-    let log = col()
-        .key("console-log")
-        .w_full()
-        .h(420.0)
-        .min_h(0.0)
-        .padding(12.0)
-        .radius(k.radius.md)
-        .fill(k.c.bg_deep)
-        .clip_rounded(k.radius.md)
-        .child(inner);
     let input = TextInput::new(&s.console_input)
         .label("Server command")
         .placeholder(if hosting {
@@ -1133,7 +1160,7 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
     page = page.child(
         col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
             .child(text("Members").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(text("Every member gets push access to this private repo and a whitelist entry. Minecraft names are resolved to UUIDs before each start.").font(k.ty.caption()).color(k.c.text_muted))
+            .child(text("Every member gets push access to this private repo and a whitelist entry. Minecraft names are resolved to UUIDs before each start.").font(k.ty.caption()).color(k.c.text_muted).wrap())
             .child(list),
     );
     if world.config.member(&user).is_some() {
@@ -1146,7 +1173,7 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
             col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
                 .child(text("Your Minecraft name").font(k.ty.small_medium).color(k.c.text_base))
                 .child(row().gap(8.0).center_y().child(labeled(k, "Your Minecraft username", 240.0, input)).child(Button::new("Save name").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.save_my_name()).build(k)))
-                .child(text("This also publishes your device's iroh id, so friends can let you through the bridge.").font(k.ty.caption()).color(k.c.text_faint)),
+                .child(text("This also publishes your device's iroh id, so friends can let you through the bridge.").font(k.ty.caption()).color(k.c.text_faint).wrap()),
         );
     }
     if is_owner {
@@ -1165,7 +1192,7 @@ fn members_tab(s: &State, k: &Kit, world: &WorldState, _layer: &mut Vec<El>) -> 
         page = page.child(
             col().w_full().gap(10.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
                 .child(text("Invite a friend").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text("They need a GitHub account. Syncraft creates a collaborator invitation and adds their Minecraft name.").font(k.ty.caption()).color(k.c.text_muted))
+                .child(text("They need a GitHub account. Syncraft creates a collaborator invitation and adds their Minecraft name.").font(k.ty.caption()).color(k.c.text_muted).wrap())
                 .child(row().gap(8.0).center_y().child(labeled(k, "GitHub username", 220.0, gh)).child(labeled(k, "Minecraft username", 220.0, mc)).child(Button::new("Send invite").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.invite_member()).build(k))),
         );
     }
@@ -1450,6 +1477,44 @@ fn global_settings_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     );
     page = page.child(account_card);
 
+    let theme_index = match s.theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    };
+    page = page.child(
+        col()
+            .w_full()
+            .gap(10.0)
+            .padding(18.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .child(text("Appearance").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text("System follows your OS. Light and Dark apply immediately across Syncraft.")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_index))
+                    .label("Appearance")
+                    .fit()
+                    .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
+                        s.set_theme(
+                            match index {
+                                1 => ThemeMode::Light,
+                                2 => ThemeMode::Dark,
+                                _ => ThemeMode::System,
+                            },
+                            tx,
+                        );
+                    })
+                    .build(k),
+            ),
+    );
+
     let device = TextInput::new(&s.device_name)
         .label("Device name")
         .width(Some(240.0))
@@ -1464,7 +1529,7 @@ fn global_settings_screen(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
         col().w_full().gap(12.0).padding(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
             .child(text("This device").font(k.ty.ui_medium).color(k.c.text_base))
             .child(row().gap(12.0).center_y().child(labeled(k, "Device name", 260.0, device)).child(labeled(k, "Force takeover after hours", 180.0, hours)))
-            .child(text("Force takeover is offered only after this many hours. The stale host's unpushed progress may be lost, so the dialog says so.").font(k.ty.caption()).color(k.c.text_faint))
+            .child(text("Force takeover is offered only after this many hours. The stale host's unpushed progress may be lost, so the dialog says so.").font(k.ty.caption()).color(k.c.text_faint).wrap())
             .child(Button::new("Save device settings").variant(ButtonVariant::Contrast).expanded(false).on_press(|s: &mut State| s.save_global_settings()).build(k)),
     );
     let mut data_card = col()
@@ -1696,6 +1761,7 @@ fn demo_state(s: &mut State) {
     s.demo = true;
     s.dark = Some(true);
     s.takeover_hours = 12;
+    s.theme = ThemeMode::Dark;
     s.force_hours = TextEdit::new("12");
     s.device_name = TextEdit::new("Alice-PC");
     if let Some(health) = &mut s.health {
@@ -1811,6 +1877,13 @@ pub fn scene_home(s: &mut State) {
     s.screen = Screen::Home;
 }
 
+pub fn scene_home_light(s: &mut State) {
+    demo_state(s);
+    s.screen = Screen::Home;
+    s.dark = Some(false);
+    s.theme = ThemeMode::Light;
+}
+
 pub fn scene_new_world(s: &mut State) {
     demo_state(s);
     s.screen = Screen::NewWorld;
@@ -1894,4 +1967,41 @@ pub fn scene_error(s: &mut State) {
         message: "GitHub rejected the push because the remote world changed. Syncraft never force-pushes.".into(),
         action: Some("Keep your local copy, let the other host finish, then try again.".into()),
     });
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el};
+
+    struct S;
+
+    fn scroll_view(_: &S, _: &mut Cx<S>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroller")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .gap(10.0)
+                        .child(el().key("first").w_full().h(50.0))
+                        .child(el().key("second").w_full().h(50.0)),
+                ),
+        )
+    }
+
+    #[test]
+    fn scroll_content_starts_at_the_top() {
+        let mut rt = Runtime::new(S, scroll_view, (400.0, 300.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (first, _) = rt.presented("first").unwrap();
+        let (second, _) = rt.presented("second").unwrap();
+        assert!(first[1] < 10.0, "first row at y={}", first[1]);
+        assert!((second[1] - first[1] - 60.0).abs() < 1.0);
+    }
 }

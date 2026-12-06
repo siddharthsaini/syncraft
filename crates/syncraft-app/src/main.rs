@@ -9,7 +9,9 @@ mod view;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use rune::{App, AppSpec};
+use rune::{App, AppSpec, ColorScheme};
+use syncraft_core::config::ThemeMode;
+use syncraft_core::github::auth::NoopTokenStore;
 use syncraft_core::paths::DataPaths;
 use syncraft_core::{Core, CoreOptions};
 
@@ -92,8 +94,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let headless = std::env::args().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap" | "--tree" | "--html" | "--script" | "--trace" | "--strip" | "--video"
+        ) || arg.starts_with("--snap=")
+            || arg.starts_with("--tree=")
+    });
     let core = match runtime.block_on(Core::load(CoreOptions {
-        allow_browser_open: true,
+        allow_browser_open: !headless,
+        token_store: headless
+            .then(|| Arc::new(NoopTokenStore) as Arc<dyn syncraft_core::github::auth::TokenStore>),
         ..CoreOptions::default()
     })) {
         Ok(core) => core,
@@ -112,6 +123,7 @@ fn main() {
         ("login-code", view::scene_login_code),
         ("offline", view::scene_offline),
         ("home", view::scene_home),
+        ("home-light", view::scene_home_light),
         ("new-world", view::scene_new_world),
         ("world-play", view::scene_world_play),
         ("world-console", view::scene_world_console),
@@ -126,7 +138,12 @@ fn main() {
         min_size: Some((1080.0, 700.0)),
         ..AppSpec::new("Syncraft", (1180.0, 760.0), || unreachable!(), view::view)
     };
-    let app = App::new(spec);
+    let startup_theme = runtime.block_on(core.config()).theme;
+    let app = App::new(spec).color_scheme(match startup_theme {
+        ThemeMode::System => ColorScheme::System,
+        ThemeMode::Light => ColorScheme::Light,
+        ThemeMode::Dark => ColorScheme::Dark,
+    });
     let handle = app.handle();
     state::start_event_listener(&runtime, core.clone(), handle.clone());
     state::start_poll_loop(&runtime, core.clone(), handle.clone());

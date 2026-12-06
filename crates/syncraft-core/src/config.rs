@@ -44,6 +44,25 @@ impl Default for WorldPrefs {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeviceConfig {
     #[serde(default = "config_schema")]
@@ -56,6 +75,8 @@ pub struct DeviceConfig {
     pub force_takeover_hours: u32,
     #[serde(default)]
     pub include_snapshots: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
     #[serde(default)]
     pub worlds: BTreeMap<String, WorldPrefs>,
 }
@@ -83,6 +104,7 @@ impl Default for DeviceConfig {
             default_ram_mb: DEFAULT_RAM_MB,
             force_takeover_hours: default_takeover_hours(),
             include_snapshots: false,
+            theme: ThemeMode::System,
             worlds: BTreeMap::new(),
         }
     }
