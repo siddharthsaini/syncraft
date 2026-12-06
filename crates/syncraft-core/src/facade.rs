@@ -13,7 +13,8 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::events::{CoreEvent, WorldCard};
 use crate::github::api::GithubApi;
 use crate::github::auth::{
-    AuthManager, DeviceCode, GithubUser, INVITE_KEYRING_ACCOUNT, KeyringTokenStore, TokenStore,
+    AuthManager, DeviceCode, GithubUser, INVITE_KEYRING_ACCOUNT, KeyringTokenStore, LoginWait,
+    TokenStore,
 };
 use crate::github::invites::AcceptOutcome;
 use crate::http::{HttpClient, ProgressCallback};
@@ -329,24 +330,32 @@ impl Core {
         self.save_config(config).await
     }
 
-    pub async fn login(&self) -> Result<DeviceCode> {
+    /// Begin a GitHub App device flow without waiting. The UI owns the wait so it can show a
+    /// countdown and regenerate an expired code.
+    pub async fn start_login(&self) -> Result<DeviceCode> {
         if !self.inner.auth.configured() {
             return Err(Error::github_not_configured());
         }
         if self.inner.auth.user().await.is_some() {
             return Err(Error::auth("You are already signed in to GitHub."));
         }
-        let device = self.inner.auth.start_device_flow().await?;
+        self.inner.auth.start_device_flow().await
+    }
+
+    /// Wait for one device code to finish (authorized, denied, or expired).
+    pub async fn wait_login(&self, device: &DeviceCode) -> Result<LoginWait> {
+        self.inner.auth.wait_for_login(device).await
+    }
+
+    /// Blocking-friendly convenience used by the Rune frontend: start a flow, wait, and emit
+    /// events. The GPUI app uses start_login/wait_login directly instead.
+    pub async fn login(&self) -> Result<DeviceCode> {
+        let device = self.start_login().await?;
         let core = self.clone();
         let device_for_task = device.clone();
         tokio::spawn(async move {
-            match core
-                .inner
-                .auth
-                .wait_for_login(&device_for_task, |_| {})
-                .await
-            {
-                Ok(Some(user)) => {
+            match core.wait_login(&device_for_task).await {
+                Ok(LoginWait::Authorized { user, .. }) => {
                     core.emit(CoreEvent::LoggedIn { login: user });
                     if core.inner.paths.secrets_file().exists() {
                         core.emit(CoreEvent::Error {
@@ -363,9 +372,13 @@ impl Core {
                     let _ = core.discover_worlds().await;
                     let _ = core.refresh_invites().await;
                 }
-                Ok(None) => core.emit(CoreEvent::Error {
+                Ok(LoginWait::Denied) => core.emit(CoreEvent::Error {
                     world: None,
-                    error: Error::auth("GitHub sign-in expired or was cancelled. Try again."),
+                    error: Error::auth("GitHub sign-in was cancelled. Try again."),
+                }),
+                Ok(LoginWait::Expired) => core.emit(CoreEvent::Error {
+                    world: None,
+                    error: Error::auth("GitHub sign-in expired. Try again."),
                 }),
                 Err(err) => core.emit(CoreEvent::Error {
                     world: None,
@@ -383,8 +396,12 @@ impl Core {
             ));
         }
         self.stop_all_bridges().await;
-        self.inner.auth.logout().await?;
-        if let Err(err) = self.inner.invite_auth.logout().await {
+        // Clear both local sessions even if one of them fails, so sign-out never leaves the other
+        // token behind. The GitHub-side authorization is not revoked (no client secret is used).
+        let main = self.inner.auth.logout().await;
+        let invite = self.inner.invite_auth.logout().await;
+        main?;
+        if let Err(err) = invite {
             tracing::warn!(error = %err, "could not clear the invitation session");
         }
         self.warn_tests_only("logged out");
@@ -475,14 +492,25 @@ impl Core {
         self.inner.invite_auth.start_device_flow().await
     }
 
-    /// Wait for the invitation device flow to finish. Returns the connected GitHub account.
-    pub async fn wait_invite_login(&self, device: &DeviceCode) -> Result<Option<GithubUser>> {
-        let user = self
-            .inner
-            .invite_auth
-            .wait_for_login(device, |_| {})
-            .await?;
-        if user.is_some() && self.inner.paths.invite_secrets_file().exists() {
+    /// Wait for the invitation device flow to finish. The caller decides whether to regenerate
+    /// an expired code; a user's denial is reported separately.
+    pub async fn wait_invite_login(&self, device: &DeviceCode) -> Result<LoginWait> {
+        let outcome = self.inner.invite_auth.wait_for_login(device).await?;
+        if let LoginWait::Authorized { user, .. } = &outcome {
+            // Signing out (or switching accounts) while the code is pending must not resurrect the
+            // invitation token after the flow completes.
+            let current = self.user().await;
+            if current
+                .as_ref()
+                .is_none_or(|app| !app.login.eq_ignore_ascii_case(&user.login))
+            {
+                let _ = self.inner.invite_auth.logout().await;
+                return Ok(LoginWait::Denied);
+            }
+        }
+        if matches!(outcome, LoginWait::Authorized { .. })
+            && self.inner.paths.invite_secrets_file().exists()
+        {
             self.emit(CoreEvent::Error {
                 world: None,
                 error: Error::config(
@@ -494,7 +522,7 @@ impl Core {
                 )),
             });
         }
-        Ok(user)
+        Ok(outcome)
     }
 
     pub async fn logout_invite_auth(&self) -> Result<()> {

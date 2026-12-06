@@ -45,6 +45,18 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// Terminal outcome of a device-flow wait. Denied and Expired are distinct so callers can
+/// regenerate an expired code without retrying a user's explicit denial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginWait {
+    Authorized {
+        user: GithubUser,
+        used_fallback_store: bool,
+    },
+    Denied,
+    Expired,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginPoll {
     Pending,
@@ -518,25 +530,25 @@ impl AuthManager {
     }
 
     /// Poll until the device code is authorized, denied, or expires.
-    pub async fn wait_for_login<F>(
-        &self,
-        device: &DeviceCode,
-        mut on_poll: F,
-    ) -> Result<Option<GithubUser>>
-    where
-        F: FnMut(&LoginPoll) + Send,
-    {
+    pub async fn wait_for_login(&self, device: &DeviceCode) -> Result<LoginWait> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(device.expires_in);
         let mut interval = Duration::from_secs(device.interval.max(5));
         loop {
             if tokio::time::Instant::now() >= deadline {
-                return Ok(None);
+                return Ok(LoginWait::Expired);
             }
-            let result = self.poll_once(device).await?;
-            on_poll(&result);
-            match result {
-                LoginPoll::Authorized { user, .. } => return Ok(Some(user)),
-                LoginPoll::Denied | LoginPoll::Expired => return Ok(None),
+            match self.poll_once(device).await? {
+                LoginPoll::Authorized {
+                    user,
+                    used_fallback_store,
+                } => {
+                    return Ok(LoginWait::Authorized {
+                        user,
+                        used_fallback_store,
+                    });
+                }
+                LoginPoll::Denied => return Ok(LoginWait::Denied),
+                LoginPoll::Expired => return Ok(LoginWait::Expired),
                 LoginPoll::SlowDown => interval += Duration::from_secs(5),
                 LoginPoll::Pending => {}
             }

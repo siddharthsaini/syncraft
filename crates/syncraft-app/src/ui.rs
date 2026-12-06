@@ -23,6 +23,18 @@ fn member_count(world: &WorldState) -> usize {
     world.config.members.len()
 }
 
+/// Live countdown for a device code; repainted once a second by the login clocks.
+fn code_countdown(expires_at: Option<std::time::Instant>) -> Option<String> {
+    let at = expires_at?;
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        Some("Code expired — generating a new one…".to_string())
+    } else {
+        let secs = left.as_secs();
+        Some(format!("Code expires in {:02}:{:02}", secs / 60, secs % 60))
+    }
+}
+
 fn logo(size: f32) -> impl IntoElement {
     img(LOGO_MAIN)
         .w(px(size))
@@ -411,6 +423,7 @@ impl SyncraftApp {
             .map(|d| (d.user_code.clone(), d.verification_uri.clone()));
         let waiting = self.login.waiting;
         let starting = self.login.starting;
+        let countdown = code_countdown(self.login.expires_at);
         let mut card = g::dialog_plate(radius::MODAL)
             .flex()
             .flex_col()
@@ -495,7 +508,10 @@ impl SyncraftApp {
                                         .line_height(px(38.))
                                         .text_color(g::white(ink::FULL))
                                         .child(user_code),
-                                ),
+                                )
+                                .children(countdown.map(|text| {
+                                    g::text(12., FontWeight::NORMAL, ink::DIM).child(text)
+                                })),
                         )
                         .child(g::quiet("copy-code", "Copy code", 36.).on_click(
                             cx.listener({
@@ -2210,7 +2226,10 @@ impl SyncraftApp {
                                         cx.listener(|this, _, _, _| this.open_invite_auth_url()),
                                     ),
                             ),
-                    ),
+                    )
+                    .children(code_countdown(self.invite_auth.expires_at).map(|text| {
+                        g::text(12., FontWeight::NORMAL, ink::DIM).child(text)
+                    })),
             );
         }
         if connected.is_some() && current {
@@ -2292,6 +2311,7 @@ impl SyncraftApp {
         let incoming: Vec<_> = self
             .incoming
             .iter()
+            .filter(|invite| self.incoming_is_for_current_user(invite))
             .filter(|invite| {
                 !requests
                     .iter()

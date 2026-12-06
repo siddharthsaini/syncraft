@@ -2,11 +2,13 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use gpui::{AppContext, Bounds, ClipboardItem, Context, Entity, Pixels, Point};
 use syncraft_core::config::{Accent, DEFAULT_SERVER_PORT, DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
+use syncraft_core::github::auth::LoginWait;
 use syncraft_core::models::{
     IncomingInvite, LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot,
     ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
@@ -18,6 +20,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::input::TextInput;
 use crate::ports::PortOwner;
 use crate::theme::Theme;
+
+/// How many times an expired code is regenerated before asking the user to retry.
+const MAX_CODE_REGENERATIONS: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -51,6 +56,9 @@ pub struct LoginUi {
     pub starting: bool,
     pub device_code: Option<syncraft_core::github::auth::DeviceCode>,
     pub waiting: bool,
+    pub expires_at: Option<Instant>,
+    pub generation: u64,
+    pub attempts: u32,
 }
 
 /// State for the second, invitation-only (`repo:invite`) device flow.
@@ -61,6 +69,9 @@ pub struct InviteAuthUi {
     pub starting: bool,
     pub device_code: Option<syncraft_core::github::auth::DeviceCode>,
     pub waiting: bool,
+    pub expires_at: Option<Instant>,
+    pub generation: u64,
+    pub attempts: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -111,10 +122,23 @@ pub enum Msg {
     LinkReviewExpired {
         generation: u64,
     },
-    InviteAuthStarted(Result<syncraft_core::github::auth::DeviceCode>),
-    InviteAuthDone(Result<Option<syncraft_core::github::auth::GithubUser>>),
+    InviteAuthStarted {
+        generation: u64,
+        result: Result<syncraft_core::github::auth::DeviceCode>,
+    },
+    InviteAuthDone {
+        generation: u64,
+        result: Result<LoginWait>,
+    },
     InviteAuthCleared(Result<()>),
-    Login(Result<syncraft_core::github::auth::DeviceCode>),
+    LoginStarted {
+        generation: u64,
+        result: Result<syncraft_core::github::auth::DeviceCode>,
+    },
+    LoginDone {
+        generation: u64,
+        result: Result<LoginWait>,
+    },
     Loaded {
         generation: u64,
         result: Result<LoadedWorld>,
@@ -498,12 +522,23 @@ impl SyncraftApp {
         repos.extend(
             self.incoming
                 .iter()
+                .filter(|invite| self.incoming_is_for_current_user(invite))
                 .map(|invite| invite.repo_full_name.as_str()),
         );
         for world in &self.worlds {
             repos.remove(world.record.repo_full_name.as_str());
         }
         repos.len()
+    }
+
+    /// Incoming link requests are advisory and stored locally; only show the ones addressed to the
+    /// signed-in GitHub account so switching accounts cannot leak the previous account's requests.
+    pub fn incoming_is_for_current_user(&self, invite: &IncomingInvite) -> bool {
+        invite.invitee.is_empty()
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| invite.invitee.eq_ignore_ascii_case(&user.login))
     }
 
     /// True when the invitation token belongs to the currently signed-in account.
@@ -519,12 +554,46 @@ impl SyncraftApp {
             return;
         }
         self.clear_error();
+        self.invite_auth.attempts = 0;
+        self.begin_invite_auth();
+    }
+
+    fn begin_invite_auth(&mut self) {
+        self.clear_error();
         self.invite_auth.starting = true;
+        self.invite_auth.waiting = false;
+        self.invite_auth.device_code = None;
+        self.invite_auth.expires_at = None;
+        self.invite_auth.generation = self.invite_auth.generation.wrapping_add(1);
+        let generation = self.invite_auth.generation;
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::InviteAuthStarted(core.start_invite_login().await));
+            let result = core.start_invite_login().await;
+            let _ = tx.send(Msg::InviteAuthStarted { generation, result });
         });
+    }
+
+    fn spawn_invite_clock(&self, cx: &mut Context<Self>, generation: u64) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.invite_auth.waiting && this.invite_auth.generation == generation {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_invite_auth_url(&mut self) {
@@ -649,6 +718,9 @@ impl SyncraftApp {
     }
 
     pub fn start_login(&mut self) {
+        if self.login.starting || self.login.waiting {
+            return;
+        }
         if !self
             .health
             .as_ref()
@@ -658,14 +730,48 @@ impl SyncraftApp {
             self.set_error(Error::github_not_configured());
             return;
         }
+        self.login.attempts = 0;
+        self.error = None;
+        self.begin_login();
+    }
+
+    fn begin_login(&mut self) {
         self.begin_action("Starting GitHub sign-in…");
         self.login.starting = true;
-        self.error = None;
+        self.login.waiting = false;
+        self.login.device_code = None;
+        self.login.expires_at = None;
+        self.login.generation = self.login.generation.wrapping_add(1);
+        let generation = self.login.generation;
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::Login(core.login().await));
+            let result = core.start_login().await;
+            let _ = tx.send(Msg::LoginStarted { generation, result });
         });
+    }
+
+    /// Repaint once a second while a device code is on screen, so the countdown stays live.
+    fn spawn_login_clock(&self, cx: &mut Context<Self>, generation: u64) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.login.waiting && this.login.generation == generation {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn logout(&mut self) {
@@ -1356,52 +1462,83 @@ impl SyncraftApp {
                     );
                 }
             }
-            Msg::InviteAuthStarted(Ok(code)) => {
-                self.invite_auth.starting = false;
-                self.invite_auth.waiting = true;
-                cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
-                let url = code.verification_uri.clone();
-                self.invite_auth.device_code = Some(code.clone());
-                if let Err(err) = open::that(&url) {
-                    self.set_error(Error::storage(format!(
-                        "Could not open your browser: {err}"
-                    )));
-                } else {
-                    self.set_notice("GitHub was opened. The invitation code is on your clipboard.");
-                }
-                let core = self.core.clone();
-                let tx = self.tx.clone();
-                self.rt.spawn(async move {
-                    let _ = tx.send(Msg::InviteAuthDone(core.wait_invite_login(&code).await));
-                });
-            }
-            Msg::InviteAuthStarted(Err(err)) => {
-                self.invite_auth.starting = false;
-                self.set_error(err);
-            }
-            Msg::InviteAuthDone(result) => {
-                self.invite_auth.waiting = false;
-                self.invite_auth.device_code = None;
-                match result {
-                    Ok(Some(user)) => {
-                        self.invite_auth.connected = Some(user.clone());
-                        self.set_notice(format!(
-                            "Private invite sync is on for @{}.",
-                            user.login
-                        ));
-                        self.refresh_invites();
-                        self.refresh_health();
+            Msg::InviteAuthStarted { generation, result } => {
+                if generation == self.invite_auth.generation {
+                    match result {
+                        Ok(code) => {
+                            self.invite_auth.starting = false;
+                            self.invite_auth.waiting = true;
+                            self.invite_auth.expires_at =
+                                Some(Instant::now() + Duration::from_secs(code.expires_in));
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                code.user_code.clone(),
+                            ));
+                            let url = code.verification_uri.clone();
+                            self.invite_auth.device_code = Some(code.clone());
+                            if let Err(err) = open::that(&url) {
+                                self.set_error(Error::storage(format!(
+                                    "Could not open your browser: {err}"
+                                )));
+                            } else {
+                                self.set_notice(
+                                    "GitHub was opened. The invitation code is on your clipboard.",
+                                );
+                            }
+                            let core = self.core.clone();
+                            let tx = self.tx.clone();
+                            let wait_code = code.clone();
+                            self.rt.spawn(async move {
+                                let result = core.wait_invite_login(&wait_code).await;
+                                let _ = tx.send(Msg::InviteAuthDone { generation, result });
+                            });
+                            self.spawn_invite_clock(cx, generation);
+                        }
+                        Err(err) => {
+                            self.invite_auth.starting = false;
+                            self.set_error(err);
+                        }
                     }
-                    Ok(None) => self.set_error(Error::auth(
-                        "GitHub authorization expired or was cancelled. Try enabling private invites again.",
-                    )),
-                    Err(err) => self.set_error(err),
+                }
+            }
+            Msg::InviteAuthDone { generation, result } => {
+                if generation == self.invite_auth.generation {
+                    self.invite_auth.waiting = false;
+                    self.invite_auth.device_code = None;
+                    self.invite_auth.expires_at = None;
+                    match result {
+                        Ok(LoginWait::Authorized { user, .. }) => {
+                            self.invite_auth.connected = Some(user.clone());
+                            self.invite_auth.attempts = 0;
+                            self.set_notice(format!(
+                                "Private invite sync is on for @{}.",
+                                user.login
+                            ));
+                            self.refresh_invites();
+                            self.refresh_health();
+                        }
+                        Ok(LoginWait::Denied) => self
+                            .set_error(Error::auth("Private invite authorization was cancelled.")),
+                        Ok(LoginWait::Expired) => {
+                            if self.invite_auth.attempts < MAX_CODE_REGENERATIONS {
+                                self.invite_auth.attempts += 1;
+                                self.set_notice("Invitation code expired — generating a new one…");
+                                self.begin_invite_auth();
+                            } else {
+                                self.invite_auth.attempts = 0;
+                                self.set_error(Error::auth(
+                                    "The invitation code kept expiring. Turn on private invites again.",
+                                ));
+                            }
+                        }
+                        Err(err) => self.set_error(err),
+                    }
                 }
             }
             Msg::InviteAuthCleared(result) => {
                 self.invite_auth.device_code = None;
                 self.invite_auth.waiting = false;
                 self.invite_auth.starting = false;
+                self.invite_auth.expires_at = None;
                 match result {
                     Ok(()) => {
                         self.invite_auth.connected = None;
@@ -1412,25 +1549,79 @@ impl SyncraftApp {
                     Err(err) => self.set_error(err),
                 }
             }
-            Msg::Login(Ok(code)) => {
-                self.login.starting = false;
-                self.login.waiting = true;
-                let url = code.verification_uri.clone();
-                let user_code = code.user_code.clone();
-                self.login.device_code = Some(code);
-                cx.write_to_clipboard(ClipboardItem::new_string(user_code));
-                if let Err(err) = open::that(&url) {
-                    self.set_error(
-                        Error::storage(format!("Could not open your browser: {err}"))
-                            .with_action("Use the Open GitHub button and enter the code."),
-                    );
-                } else {
-                    self.set_notice("GitHub was opened. The sign-in code is on your clipboard.");
+            Msg::LoginStarted { generation, result } => {
+                if generation == self.login.generation {
+                    match result {
+                        Ok(code) => {
+                            self.login.starting = false;
+                            self.login.waiting = true;
+                            self.login.expires_at =
+                                Some(Instant::now() + Duration::from_secs(code.expires_in));
+                            let url = code.verification_uri.clone();
+                            let user_code = code.user_code.clone();
+                            self.login.device_code = Some(code.clone());
+                            cx.write_to_clipboard(ClipboardItem::new_string(user_code));
+                            if let Err(err) = open::that(&url) {
+                                self.set_error(
+                                    Error::storage(format!("Could not open your browser: {err}"))
+                                        .with_action(
+                                            "Use the Open GitHub button and enter the code.",
+                                        ),
+                                );
+                            } else {
+                                self.set_notice(
+                                    "GitHub was opened. The sign-in code is on your clipboard.",
+                                );
+                            }
+                            let core = self.core.clone();
+                            let tx = self.tx.clone();
+                            let wait_code = code.clone();
+                            self.rt.spawn(async move {
+                                let result = core.wait_login(&wait_code).await;
+                                let _ = tx.send(Msg::LoginDone { generation, result });
+                            });
+                            self.spawn_login_clock(cx, generation);
+                        }
+                        Err(err) => {
+                            self.login.starting = false;
+                            self.set_error(err);
+                        }
+                    }
                 }
             }
-            Msg::Login(Err(err)) => {
-                self.login.starting = false;
-                self.set_error(err);
+            Msg::LoginDone { generation, result } => {
+                if generation == self.login.generation {
+                    self.login.waiting = false;
+                    self.login.expires_at = None;
+                    match result {
+                        Ok(LoginWait::Authorized { user, .. }) => {
+                            self.login.device_code = None;
+                            self.login.attempts = 0;
+                            self.apply_event(CoreEvent::LoggedIn { login: user }, cx);
+                        }
+                        Ok(LoginWait::Denied) => {
+                            self.login.device_code = None;
+                            self.set_error(Error::auth("GitHub sign-in was cancelled. Try again."));
+                        }
+                        Ok(LoginWait::Expired) => {
+                            self.login.device_code = None;
+                            if self.login.attempts < MAX_CODE_REGENERATIONS {
+                                self.login.attempts += 1;
+                                self.set_notice("Sign-in code expired — generating a new one…");
+                                self.begin_login();
+                            } else {
+                                self.login.attempts = 0;
+                                self.set_error(Error::auth(
+                                    "The sign-in code kept expiring. Press Continue with GitHub to try again.",
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.login.device_code = None;
+                            self.set_error(err);
+                        }
+                    }
+                }
             }
             Msg::Loaded { generation, result } => {
                 if generation != self.load_generation {
@@ -1811,7 +2002,7 @@ impl SyncraftApp {
                 self.screen = Screen::Home;
                 self.login = LoginUi::default();
                 self.set_notice("Signed in to GitHub.");
-                self.refresh_worlds();
+                self.refresh_remote_worlds();
                 self.refresh_invites();
                 self.refresh_health();
             }
@@ -1824,6 +2015,12 @@ impl SyncraftApp {
                 self.worlds.clear();
                 self.world = None;
                 self.selected = None;
+                self.login = LoginUi::default();
+                self.invite_auth = InviteAuthUi::default();
+                self.invitations.clear();
+                self.browser_url = None;
+                self.browser_invite = None;
+                self.link_review = None;
             }
             CoreEvent::BridgeState {
                 address, detail, ..
