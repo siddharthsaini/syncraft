@@ -2,6 +2,7 @@
   <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" alt="Syncraft logo" />
 </p>
 <h1 align="center">Syncraft</h1>
+
 **Serve Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
 
 Syncraft is a cross-platform Rust desktop app (GPUI Fast UI) that creates a private GitHub repository per
