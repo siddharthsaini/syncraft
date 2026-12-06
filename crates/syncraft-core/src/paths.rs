@@ -102,6 +102,22 @@ impl DataPaths {
         self.root.join("cloud.lock")
     }
 
+    /// Key for the always-on invite endpoint, kept separate from the hosting identity so the two
+    /// iroh endpoints can coexist without fighting over the same node id.
+    pub fn invite_key_file(&self) -> PathBuf {
+        self.root.join("invite.key")
+    }
+
+    /// Outstanding invite tickets this device issued. Host-only; never synced.
+    pub fn outgoing_invites_file(&self) -> PathBuf {
+        self.root.join("outgoing_invites.json")
+    }
+
+    /// Invite requests this device fetched from a friend's link. Never synced.
+    pub fn incoming_invites_file(&self) -> PathBuf {
+        self.root.join("incoming_invites.json")
+    }
+
     /// Create all directories needed by a fresh install.
     pub fn ensure(&self) -> Result<()> {
         for dir in [

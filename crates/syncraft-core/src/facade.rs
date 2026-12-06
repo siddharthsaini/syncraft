@@ -20,14 +20,15 @@ use crate::members::{
     GithubRemoteWorld, add_member, read_join_state, remove_member, update_my_member,
 };
 use crate::models::{
-    JoinState, LockFile, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
-    ServerStatus, SyncStatus, VersionEntry, WorldConfig, WorldIndex, WorldRecord, WorldState,
-    repo_name_for, repo_name_is_syncraft, validate_github,
+    IncomingInvite, JoinState, LockFile, NewWorldSettings, PendingInvite, PerformanceSnapshot,
+    ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig, WorldIndex, WorldRecord,
+    WorldState, repo_name_for, repo_name_is_syncraft, validate_github,
 };
 use crate::mojang::MojangClient;
 use crate::net::client::ClientBridge;
 use crate::net::host::HostBridge;
 use crate::net::identity::DeviceIdentity;
+use crate::net::invite::{self, InviteHost};
 use crate::paths::DataPaths;
 use crate::server::eula;
 use crate::server::supervisor::{LineSink, ServerSpec, ServerSupervisor};
@@ -116,6 +117,8 @@ struct CoreInner {
     git_version: RwLock<Option<String>>,
     git_error: RwLock<Option<String>>,
     iroh_error: RwLock<Option<String>>,
+    invite_host: Mutex<Option<Arc<InviteHost>>>,
+    incoming_invites: RwLock<Vec<IncomingInvite>>,
 }
 
 struct HostSession {
@@ -181,8 +184,17 @@ impl Core {
                 git_version: RwLock::new(None),
                 git_error: RwLock::new(None),
                 iroh_error: RwLock::new(None),
+                invite_host: Mutex::new(None),
+                incoming_invites: RwLock::new(read_incoming_invites(&paths)),
             }),
         };
+        // An outstanding link must keep working after a restart, so bind the invite endpoint only
+        // when this device has unexpired tickets to serve.
+        if !read_outgoing_tickets(&paths).is_empty()
+            && let Err(err) = core.ensure_invite_host().await
+        {
+            tracing::warn!(error = %err, "could not start the invite endpoint");
+        }
         match system_git_available() {
             Ok(version) => *core.inner.git_version.write().await = Some(version),
             Err(err) => {
@@ -391,6 +403,48 @@ impl Core {
         }
     }
 
+    /// Requests this device fetched from a friend's invite link, oldest first.
+    pub async fn incoming_invites(&self) -> Vec<IncomingInvite> {
+        self.inner.incoming_invites.read().await.clone()
+    }
+
+    /// Resolve a pasted `syncraft:invite/...` link by asking the host over iroh. The result is only
+    /// a notification; nothing is joined until the friend accepts on GitHub and `import_repo`
+    /// verifies `syncraft.toml`.
+    pub async fn fetch_incoming_invite(&self, link: &str) -> Result<IncomingInvite> {
+        let invite = invite::fetch_invite(link).await?;
+        let repo = invite.repo_full_name.rsplit('/').next().unwrap_or_default();
+        if !repo_name_is_syncraft(repo) {
+            return Err(Error::github(
+                "Syncraft only accepts invitations to repositories named syncraft-*.",
+            ));
+        }
+        let mut pending = self.inner.incoming_invites.write().await;
+        pending.retain(|existing| existing.repo_full_name != invite.repo_full_name);
+        pending.push(invite.clone());
+        write_incoming_invites(&self.inner.paths, &pending)?;
+        Ok(invite)
+    }
+
+    pub async fn dismiss_incoming_invite(&self, repo_full_name: &str) {
+        let mut pending = self.inner.incoming_invites.write().await;
+        pending.retain(|invite| invite.repo_full_name != repo_full_name);
+        if let Err(err) = write_incoming_invites(&self.inner.paths, &pending) {
+            tracing::warn!(error = %err, "could not persist incoming invites");
+        }
+    }
+
+    /// Cheap single-shot check used while waiting for the friend to accept on GitHub.
+    pub async fn probe_invite_repo(&self, full_name: &str) -> Result<bool> {
+        let api = self.api().await?;
+        match api.verify_syncraft_repo(full_name).await {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(err) if matches!(err.status, Some(401 | 403 | 404)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Use after the browser fallback has been accepted.
     pub async fn import_repo(&self, full_name: &str) -> Result<WorldRecord> {
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
@@ -460,6 +514,7 @@ impl Core {
         };
         self.index_upsert(record.clone()).await?;
         self.emit(CoreEvent::WorldsChanged);
+        self.dismiss_incoming_invite(full_name).await;
         Ok(record)
     }
 
@@ -947,6 +1002,23 @@ impl Core {
         }
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let record = self.record(world).await?;
+        let prefs = self.inner.config.read().await.prefs(world);
+        if port_occupied(prefs.server_port).await {
+            let port = prefs.server_port;
+            let action = if port == config::DEFAULT_SERVER_PORT {
+                format!(
+                    "Free port {port} from Settings → Server port (or stop the Syncraft bridge or another hosted world), then start hosting again."
+                )
+            } else {
+                format!(
+                    "Free port {port} on this device, or choose another port in this world's Settings, then start hosting again."
+                )
+            };
+            return Err(Error::conflict(format!(
+                "Port {port} is already in use, so the Minecraft server cannot start."
+            ))
+            .with_action(action));
+        }
         let artifacts = self
             .ensure_runtime(&record.minecraft_version, Some(world))
             .await?;
@@ -957,7 +1029,6 @@ impl Core {
             )
             .with_action(eula::EULA_URL));
         }
-        let prefs = self.inner.config.read().await.prefs(world);
         let identity_id = self.identity_id_optional().await.unwrap_or_default();
         let device_name = self.inner.config.read().await.device_name.clone();
         let lock = LockFile::new(&user.login, device_name, identity_id);
@@ -1271,15 +1342,31 @@ impl Core {
         let invitation = api.add_collaborator(owner, repo, github).await?;
         let remote = self.remote_world().await?;
         match add_member(&remote, &record.repo_full_name, github).await {
-            Ok(_) => Ok(crate::models::InviteResult {
-                repo_full_name: record.repo_full_name.clone(),
-                github: github.to_string(),
-                collaborator_status: if invitation.is_some() {
-                    "Invitation sent".into()
+            Ok(_) => {
+                // A fresh GitHub invitation is the only case that needs a link. "Already had
+                // access" means there is nothing to accept, so the friend needs no ticket.
+                let invite_link = if invitation.is_some() {
+                    match self.create_invite_link(&record, &user.login, github).await {
+                        Ok(link) => Some(link),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "could not create an invite link");
+                            None
+                        }
+                    }
                 } else {
-                    "Already had access".into()
-                },
-            }),
+                    None
+                };
+                Ok(crate::models::InviteResult {
+                    repo_full_name: record.repo_full_name.clone(),
+                    github: github.to_string(),
+                    collaborator_status: if invitation.is_some() {
+                        "Invitation sent".into()
+                    } else {
+                        "Already had access".into()
+                    },
+                    invite_link,
+                })
+            }
             Err(err) => {
                 if invitation.is_some() {
                     let _ = api.remove_collaborator(owner, repo, github).await;
@@ -1306,6 +1393,7 @@ impl Core {
             Err(err) => return Err(err),
         }
         remove_member(&self.remote_world().await?, &record.repo_full_name, github).await?;
+        self.revoke_invite_links(&record.repo_full_name).await;
         self.emit(CoreEvent::WorldsChanged);
         Ok(())
     }
@@ -1541,6 +1629,62 @@ impl Core {
             api = api.with_base(base);
         }
         Ok(api)
+    }
+
+    /// Start (or reuse) the always-on invite endpoint. It uses its own key so it can coexist with
+    /// the hosting endpoint, which shares the device identity.
+    async fn ensure_invite_host(&self) -> Result<Arc<InviteHost>> {
+        let mut guard = self.inner.invite_host.lock().await;
+        if let Some(host) = guard.as_ref() {
+            return Ok(host.clone());
+        }
+        let identity = DeviceIdentity::load_or_create(&self.inner.paths.invite_key_file())?;
+        let tickets = read_outgoing_tickets(&self.inner.paths);
+        let host = Arc::new(InviteHost::start(&identity, tickets).await?);
+        *guard = Some(host.clone());
+        Ok(host)
+    }
+
+    /// Register one ticket and return the shareable link. The token is a capability: anyone with
+    /// it can read this repo's name and world name, but GitHub still gates access.
+    async fn create_invite_link(
+        &self,
+        record: &WorldRecord,
+        inviter: &str,
+        invitee: &str,
+    ) -> Result<String> {
+        let host = self.ensure_invite_host().await?;
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let (owner, repo) = record
+            .repo_full_name
+            .split_once('/')
+            .unwrap_or((&record.owner, &record.repo_name));
+        let invite = IncomingInvite {
+            repo_full_name: record.repo_full_name.clone(),
+            world_name: record.name.clone(),
+            invitee: invitee.to_string(),
+            inviter: inviter.to_string(),
+            html_url: crate::github::invites::invitations_url(owner, repo),
+            received_at: Some(Utc::now()),
+        };
+        host.add(token.clone(), invite).await;
+        let tickets = host.snapshot().await;
+        if let Err(err) = write_outgoing_tickets(&self.inner.paths, &tickets) {
+            tracing::warn!(error = %err, "could not persist the invite ticket");
+        }
+        Ok(invite::invite_link(&host.endpoint_id(), &token))
+    }
+
+    async fn revoke_invite_links(&self, repo_full_name: &str) {
+        let host = self.inner.invite_host.lock().await.as_ref().cloned();
+        let Some(host) = host else {
+            return;
+        };
+        host.remove_repo(repo_full_name).await;
+        let tickets = host.snapshot().await;
+        if let Err(err) = write_outgoing_tickets(&self.inner.paths, &tickets) {
+            tracing::warn!(error = %err, "could not persist outgoing invites");
+        }
     }
 
     async fn remote_world(&self) -> Result<GithubRemoteWorld> {
@@ -2007,6 +2151,64 @@ fn split_full_name(record: &WorldRecord) -> Result<(&str, &str)> {
     record.repo_full_name.split_once('/').ok_or_else(|| {
         Error::invalid("The world's GitHub repository name is malformed. Re-add the world.")
     })
+}
+
+fn read_outgoing_tickets(paths: &DataPaths) -> HashMap<String, IncomingInvite> {
+    let Ok(bytes) = std::fs::read(paths.outgoing_invites_file()) else {
+        return HashMap::new();
+    };
+    let Ok(mut tickets) = serde_json::from_slice::<HashMap<String, IncomingInvite>>(&bytes) else {
+        tracing::warn!("outgoing invite tickets were unreadable; ignoring them");
+        return HashMap::new();
+    };
+    let now = Utc::now();
+    tickets.retain(|_, invite| {
+        let syncraft = invite
+            .repo_full_name
+            .rsplit('/')
+            .next()
+            .is_some_and(repo_name_is_syncraft);
+        syncraft
+            && invite
+                .received_at
+                .is_none_or(|issued| now - issued <= chrono::Duration::days(7))
+    });
+    tickets
+}
+
+fn write_outgoing_tickets(
+    paths: &DataPaths,
+    tickets: &HashMap<String, IncomingInvite>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(tickets)?;
+    crate::fsutil::write_private(&paths.outgoing_invites_file(), &bytes)
+}
+
+fn read_incoming_invites(paths: &DataPaths) -> Vec<IncomingInvite> {
+    let Ok(bytes) = std::fs::read(paths.incoming_invites_file()) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<Vec<IncomingInvite>>(&bytes) {
+        Ok(mut invites) => {
+            invites.retain(|invite| {
+                invite
+                    .repo_full_name
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(repo_name_is_syncraft)
+            });
+            invites
+        }
+        Err(_) => {
+            tracing::warn!("incoming invite requests were unreadable; ignoring them");
+            Vec::new()
+        }
+    }
+}
+
+fn write_incoming_invites(paths: &DataPaths, invites: &[IncomingInvite]) -> Result<()> {
+    let bytes = serde_json::to_vec(invites)?;
+    crate::fsutil::write_private(&paths.incoming_invites_file(), &bytes)
 }
 
 #[allow(dead_code)]
@@ -2493,4 +2695,19 @@ mod tests {
 
         assert!(core.world_performance("does-not-exist").await.is_err());
     }
+}
+
+/// Whether anything accepts a loopback connection on `port`, on either address family.
+async fn port_occupied(port: u16) -> bool {
+    for host in ["127.0.0.1", "::1"] {
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
 }

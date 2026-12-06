@@ -27,10 +27,12 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
   fill is. Turning the switch off returns to the plain flat page and the design's tint-only
   plates. The look is stored per device as `frosted_glass` and `frost` in `config.toml`; older
   configs pick up the frosted default once.
-- Settings has a **Server port** card. It lists the process listening on 25565, explains that
-  freeing the port terminates it, and requires a second **Confirm free port** click. It never
-  offers to kill Syncraft itself, and is disabled while Syncraft is hosting or when the listener
-  is Syncraft's own process.
+- Settings has a **Server port** card. It lists the process listening on 25565; the amber warning
+  (freeing the port terminates it) appears in the info tooltip left of **Check again**, and the
+  action requires a second **Confirm free port** click. It never offers to kill Syncraft itself,
+  and is disabled while Syncraft is hosting or when the listener is Syncraft's own process.
+  Starting a world while its port is occupied fails with the port named and points back to this
+  card.
 - Plates have round corners: panels 20 px, dialogs 28, menus 16, the big action and the tab strip
   14, rows and fields 12, controls 10. The plain look has no borders; the frosted look adds its
   1 px edge.

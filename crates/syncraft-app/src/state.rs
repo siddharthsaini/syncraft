@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,8 +8,8 @@ use gpui::{AppContext, Bounds, ClipboardItem, Context, Entity, Pixels, Point};
 use syncraft_core::config::{Accent, DEFAULT_SERVER_PORT, DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{
-    LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
-    ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
+    IncomingInvite, LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot,
+    ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
 };
 use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, Result};
 use tokio::runtime::Runtime;
@@ -91,6 +91,16 @@ pub enum Msg {
     Config(DeviceConfig),
     Worlds(Vec<WorldCard>),
     Invites(Result<Vec<PendingInvite>>),
+    IncomingList(Vec<IncomingInvite>),
+    LinkFetched(Result<IncomingInvite>),
+    LinkAccepted {
+        generation: Option<u64>,
+        repo_full_name: String,
+        result: Result<WorldRecord>,
+    },
+    LinkReviewExpired {
+        generation: u64,
+    },
     Login(Result<syncraft_core::github::auth::DeviceCode>),
     Loaded {
         generation: u64,
@@ -121,6 +131,7 @@ pub enum Msg {
     Performance(Result<PerformanceSnapshot>),
     Ports(std::result::Result<Vec<PortOwner>, String>),
     PortFreed(std::result::Result<Vec<PortOwner>, String>),
+    Logout(Result<()>),
 }
 
 pub struct SyncraftApp {
@@ -141,6 +152,14 @@ pub struct SyncraftApp {
     pub bridge_error: Option<String>,
     pub server_props: BTreeMap<String, String>,
     pub invitations: Vec<PendingInvite>,
+    /// Requests fetched from a friend's `syncraft:invite` link. Advisory only; GitHub acceptance
+    /// still gates access.
+    pub incoming: Vec<IncomingInvite>,
+    pub link_input: Entity<TextInput>,
+    pub last_invite_link: Option<(String, String)>,
+    /// Generation and repo of the request currently being polled after "Review on GitHub".
+    pub link_review: Option<(u64, String)>,
+    link_generation: u64,
     pub versions: Vec<syncraft_core::models::VersionEntry>,
     pub versions_loading: bool,
     pub include_snapshots: bool,
@@ -161,6 +180,7 @@ pub struct SyncraftApp {
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
     pub busy: Option<String>,
+    pub busy_hidden: bool,
     pub host_action: Option<HostAction>,
     pub theme_mode: ThemeMode,
     pub theme: Theme,
@@ -238,6 +258,11 @@ impl SyncraftApp {
             bridge_error: None,
             server_props: BTreeMap::new(),
             invitations: Vec::new(),
+            incoming: Vec::new(),
+            link_input: cx.new(|cx| TextInput::new(cx, "syncraft:invite/…", "")),
+            last_invite_link: None,
+            link_review: None,
+            link_generation: 0,
             versions: Vec::new(),
             versions_loading: false,
             include_snapshots: false,
@@ -258,6 +283,7 @@ impl SyncraftApp {
             confirm_force: false,
             confirm_remove: None,
             busy: None,
+            busy_hidden: false,
             host_action: None,
             theme_mode,
             theme,
@@ -326,6 +352,7 @@ impl SyncraftApp {
         self.refresh_worlds();
         self.refresh_remote_worlds();
         self.refresh_invites();
+        self.refresh_incoming();
         self.refresh_health();
         self.refresh_config();
     }
@@ -334,6 +361,7 @@ impl SyncraftApp {
         if self.busy.is_none() {
             let label = label.into();
             self.busy = Some(label.clone());
+            self.busy_hidden = false;
             let _ = self.tx.send(Msg::Busy(label));
         }
     }
@@ -436,6 +464,33 @@ impl SyncraftApp {
         });
     }
 
+    pub fn refresh_incoming(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::IncomingList(core.incoming_invites().await));
+        });
+    }
+
+    /// Unique worlds asking to join: GitHub invitations plus link requests, minus worlds already
+    /// added locally.
+    pub fn request_count(&self) -> usize {
+        let mut repos: BTreeSet<&str> = self
+            .invitations
+            .iter()
+            .map(|invite| invite.repo_full_name.as_str())
+            .collect();
+        repos.extend(
+            self.incoming
+                .iter()
+                .map(|invite| invite.repo_full_name.as_str()),
+        );
+        for world in &self.worlds {
+            repos.remove(world.record.repo_full_name.as_str());
+        }
+        repos.len()
+    }
+
     pub fn refresh_performance(&mut self) {
         let Some(id) = self.selected.clone() else {
             return;
@@ -487,6 +542,7 @@ impl SyncraftApp {
         self.confirm_repo_delete = false;
         self.confirm_force = false;
         self.confirm_remove = None;
+        self.last_invite_link = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let core = self.core.clone();
@@ -559,8 +615,8 @@ impl SyncraftApp {
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = core.logout().await;
-            let _ = tx.send(Msg::Worlds(Vec::new()));
+            let result = core.logout().await;
+            let _ = tx.send(Msg::Logout(result));
         });
     }
 
@@ -797,6 +853,73 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Invited(core.invite(&id, &github).await));
+        });
+    }
+
+    pub fn fetch_invite_link(&mut self, cx: &mut Context<Self>) {
+        let link = self.link_input.read(cx).value().trim().to_string();
+        if link.is_empty() {
+            self.set_error(Error::invalid(
+                "Paste the syncraft:invite link your friend sent you.",
+            ));
+            return;
+        }
+        self.clear_error();
+        self.begin_action("Fetching invite…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::LinkFetched(core.fetch_incoming_invite(&link).await));
+        });
+    }
+
+    /// Open GitHub and poll until the acceptance becomes visible, then import the world.
+    pub fn review_link(&mut self, invite: IncomingInvite) {
+        let url = if invite.html_url.is_empty() {
+            format!("https://github.com/{}/invitations", invite.repo_full_name)
+        } else {
+            invite.html_url.clone()
+        };
+        self.open_url(url);
+        self.link_generation = self.link_generation.wrapping_add(1);
+        let generation = self.link_generation;
+        self.link_review = Some((generation, invite.repo_full_name.clone()));
+        self.set_notice(
+            "Opened GitHub. Syncraft will check every 10 seconds until the invitation is accepted.",
+        );
+        let repo = invite.repo_full_name;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            for _ in 0..60 {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if let Ok(true) = core.probe_invite_repo(&repo).await {
+                    let result = core.import_repo(&repo).await;
+                    let _ = tx.send(Msg::LinkAccepted {
+                        generation: Some(generation),
+                        repo_full_name: repo,
+                        result,
+                    });
+                    return;
+                }
+            }
+            let _ = tx.send(Msg::LinkReviewExpired { generation });
+        });
+    }
+
+    /// One-shot check for the "Check acceptance" button.
+    pub fn check_link(&mut self, invite: IncomingInvite) {
+        self.begin_action("Checking GitHub…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let repo = invite.repo_full_name;
+        self.rt.spawn(async move {
+            let result = core.import_repo(&repo).await;
+            let _ = tx.send(Msg::LinkAccepted {
+                generation: None,
+                repo_full_name: repo,
+                result,
+            });
         });
     }
 
@@ -1064,6 +1187,7 @@ impl SyncraftApp {
                 | Msg::Config(_)
                 | Msg::Worlds(_)
                 | Msg::Invites(_)
+                | Msg::IncomingList(_)
                 | Msg::Versions(_)
                 | Msg::Performance(_)
                 | Msg::Ports(_)
@@ -1074,6 +1198,7 @@ impl SyncraftApp {
             Msg::Busy(label) => {
                 if self.busy.is_none() {
                     self.busy = Some(label);
+                    self.busy_hidden = false;
                 }
             }
             Msg::Health(health) => {
@@ -1101,6 +1226,55 @@ impl SyncraftApp {
                 self.set_error(err)
             }
             Msg::Invites(Err(_)) => {}
+            Msg::IncomingList(invites) => self.incoming = invites,
+            Msg::LinkFetched(Ok(invite)) => {
+                self.link_input.update(cx, |input, cx| {
+                    input.set_value("");
+                    cx.notify();
+                });
+                if !self
+                    .incoming
+                    .iter()
+                    .any(|existing| existing.repo_full_name == invite.repo_full_name)
+                {
+                    self.incoming.push(invite);
+                }
+                self.set_notice(
+                    "Invite added. Review it on GitHub, accept, and Syncraft will import the world.",
+                );
+            }
+            Msg::LinkFetched(Err(err)) => self.set_error(err),
+            Msg::LinkAccepted {
+                generation,
+                repo_full_name,
+                result,
+            } => {
+                let current = self.link_review.as_ref().map(|(id, _)| *id);
+                if generation.is_none() || generation == current {
+                    if generation.is_some() {
+                        self.link_review = None;
+                    }
+                    match result {
+                        Ok(record) => {
+                            self.incoming
+                                .retain(|invite| invite.repo_full_name != repo_full_name);
+                            self.set_notice("Invitation accepted. Opening the world…");
+                            self.refresh_worlds();
+                            self.refresh_invites();
+                            self.open_world(record.repo_name, cx);
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                }
+            }
+            Msg::LinkReviewExpired { generation } => {
+                if self.link_review.as_ref().map(|(id, _)| *id) == Some(generation) {
+                    self.link_review = None;
+                    self.set_notice(
+                        "GitHub has not granted access yet. Accept the invitation in your browser, then press Check acceptance.",
+                    );
+                }
+            }
             Msg::Login(Ok(code)) => {
                 self.login.starting = false;
                 self.login.waiting = true;
@@ -1252,10 +1426,21 @@ impl SyncraftApp {
                         i.set_value("");
                         cx.notify();
                     });
-                    self.set_notice(format!(
-                        "{}: {}. Ask them to open Requests.",
-                        invite.github, invite.collaborator_status
-                    ));
+                    self.last_invite_link = invite
+                        .invite_link
+                        .clone()
+                        .map(|link| (invite.github.clone(), link));
+                    if self.last_invite_link.is_some() {
+                        self.set_notice(format!(
+                            "{}: {}. Copy the invite link below and send it to @{}.",
+                            invite.github, invite.collaborator_status, invite.github
+                        ));
+                    } else {
+                        self.set_notice(format!(
+                            "{}: {}.",
+                            invite.github, invite.collaborator_status
+                        ));
+                    }
                 }
                 Err(err) => self.set_error(err),
             },
@@ -1275,6 +1460,8 @@ impl SyncraftApp {
                 }) => {
                     self.browser_invite = None;
                     self.browser_url = None;
+                    self.incoming
+                        .retain(|pending| pending.repo_full_name != record.repo_full_name);
                     self.set_notice("Request accepted. You can join when a friend hosts.");
                     self.refresh_worlds();
                     self.refresh_invites();
@@ -1297,6 +1484,8 @@ impl SyncraftApp {
                 Ok(record) => {
                     self.browser_invite = None;
                     self.browser_url = None;
+                    self.incoming
+                        .retain(|pending| pending.repo_full_name != record.repo_full_name);
                     self.set_notice("Request accepted. You can join when a friend hosts.");
                     self.refresh_worlds();
                     self.refresh_invites();
@@ -1377,6 +1566,24 @@ impl SyncraftApp {
                 }
             }
 
+            Msg::Logout(result) => {
+                self.busy = None;
+                self.busy_hidden = false;
+                match result {
+                    Ok(()) => {
+                        self.user = None;
+                        self.host_action = None;
+                        self.screen = Screen::Login;
+                        self.worlds.clear();
+                        self.world = None;
+                        self.selected = None;
+                        self.account_menu_open = false;
+                        self.clear_progress();
+                        self.set_notice("Signed out.");
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
             Msg::Ports(result) => {
                 self.port_checking = false;
                 self.port_checked = true;
@@ -1420,6 +1627,7 @@ impl SyncraftApp {
         }
         if clear_busy {
             self.busy = None;
+            self.busy_hidden = false;
         }
         cx.notify();
     }
@@ -1472,9 +1680,12 @@ impl SyncraftApp {
             CoreEvent::LoggedOut => {
                 self.user = None;
                 self.host_action = None;
+                self.busy = None;
+                self.busy_hidden = false;
                 self.screen = Screen::Login;
                 self.worlds.clear();
                 self.world = None;
+                self.selected = None;
             }
             CoreEvent::BridgeState {
                 address, detail, ..
@@ -1615,6 +1826,18 @@ impl SyncraftApp {
                 html_url: "https://github.com/bob/syncraft-bobs-world/invitations".into(),
                 created_at: Some((now - ChronoDuration::hours(2)).to_rfc3339()),
             }],
+            incoming: vec![IncomingInvite {
+                repo_full_name: "charlie/syncraft-weekend-realm".into(),
+                world_name: "Weekend Realm".into(),
+                invitee: "alice".into(),
+                inviter: "charlie".into(),
+                html_url: "https://github.com/charlie/syncraft-weekend-realm/invitations".into(),
+                received_at: Some(now),
+            }],
+            link_input: cx.new(|cx| TextInput::new(cx, "syncraft:invite/…", "")),
+            last_invite_link: None,
+            link_review: None,
+            link_generation: 0,
             versions: Vec::new(),
             versions_loading: false,
             include_snapshots: false,
@@ -1641,6 +1864,7 @@ impl SyncraftApp {
             confirm_force: false,
             confirm_remove: None,
             busy: None,
+            busy_hidden: false,
             host_action: None,
             theme_mode: ThemeMode::Dark,
             theme: Theme::dark(),
@@ -1751,6 +1975,9 @@ impl SyncraftApp {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Play;
                 app.host_action = Some(HostAction::Stopping);
+            }
+            "busy-toast" => {
+                app.busy = Some("Signing out…".into());
             }
             "locked" => {
                 app.screen = Screen::World;

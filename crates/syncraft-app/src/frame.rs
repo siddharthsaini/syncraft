@@ -79,7 +79,7 @@ impl SyncraftApp {
     /// requests and the launcher's own line at its foot.
     pub fn glass_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected.clone();
-        let requests = self.invitations.len();
+        let requests = self.request_count();
         let user = self.user.as_ref().map(|u| u.login.clone());
         let add = g::icon_button("add-world", "plus-sign", 36., 16., radius::CONTROL, false)
             .on_click(cx.listener(|this, _, _, cx| this.go(Screen::NewWorld, cx)));

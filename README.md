@@ -161,10 +161,15 @@ macOS and Windows, renders a headless screen on Linux, and uploads release binar
    private `syncraft-<slug>` repo, and commits `syncraft.toml`, `.gitattributes` (`* binary`), and
    `.gitignore`.
 2. **Invite** — enter only the friend's **GitHub username**. Syncraft adds them as a push
-   collaborator and writes their member entry. The request appears in the friend's **Requests** tab
-   in Syncraft; accepting links their device's iroh id. No Minecraft username is needed. GitHub
-   occasionally requires the invitee to approve the collaborator invitation once; if its API refuses,
-   Syncraft shows that single fallback in the Requests tab rather than sending users through setup.
+   collaborator, writes their member entry, and mints a `syncraft:invite/...` link. The request
+   appears in the friend's **Requests** tab automatically when GitHub exposes the invitation; if it
+   does not, send them the link from the Members tab. They paste it under **Requests → Have an invite
+   link**, press **Review on GitHub**, accept there, and Syncraft verifies the acceptance, imports
+   the world and opens it. No Minecraft username is needed. GitHub occasionally requires the invitee
+   to approve the collaborator invitation once; the link flow covers that case without making the
+   friend guess what to do. The link is only a notification — acceptance on GitHub and the
+   `syncraft.toml` member entry remain the actual access grant, and the link works while the host
+   keeps Syncraft open (outstanding links survive a restart for 7 days).
 3. **Host** — Syncraft clones on first host, fetches, fast-forwards, refuses dirty/diverged copies,
    writes `host.lock.json`, commits and pushes it. A successful push is the lock. It reloads
    `syncraft.toml` after the fetch, starts the server, and starts the iroh listener. Member/device

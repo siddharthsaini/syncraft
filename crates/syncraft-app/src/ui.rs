@@ -4,9 +4,9 @@
 //! drawn; the page is the colour the reference paints first.
 
 use gpui::{
-    AnimationExt, AnyElement, Context, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Render, SharedString, Stateful, Window, canvas, div,
-    img, prelude::*, px,
+    AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Render, SharedString,
+    Stateful, Window, canvas, div, img, prelude::*, px,
 };
 use std::hash::{Hash, Hasher};
 
@@ -197,6 +197,23 @@ fn notice(
 fn field_width(input: impl IntoElement, width: f32) -> Div {
     div().w_full().max_w(px(width)).child(input)
 }
+/// The port card's info bubble: the destructive warning in the design's amber, or a quiet note
+/// when there is nothing to free.
+struct PortTip {
+    text: String,
+    warn: bool,
+}
+
+impl Render for PortTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        g::float(radius::CONTROL).w(px(340.)).p(px(12.)).child(
+            g::text(12.5, FontWeight::NORMAL, 0.95)
+                .line_height(px(19.))
+                .text_color(if self.warn { g::warn() } else { g::white(0.75) })
+                .child(self.text.clone()),
+        )
+    }
+}
 
 impl SyncraftApp {
     fn refresh_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -267,8 +284,23 @@ impl SyncraftApp {
                 cx,
             ));
         }
-        if !wide && let Some(busy) = self.busy.clone() {
-            cards.push(busy_card(busy));
+        if !wide
+            && !self.busy_hidden
+            && let Some(busy) = self.busy.clone()
+        {
+            let close = g::icon_button(
+                "dismiss-busy",
+                "cancel-01",
+                28.,
+                14.,
+                radius::CONTROL,
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.busy_hidden = true;
+                cx.notify();
+            }));
+            cards.push(busy_card(busy, close));
         }
         if cards.is_empty() {
             return None;
@@ -528,7 +560,7 @@ impl SyncraftApp {
 
     fn home_page(&mut self, cx: &mut Context<Self>) -> Div {
         let cards = self.worlds.clone();
-        let requests = self.invitations.len();
+        let requests = self.request_count();
         let mut page = div().flex().flex_col().w_full().gap(px(0.));
         page = page.child(
             div()
@@ -1425,6 +1457,7 @@ impl SyncraftApp {
                     .child(div().flex_1().child(self.console_input.clone()))
                     .child(
                         g::button("console-send", "Send", g::Kind::Primary)
+                            .h(px(44.))
                             .when(!hosting, |b| b.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.send_console(cx))),
                     ),
@@ -1755,7 +1788,7 @@ impl SyncraftApp {
                     .child(
                         div()
                             .flex()
-                            .items_end()
+                            .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
@@ -1764,10 +1797,46 @@ impl SyncraftApp {
                             )
                             .child(
                                 g::button("send-invite", "Send invite", g::Kind::Primary)
+                                    .h(px(44.))
                                     .on_click(cx.listener(|this, _, _, cx| this.invite(cx))),
                             ),
                     ),
             );
+            if let Some((github, link)) = self.last_invite_link.clone() {
+                let copy = link.clone();
+                page = page.child(
+                    tile()
+                        .gap(px(8.))
+                        .child(g::card_heading("Invite link"))
+                        .child(g::card_note(format!(
+                            "Send this link to @{github} along with the GitHub invitation. In their app: Requests → paste → Review on GitHub. It works while this app stays open."
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        g::text(12., FontWeight::NORMAL, ink::NOTE)
+                                            .font_family(g::MONO)
+                                            .truncate()
+                                            .child(link),
+                                    ),
+                                )
+                                .child(
+                                    g::button("copy-invite-link", "Copy link", g::Kind::Secondary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy.clone(),
+                                            ));
+                                            this.set_notice("Invite link copied.");
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
         }
         page
     }
@@ -2093,6 +2162,22 @@ impl SyncraftApp {
 
     fn requests_page(&mut self, cx: &mut Context<Self>) -> Div {
         let requests = self.invitations.clone();
+        let worlds = self.worlds.clone();
+        let incoming: Vec<_> = self
+            .incoming
+            .iter()
+            .filter(|invite| {
+                !requests
+                    .iter()
+                    .any(|request| request.repo_full_name == invite.repo_full_name)
+            })
+            .filter(|invite| {
+                !worlds
+                    .iter()
+                    .any(|world| world.record.repo_full_name == invite.repo_full_name)
+            })
+            .cloned()
+            .collect();
         let mut page = div().flex().flex_col().w_full().gap(px(0.)).child(
             div()
                 .flex()
@@ -2101,7 +2186,7 @@ impl SyncraftApp {
                 .gap(px(16.))
                 .child(g::page_head(
                     "Requests",
-                    "Private world requests from your friends. Accepting here adds the world and links your device.",
+                    "Private world requests from your friends. Accepting adds the world and links your device.",
                 ))
                 .child(
                     div().mb(px(28.)).child(
@@ -2109,6 +2194,30 @@ impl SyncraftApp {
                             .on_click(cx.listener(|this, _, _, _| this.refresh_invites())),
                     ),
                 ),
+        );
+        page = page.child(
+            div().mb(px(12.)).child(
+                tile()
+                    .gap(px(8.))
+                    .child(g::card_heading("Have an invite link?"))
+                    .child(g::card_note(
+                        "If a friend invited you but no request appears here, paste the syncraft:invite link they sent. Their Syncraft must stay open while this fetches.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(480.)).child(self.link_input.clone()))
+                            .child(
+                                g::button("add-invite-link", "Add request", g::Kind::Primary)
+                                    .h(px(44.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.fetch_invite_link(cx)
+                                    })),
+                            ),
+                    ),
+            ),
         );
         if let Some(url) = self.browser_url.clone() {
             page = page.child(
@@ -2136,6 +2245,97 @@ impl SyncraftApp {
                     ),
                 )),
             );
+        }
+        if !incoming.is_empty() {
+            let mut links = panel_card().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .pb(px(8.))
+                    .child(g::text(13., FontWeight::NORMAL, ink::NOTE).child(
+                        if incoming.len() == 1 {
+                            "1 link request".to_string()
+                        } else {
+                            format!("{} link requests", incoming.len())
+                        },
+                    ))
+                    .child(
+                        g::text(12., FontWeight::NORMAL, ink::DIM)
+                            .font_family(g::MONO)
+                            .child("INVITE LINKS"),
+                    ),
+            );
+            for invite in incoming.into_iter() {
+                let repo = invite.repo_full_name.clone();
+                let world = if invite.world_name.is_empty() {
+                    "Syncraft world".to_string()
+                } else {
+                    invite.world_name.clone()
+                };
+                let inviter = if invite.inviter.is_empty() {
+                    "a friend".to_string()
+                } else {
+                    format!("@{}", invite.inviter)
+                };
+                let addressed_to = if invite.invitee.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · for @{}", invite.invitee)
+                };
+                let waiting = self
+                    .link_review
+                    .as_ref()
+                    .is_some_and(|(_, pending)| pending == &repo);
+                let review = invite.clone();
+                let check = invite.clone();
+                links = links.child(
+                    g::list_row(format!("link-{repo}"), false)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(36.))
+                                .rounded(px(9.))
+                                .bg(g::white(fill::BUTTON))
+                                .child(g::icon("link-01", 18., g::white(ink::STRONG))),
+                        )
+                        .child(g::list_text(
+                            repo.clone(),
+                            format!("{world} · requested by {inviter}{addressed_to}"),
+                        ))
+                        .child(
+                            g::button(
+                                format!("review-link-{repo}"),
+                                "Review on GitHub",
+                                g::Kind::Secondary,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, _| this.review_link(review.clone())),
+                            ),
+                        )
+                        .child(
+                            g::button(
+                                format!("check-link-{repo}"),
+                                if waiting {
+                                    "Checking…"
+                                } else {
+                                    "Check acceptance"
+                                },
+                                g::Kind::Primary,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, _| this.check_link(check.clone())),
+                            ),
+                        ),
+                );
+            }
+            page = page.child(div().mb(px(12.)).child(links));
         }
         let mut panel = panel_card().child(
             div()
@@ -2170,7 +2370,7 @@ impl SyncraftApp {
                     .child(
                         g::text(14., FontWeight::NORMAL, ink::NOTE)
                             .max_w(px(440.))
-                            .child("No pending requests. When a friend adds your GitHub username to a world, it appears here automatically."),
+                            .child("No GitHub invitations. If a friend sent you an invite link, paste it above."),
                     ),
             );
         }
@@ -2472,21 +2672,6 @@ impl SyncraftApp {
                     .child(g::dot(port_tone))
                     .child(g::text(13., FontWeight::NORMAL, 0.7).child(port_status)),
             )
-            .children(port_warning.map(|warning| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(radius::CONTROL))
-                    .bg(g::alpha(g::WARN, 0.10))
-                    .child(g::dot(Tone::Warn))
-                    .child(
-                        g::text(12.5, FontWeight::NORMAL, 0.75)
-                            .text_color(g::warn())
-                            .child(warning),
-                    )
-            }))
             .children(self.port_error.clone().map(|err| {
                 g::text(12.5, FontWeight::NORMAL, 1.)
                     .text_color(g::danger())
@@ -2502,7 +2687,37 @@ impl SyncraftApp {
                 cx.notify();
             }))
         };
-        let mut port_actions = div().flex().items_center().gap(px(8.)).child(check);
+        let tip_text = port_warning.clone().unwrap_or_else(|| {
+            if self.port_checking {
+                format!("Checking who owns port {port}…")
+            } else if !self.port_checked {
+                format!("Check the port to see who owns {port}.")
+            } else {
+                format!("Port {port} is free. Nothing is listening on it.")
+            }
+        });
+        let tip_warn = port_warning.is_some();
+        let port_info = g::icon_button(
+            "port-info",
+            "information-circle",
+            32.,
+            16.,
+            radius::CONTROL,
+            false,
+        )
+        .tooltip(move |_, cx| {
+            cx.new(|_| PortTip {
+                text: tip_text.clone(),
+                warn: tip_warn,
+            })
+            .into()
+        });
+        let mut port_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(port_info)
+            .child(check);
         if occupied && !by_self && !hosting && !self.port_checking {
             port_actions = port_actions.child(
                 danger_button(
@@ -2600,7 +2815,7 @@ impl SyncraftApp {
     }
 }
 
-fn busy_card(label: String) -> AnyElement {
+fn busy_card(label: String, close: impl IntoElement) -> AnyElement {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     label.hash(&mut hasher);
     let key = hasher.finish() as usize;
@@ -2608,11 +2823,17 @@ fn busy_card(label: String) -> AnyElement {
         .w_full()
         .px(px(16.))
         .py(px(12.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
         .child(
             g::text(13., FontWeight::NORMAL, ink::FULL)
+                .flex_1()
+                .min_w_0()
                 .text_color(g::white(ink::FULL))
                 .child(label),
         )
+        .child(close)
         .with_animation(
             ElementId::named_usize("toast", key),
             g::eased(g::POP),

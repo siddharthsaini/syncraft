@@ -191,10 +191,21 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   unpushed commits. It cannot discard the only copy of a failed release.
 - Member edits during hosting are blocked; the iroh allowed-id set is therefore consistent for the
   session. Changing membership requires stopping and starting the host.
-- Invitations are GitHub-only: the owner enters a GitHub username, which creates a push collaborator
-  invitation and a member entry with an empty iroh id. The invitee's Requests tab polls every 15 s,
-  shows a notice for new requests, and tries the GitHub user-invitation accept endpoint. If GitHub
-  refuses that token path, the tab offers the single browser approval instead of auto-opening it.
+- Invitations are GitHub-gated: the owner enters a GitHub username, which creates a push
+  collaborator invitation and a member entry with an empty iroh id. The invitee's Requests tab polls
+  the authenticated user's GitHub invitations every 8 s, shows a notice for new requests, and tries
+  the GitHub user-invitation accept endpoint. If GitHub refuses that token path, the tab offers the
+  single browser approval instead of auto-opening it.
+- Because a GitHub App user token may not see an invitation for a repo the invitee cannot access yet,
+  the owner's app also mints a `syncraft:invite/...` ticket (base64url JSON with the invite
+  endpoint's id and a random token). The friend pastes it under Requests; their app dials the host
+  over iroh (ALPN `syncraft/invite/1`), gets `{repo, world, inviter, html_url}`, and shows a
+  **Review on GitHub** card. The link is advisory: GitHub acceptance plus `syncraft.toml` membership
+  stays the grant. The invite endpoint uses a separate `invite.key` (so it can coexist with the
+  hosting endpoint), persists outstanding tickets for 7 days, and the popup opens the invitation's
+  `html_url`. After acceptance, the app probes `verify_syncraft_repo` every 10 s for up to 10
+  minutes, imports, and opens the world. This is the working fallback for the spike's item 3; the
+  GitHub-listing path is still attempted first and remains the zero-extra-step flow when it works.
 - Stale locks are reported with holder and age; force takeover is exposed only after the configured
   threshold (default 12 h) and documents that the stale host's unpushed progress can be lost.
 - Files larger than 100 MB block the push; files above 50 MB produce a warning. Local bare-repo

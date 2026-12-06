@@ -421,11 +421,35 @@ pub struct PendingInvite {
     pub created_at: Option<String>,
 }
 
+/// A request delivered over an iroh invite link. It is only a notification: GitHub acceptance
+/// and `syncraft.toml` membership remain the actual grant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncomingInvite {
+    pub repo_full_name: String,
+    #[serde(default)]
+    pub world_name: String,
+    /// The GitHub account the invitation was addressed to, so the friend can see it was for them.
+    #[serde(default)]
+    pub invitee: String,
+    #[serde(default)]
+    pub inviter: String,
+    #[serde(default)]
+    pub html_url: String,
+    /// For an outstanding host ticket this is the issue time; on a fetched request it is the
+    /// receive time. Missing on payloads from older peers.
+    #[serde(default)]
+    pub received_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InviteResult {
     pub repo_full_name: String,
     pub github: String,
     pub collaborator_status: String,
+    /// A `syncraft:invite/...` ticket the host can send to the friend. Absent when this was not
+    /// a fresh GitHub invitation (for example, the friend already had access).
+    #[serde(default)]
+    pub invite_link: Option<String>,
 }
 
 pub fn validate_github(name: &str) -> Result<()> {

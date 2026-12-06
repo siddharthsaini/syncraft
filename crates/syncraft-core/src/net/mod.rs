@@ -3,6 +3,7 @@
 pub mod client;
 pub mod host;
 pub mod identity;
+pub mod invite;
 
 pub const ALPN: &[u8] = b"syncraft/mc/1";
 
