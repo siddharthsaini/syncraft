@@ -1,16 +1,19 @@
-//! UI state and the async bridge to the core.
-
-use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
-use rune::{AppHandle, TextEdit, Tx};
+use chrono::{Duration as ChronoDuration, Utc};
+use gpui::{AppContext, ClipboardItem, Context, Entity};
 use syncraft_core::config::{DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
-use syncraft_core::models::{LockFile, PendingInvite, VersionEntry, WorldState};
-use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, InstalledJre};
+use syncraft_core::models::{
+    LockFile, Member, PendingInvite, ServerPhase, ServerStatus, SyncStatus, WorldConfig,
+    WorldRecord, WorldState,
+};
+use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, Result};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::input::TextInput;
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -18,7 +21,7 @@ pub enum Screen {
     Home,
     NewWorld,
     World,
-    Invitations,
+    Requests,
     Settings,
 }
 
@@ -67,14 +70,44 @@ pub struct LoadedWorld {
     pub bridge_error: Option<String>,
 }
 
-pub struct State {
+pub enum Msg {
+    Event(CoreEvent),
+    Health(CoreHealth),
+    Config(DeviceConfig),
+    Worlds(Vec<WorldCard>),
+    Invites(Result<Vec<PendingInvite>>),
+    Login(Result<syncraft_core::github::auth::DeviceCode>),
+    Loaded {
+        generation: u64,
+        result: Result<LoadedWorld>,
+    },
+    Created(Result<WorldRecord>),
+    Hosted(Result<WorldState>),
+    Stopped(Result<WorldState>),
+    Eula(Result<()>),
+    Bridge(Result<u16>),
+    BridgeStopped(Result<()>),
+    Invited(Result<syncraft_core::models::InviteResult>),
+    MemberRemoved(Result<()>),
+    Accepted(Result<AcceptInviteResult>),
+    Imported(Result<WorldRecord>),
+    Declined(Result<()>),
+    ConfigSaved(Result<()>),
+    PrefsSaved(Result<()>),
+    Versions(Result<Vec<syncraft_core::models::VersionEntry>>),
+    ConsoleSent(Result<()>),
+    LocalDeleted(Result<()>),
+}
+
+pub struct SyncraftApp {
     pub core: Core,
     pub rt: Arc<Runtime>,
-    pub handle: AppHandle<State>,
+    pub tx: UnboundedSender<Msg>,
     pub screen: Screen,
     pub tab: WorldTab,
     pub user: Option<syncraft_core::github::auth::GithubUser>,
     pub health: Option<CoreHealth>,
+    pub config: DeviceConfig,
     pub worlds: Vec<WorldCard>,
     pub selected: Option<String>,
     pub world: Option<WorldState>,
@@ -83,11 +116,10 @@ pub struct State {
     pub bridge_address: Option<String>,
     pub bridge_error: Option<String>,
     pub invitations: Vec<PendingInvite>,
-    pub versions: Vec<VersionEntry>,
+    pub versions: Vec<syncraft_core::models::VersionEntry>,
     pub versions_loading: bool,
-    pub versions_include_snapshots: bool,
+    pub include_snapshots: bool,
     pub selected_version: Option<String>,
-    pub open_select: Option<String>,
     pub login: LoginUi,
     pub browser_url: Option<String>,
     pub browser_invite: Option<PendingInvite>,
@@ -95,49 +127,58 @@ pub struct State {
     pub notice: Option<String>,
     pub in_flight: usize,
     pub progress: Vec<ProgressItem>,
-    pub console_by_world: HashMap<String, Vec<String>>,
-    pub jres: Vec<InstalledJre>,
-    pub health_loaded: bool,
+    pub console: Vec<String>,
     pub confirm_delete: bool,
-    pub dark: Option<bool>,
-    pub new_name: TextEdit,
-    pub new_ram: TextEdit,
-    pub console_input: TextEdit,
-    pub invite_github: TextEdit,
-    pub server_port: TextEdit,
-    pub world_ram: TextEdit,
-    pub motd: TextEdit,
-    pub device_name: TextEdit,
-    pub force_hours: TextEdit,
-    pub theme: ThemeMode,
-    pub takeover_hours: u32,
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
-    pub load_generation: u64,
+    pub theme_mode: ThemeMode,
+    pub theme: Theme,
     pub demo: bool,
+    pub load_generation: u64,
+    pub new_name: Entity<TextInput>,
+    pub new_ram: Entity<TextInput>,
+    pub version_input: Entity<TextInput>,
+    pub console_input: Entity<TextInput>,
+    pub invite_github: Entity<TextInput>,
+    pub server_port: Entity<TextInput>,
+    pub world_ram: Entity<TextInput>,
+    pub motd: Entity<TextInput>,
+    pub device_name: Entity<TextInput>,
+    pub force_hours: Entity<TextInput>,
 }
 
-impl State {
-    pub fn new(core: Core, rt: Arc<Runtime>, handle: AppHandle<State>) -> Self {
+impl SyncraftApp {
+    pub fn new(
+        core: Core,
+        rt: Arc<Runtime>,
+        tx: UnboundedSender<Msg>,
+        rx: UnboundedReceiver<Msg>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let user = rt.block_on(core.user());
         let worlds = rt.block_on(core.list_worlds());
         let health = rt.block_on(core.health());
         let config = rt.block_on(core.config());
-        let invitations = Vec::new();
+        let theme = Theme::for_mode(config.theme, gpui::WindowAppearance::Dark);
         let screen = if user.is_some() {
             Screen::Home
         } else {
             Screen::Login
         };
-        let default_ram = config.default_ram_mb.to_string();
-        Self {
+        let theme_mode = config.theme;
+        let new_ram = config.default_ram_mb.to_string();
+        let world_ram = config.default_ram_mb.to_string();
+        let device_name = config.device_name.clone();
+        let force_hours = config.force_takeover_hours.to_string();
+        let mut app = Self {
             core,
             rt,
-            handle,
+            tx,
             screen,
             tab: WorldTab::Play,
             user,
             health: Some(health),
+            config,
             worlds,
             selected: None,
             world: None,
@@ -145,12 +186,11 @@ impl State {
             lock: None,
             bridge_address: None,
             bridge_error: None,
-            invitations,
+            invitations: Vec::new(),
             versions: Vec::new(),
             versions_loading: false,
-            versions_include_snapshots: config.include_snapshots,
-            selected_version: None,
-            open_select: None,
+            include_snapshots: false,
+            selected_version: Some("1.21.4".into()),
             login: LoginUi::default(),
             browser_url: None,
             browser_invite: None,
@@ -158,27 +198,48 @@ impl State {
             notice: None,
             in_flight: 0,
             progress: Vec::new(),
-            console_by_world: HashMap::new(),
-            jres: Vec::new(),
-            health_loaded: false,
+            console: Vec::new(),
             confirm_delete: false,
-            dark: None,
-            new_name: TextEdit::default(),
-            new_ram: TextEdit::new(default_ram),
-            console_input: TextEdit::default(),
-            invite_github: TextEdit::default(),
-            server_port: TextEdit::new("25565"),
-            world_ram: TextEdit::new(config.default_ram_mb.to_string()),
-            motd: TextEdit::default(),
-            device_name: TextEdit::new(config.device_name.clone()),
-            force_hours: TextEdit::new(config.force_takeover_hours.to_string()),
-            theme: config.theme,
-            takeover_hours: config.force_takeover_hours,
             confirm_force: false,
             confirm_remove: None,
-            load_generation: 0,
+            theme_mode,
+            theme,
             demo: false,
-        }
+            load_generation: 0,
+            new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "")),
+            new_ram: cx.new(|cx| TextInput::new(cx, "4096", new_ram)),
+            version_input: cx.new(|cx| TextInput::new(cx, "1.21.4", "1.21.4")),
+            console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
+            invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "")),
+            server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
+            world_ram: cx.new(|cx| TextInput::new(cx, "4096", world_ram)),
+            motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "")),
+            device_name: cx.new(|cx| TextInput::new(cx, "This device", device_name)),
+            force_hours: cx.new(|cx| TextInput::new(cx, "12", force_hours)),
+        };
+        app.selected_version = app
+            .versions
+            .iter()
+            .find(|v| !v.is_snapshot())
+            .map(|v| v.id.clone())
+            .or_else(|| Some("1.21.4".into()));
+        cx.spawn(async move |this, cx| {
+            let mut rx = rx;
+            while let Some(msg) = rx.recv().await {
+                if this.update(cx, |this, cx| this.apply(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        app
+    }
+
+    pub fn bootstrap(&mut self) {
+        self.refresh_worlds();
+        self.refresh_invites();
+        self.refresh_health();
+        self.refresh_config();
     }
 
     pub fn clear_error(&mut self) {
@@ -198,7 +259,7 @@ impl State {
     pub fn is_hosting(&self) -> bool {
         self.world
             .as_ref()
-            .map(|w| w.server.phase == syncraft_core::models::ServerPhase::Running)
+            .map(|w| w.server.phase == ServerPhase::Running)
             .unwrap_or(false)
     }
 
@@ -206,12 +267,12 @@ impl State {
         let login_match = self
             .user
             .as_ref()
-            .map(|user| lock.holder.eq_ignore_ascii_case(&user.login))
+            .map(|u| lock.holder.eq_ignore_ascii_case(&u.login))
             .unwrap_or(false);
         let device_match = self
             .health
             .as_ref()
-            .map(|health| lock.device.eq_ignore_ascii_case(&health.device_name))
+            .map(|h| lock.device.eq_ignore_ascii_case(&h.device_name))
             .unwrap_or(false);
         login_match && device_match
     }
@@ -219,35 +280,71 @@ impl State {
     pub fn is_host(&self) -> bool {
         self.lock
             .as_ref()
-            .map(|lock| self.lock_is_mine(lock))
+            .map(|l| self.lock_is_mine(l))
             .unwrap_or(false)
-    }
-
-    pub fn stale_after_hours(&self) -> u32 {
-        self.takeover_hours
     }
 
     pub fn lock_is_stale(&self) -> bool {
         self.lock
             .as_ref()
-            .map(|lock| lock.is_stale(self.stale_after_hours()))
+            .map(|l| l.is_stale(self.config.force_takeover_hours))
             .unwrap_or(false)
+    }
+
+    pub fn refresh_config(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Config(core.config().await));
+        });
+    }
+
+    pub fn refresh_health(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Health(core.health().await));
+        });
     }
 
     pub fn refresh_worlds(&mut self) {
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { Ok::<_, Error>(core.list_worlds().await) },
-            |s, result, _| {
-                if let Ok(worlds) = result {
-                    s.worlds = worlds;
-                }
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Worlds(core.list_worlds().await));
+        });
     }
 
-    pub fn open_world(&mut self, id: String) {
+    pub fn refresh_invites(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Invites(core.refresh_invites().await));
+        });
+    }
+
+    pub fn set_snapshots(&mut self, include: bool) {
+        self.include_snapshots = include;
+        self.versions.clear();
+        self.versions_loading = false;
+        self.refresh_versions();
+    }
+
+    pub fn refresh_versions(&mut self) {
+        if self.versions_loading {
+            return;
+        }
+        self.versions_loading = true;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let snapshots = self.include_snapshots;
+        self.rt.spawn(async move {
+            let _ = core.set_snapshots(snapshots).await;
+            let _ = tx.send(Msg::Versions(core.versions(snapshots).await));
+        });
+    }
+
+    pub fn open_world(&mut self, id: String, cx: &mut Context<Self>) {
         self.screen = Screen::World;
         self.selected = Some(id.clone());
         self.tab = WorldTab::Play;
@@ -255,31 +352,26 @@ impl State {
         self.needs_eula = false;
         self.lock = None;
         self.bridge_address = None;
+        self.bridge_error = None;
+        self.console.clear();
         self.error = None;
         self.notice = None;
         self.confirm_delete = false;
         self.confirm_force = false;
         self.confirm_remove = None;
-        self.console_input = TextEdit::default();
-        self.invite_github = TextEdit::default();
-        self.load_world(id);
-    }
-
-    pub fn load_world(&mut self, id: String) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let core = self.core.clone();
-        let load_id = id.clone();
-        spawn_result(
-            self,
-            async move {
-                let state = core.world_state(&load_id).await?;
-                let needs_eula = core.needs_eula(&load_id).await;
-                let history = core.console_history(&load_id).await;
-                let prefs = core.config().await.prefs(&load_id);
-                let bridge_address = core.bridge_status(&load_id).await;
-                let bridge_error = core.bridge_error(&load_id).await;
-                Ok(LoadedWorld {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = async {
+                let state = core.world_state(&id).await?;
+                let needs_eula = core.needs_eula(&id).await;
+                let history = core.console_history(&id).await;
+                let prefs = core.config().await.prefs(&id);
+                let bridge_address = core.bridge_status(&id).await;
+                let bridge_error = core.bridge_error(&id).await;
+                Ok::<_, Error>(LoadedWorld {
                     state,
                     needs_eula,
                     history,
@@ -287,134 +379,72 @@ impl State {
                     bridge_address,
                     bridge_error,
                 })
-            },
-            move |s, result, _| {
-                if s.load_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(loaded) => {
-                        s.apply_loaded(loaded);
-                        s.selected = Some(id.clone());
-                    }
-                    Err(err) => s.set_error(err),
-                }
-            },
-        );
+            }
+            .await;
+            let _ = tx.send(Msg::Loaded { generation, result });
+        });
+        cx.notify();
     }
 
-    fn apply_loaded(&mut self, loaded: LoadedWorld) {
-        self.lock = loaded.state.lock.clone();
-        self.needs_eula = loaded.needs_eula;
-        self.bridge_address = loaded.bridge_address;
-        self.bridge_error = loaded.bridge_error;
-        self.server_port = TextEdit::new(loaded.prefs.server_port.to_string());
-        self.world_ram = TextEdit::new(loaded.prefs.ram_mb.to_string());
-        self.motd = TextEdit::new(loaded.prefs.motd.unwrap_or_default());
-        if let Some(id) = self.selected.clone()
-            && !loaded.history.is_empty()
-        {
-            self.console_by_world.insert(id, loaded.history);
+    pub fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.screen = screen;
+        self.error = None;
+        self.notice = None;
+        if screen == Screen::NewWorld {
+            self.refresh_versions();
+            self.selected_version = Some("1.21.4".into());
         }
-        self.world = Some(loaded.state);
+        if screen == Screen::Requests {
+            self.refresh_invites();
+        }
+        cx.notify();
     }
 
     pub fn start_login(&mut self) {
-        if !self.core_configured() {
+        if !self
+            .health
+            .as_ref()
+            .map(|h| h.github_configured)
+            .unwrap_or(true)
+        {
             self.set_error(Error::github_not_configured());
             return;
         }
         self.login.starting = true;
         self.error = None;
         let core = self.core.clone();
-        spawn_result(self, async move { core.login().await }, |s, result, tx| {
-            s.login.starting = false;
-            match result {
-                Ok(code) => {
-                    let url = code.verification_uri.clone();
-                    tx.copy(&code.user_code);
-                    s.login.device_code = Some(code);
-                    s.login.waiting = true;
-                    if let Err(err) = open::that(&url) {
-                        s.set_error(
-                            Error::storage(format!("Could not open your browser: {err}"))
-                                .with_action(
-                                    "Use the Open GitHub button below and enter the code shown.",
-                                ),
-                        );
-                    } else {
-                        s.set_notice(
-                            "GitHub was opened in your browser. The sign-in code was copied to your clipboard.",
-                        );
-                    }
-                }
-                Err(err) => s.set_error(err),
-            }
-        });
-    }
-
-    fn core_configured(&self) -> bool {
-        self.health
-            .as_ref()
-            .map(|h| h.github_configured)
-            .unwrap_or(true)
-    }
-
-    pub fn open_browser(&mut self, url: String) {
-        if let Err(err) = open::that(&url) {
-            self.set_error(
-                Error::storage(format!("Could not open your browser: {err}"))
-                    .with_action("Open the address manually."),
-            );
-        }
-    }
-
-    pub fn load_versions(&mut self, snapshots: bool) {
-        if self.versions_loading {
-            return;
-        }
-        self.versions_include_snapshots = snapshots;
-        self.versions_loading = true;
-        let core = self.core.clone();
-        let persist_core = core.clone();
+        let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let _ = persist_core.set_snapshots(snapshots).await;
+            let _ = tx.send(Msg::Login(core.login().await));
         });
-        spawn_result(
-            self,
-            async move { core.versions(snapshots).await },
-            move |s, result, _| {
-                s.versions_loading = false;
-                match result {
-                    Ok(versions) => {
-                        s.versions = versions;
-                        if s.selected_version.is_none() {
-                            s.selected_version = s
-                                .versions
-                                .iter()
-                                .find(|v| !v.is_snapshot())
-                                .map(|v| v.id.clone())
-                                .or_else(|| s.versions.first().map(|v| v.id.clone()));
-                        }
-                    }
-                    Err(err) => s.set_error(err),
-                }
-            },
-        );
     }
 
-    pub fn create_world(&mut self) {
-        let name = self.new_name.text.trim().to_string();
+    pub fn logout(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = core.logout().await;
+            let _ = tx.send(Msg::Worlds(Vec::new()));
+        });
+    }
+
+    pub fn create_world(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_name.read(cx).value().trim().to_string();
         if name.is_empty() {
             self.set_error(Error::invalid("Give the world a name."));
             return;
         }
-        let Some(version) = self.selected_version.clone() else {
+        let version = self
+            .selected_version
+            .clone()
+            .or_else(|| Some(self.version_input.read(cx).value().trim().to_string()))
+            .unwrap_or_default();
+        if version.is_empty() {
             self.set_error(Error::invalid("Pick a Minecraft version."));
             return;
-        };
-        let ram: u32 = match self.new_ram.text.trim().parse() {
-            Ok(value) if value >= 512 => value,
+        }
+        let ram: u32 = match self.new_ram.read(cx).value().trim().parse() {
+            Ok(v) if v >= 512 => v,
             _ => {
                 self.set_error(Error::invalid("RAM must be a number of at least 512 MB."));
                 return;
@@ -423,26 +453,10 @@ impl State {
         self.clear_error();
         self.progress.clear();
         let core = self.core.clone();
-        let save_name = name.clone();
-        spawn_result(
-            self,
-            async move { core.create_world(&save_name, &version, ram).await },
-            move |s, result, _| match result {
-                Ok(record) => {
-                    s.set_notice(
-                        "World created. Invite friends by GitHub username, then start hosting.",
-                    );
-                    s.versions.clear();
-                    s.new_name = TextEdit::default();
-                    s.selected = Some(record.repo_name.clone());
-                    s.refresh_worlds();
-                    s.load_world(record.repo_name);
-                    s.screen = Screen::World;
-                    s.tab = WorldTab::Members;
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Created(core.create_world(&name, &version, ram).await));
+        });
     }
 
     pub fn start_hosting(&mut self, force: bool) {
@@ -453,34 +467,14 @@ impl State {
         self.progress.clear();
         self.confirm_force = false;
         let core = self.core.clone();
-        let run_id = id.clone();
-        let fut = async move {
-            if force {
-                core.force_takeover(&run_id).await
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = if force {
+                core.force_takeover(&id).await
             } else {
-                core.start_hosting(&run_id).await
-            }
-        };
-        spawn_result(self, fut, move |s, result, _| match result {
-            Ok(state) => {
-                s.lock = state.lock.clone();
-                s.world = Some(state);
-                s.needs_eula = false;
-                s.set_notice(if force {
-                    "Took over hosting."
-                } else {
-                    "Hosting started. Friends can join from their Play tab."
-                });
-                s.refresh_worlds();
-            }
-            Err(err) => {
-                if err.action.as_deref() == Some(syncraft_core::server::eula::EULA_URL)
-                    || err.message.to_ascii_lowercase().contains("eula")
-                {
-                    s.needs_eula = true;
-                }
-                s.set_error(err);
-            }
+                core.start_hosting(&id).await
+            };
+            let _ = tx.send(Msg::Hosted(result));
         });
     }
 
@@ -490,19 +484,10 @@ impl State {
         };
         self.clear_error();
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.stop_hosting(&id).await },
-            |s, result, _| match result {
-                Ok(state) => {
-                    s.lock = state.lock.clone();
-                    s.world = Some(state);
-                    s.set_notice("World saved, pushed, and the host lock released.");
-                    s.refresh_worlds();
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Stopped(core.stop_hosting(&id).await));
+        });
     }
 
     pub fn accept_eula(&mut self) {
@@ -510,40 +495,21 @@ impl State {
             return;
         };
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.accept_eula(&id).await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.needs_eula = false;
-                    s.set_notice("EULA accepted for this world. You can start hosting now.");
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Eula(core.accept_eula(&id).await));
+        });
     }
 
-    pub fn join_world(&mut self) {
+    pub fn start_bridge(&mut self) {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        self.clear_error();
         let core = self.core.clone();
-        let watch_id = id.clone();
-        spawn_result(
-            self,
-            async move { core.start_bridge(&id, None).await },
-            move |s, result, _| match result {
-                Ok(port) => {
-                    let address = format!("localhost:{port}");
-                    s.bridge_address = Some(address.clone());
-                    s.bridge_error = None;
-                    s.set_notice(format!("Bridge ready. Add {address} in Minecraft."));
-                    watch_bridge(s, watch_id);
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Bridge(core.start_bridge(&id, None).await));
+        });
     }
 
     pub fn stop_bridge(&mut self) {
@@ -551,396 +517,214 @@ impl State {
             return;
         };
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.stop_bridge(&id).await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.bridge_address = None;
-                    s.set_notice("Local bridge stopped.");
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::BridgeStopped(core.stop_bridge(&id).await));
+        });
     }
 
-    pub fn send_console(&mut self) {
+    pub fn delete_local_copy(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_delete {
+            self.confirm_delete = true;
+            self.set_notice("This removes the cloned world from this device. Press Delete local copy again to confirm.");
+            cx.notify();
+            return;
+        }
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let line = self.console_input.text.trim().to_string();
+        self.confirm_delete = false;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::LocalDeleted(core.delete_local_copy(&id).await));
+        });
+    }
+
+    pub fn send_console(&mut self, cx: &mut Context<Self>) {
+        let line = self.console_input.read(cx).value().trim().to_string();
         if line.is_empty() {
             return;
         }
-        self.console_input = TextEdit::default();
-        self.console_by_world
-            .entry(id.clone())
-            .or_default()
-            .push(format!("> {line}"));
-        let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.console_send(&id, &line).await },
-            |s, result, _| {
-                if let Err(err) = result {
-                    s.set_error(err);
-                }
-            },
-        );
-    }
-
-    pub fn invite_member(&mut self) {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let github = self.invite_github.text.trim().to_string();
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.console_input.update(cx, |input, cx| {
+            input.set_value("");
+            cx.notify();
+        });
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::ConsoleSent(core.console_send(&id, &line).await));
+        });
+    }
+
+    pub fn invite(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let github = self.invite_github.read(cx).value().trim().to_string();
         if github.is_empty() {
             self.set_error(Error::invalid("Enter your friend's GitHub username."));
             return;
         }
+        self.clear_error();
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.invite(&id, &github).await },
-            |s, result, _| match result {
-                Ok(result) => {
-                    s.invite_github = TextEdit::default();
-                    s.set_notice(format!(
-                        "{}: {}. Ask them to open Requests in Syncraft.",
-                        result.github, result.collaborator_status
-                    ));
-                    if let Some(id) = s.selected.clone() {
-                        s.load_world(id);
-                    }
-                    s.refresh_worlds();
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Invited(core.invite(&id, &github).await));
+        });
     }
 
     pub fn remove_member(&mut self, github: String) {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        self.confirm_remove = None;
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.remove_member(&id, &github).await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.set_notice("Member removed.");
-                    if let Some(id) = s.selected.clone() {
-                        s.load_world(id);
-                    }
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn save_world_settings(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let port: u16 = match self.server_port.text.trim().parse() {
-            Ok(value) if value > 0 => value,
-            _ => {
-                self.set_error(Error::invalid(
-                    "Server port must be a number from 1 to 65535.",
-                ));
-                return;
-            }
-        };
-        let ram: u32 = match self.world_ram.text.trim().parse() {
-            Ok(value) if value >= 512 => value,
-            _ => {
-                self.set_error(Error::invalid("RAM must be a number of at least 512 MB."));
-                return;
-            }
-        };
-        let motd = self.motd.text.trim().to_string();
-        let core = self.core.clone();
-        let save_id = id.clone();
-        let existing = self.rt.block_on(core.config()).prefs(&id);
-        let new_prefs = WorldPrefs {
-            ram_mb: ram,
-            server_port: port,
-            bridge_port: existing.bridge_port,
-            motd: if motd.is_empty() { None } else { Some(motd) },
-        };
-        spawn_result(
-            self,
-            async move { core.set_prefs(&save_id, new_prefs).await },
-            |s, result, _| match result {
-                Ok(()) => s.set_notice(
-                    "World settings saved. They apply the next time you start hosting.",
-                ),
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn apply_theme(&self, tx: &mut Tx) {
-        tx.set_color_scheme(match self.theme {
-            ThemeMode::System => rune::ColorScheme::System,
-            ThemeMode::Light => rune::ColorScheme::Light,
-            ThemeMode::Dark => rune::ColorScheme::Dark,
-        });
-    }
-
-    pub fn set_theme(&mut self, theme: ThemeMode, tx: &mut Tx) {
-        self.theme = theme;
-        self.apply_theme(tx);
-        let core = self.core.clone();
-        let handle = self.handle.clone();
+        let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let mut config = core.config().await;
-            config.theme = theme;
-            if let Err(err) = core.save_config(config).await {
-                handle.update(move |s, _| s.set_error(err));
-            }
+            let _ = core.remove_member(&id, &github).await;
+            let _ = tx.send(Msg::MemberRemoved(Ok(())));
         });
-    }
-
-    pub fn save_global_settings(&mut self) {
-        let device = self.device_name.text.trim().to_string();
-        if device.is_empty() {
-            self.set_error(Error::invalid("Device name cannot be empty."));
-            return;
-        }
-        let hours: u32 = self.force_hours.text.trim().parse().unwrap_or(12);
-        let core = self.core.clone();
-        let mut config: DeviceConfig = self.rt.block_on(core.config());
-        config.device_name = device.clone();
-        config.force_takeover_hours = hours;
-        spawn_result(
-            self,
-            async move { core.save_config(config).await },
-            move |s, result, _| match result {
-                Ok(()) => {
-                    s.takeover_hours = hours;
-                    if let Some(health) = &mut s.health {
-                        health.device_name = device.clone();
-                    }
-                    s.set_notice("Device settings saved.");
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn delete_local_copy(&mut self) {
-        if !self.confirm_delete {
-            self.confirm_delete = true;
-            self.set_notice(
-                "Press Delete local copy again to confirm. The GitHub world is not touched.",
-            );
-            return;
-        }
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.delete_local_copy(&id).await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.confirm_delete = false;
-                    s.screen = Screen::Home;
-                    s.set_notice("Local copy deleted. The GitHub world is unchanged.");
-                    s.refresh_worlds();
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn bootstrap_remote(&mut self) {
-        if self.user.is_some() {
-            self.refresh_invitations();
-            self.refresh_worlds();
-        }
-    }
-
-    pub fn refresh_invitations(&mut self) {
-        let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.refresh_invites().await },
-            |s, result, _| match result {
-                Ok(invites) => s.invitations = invites,
-                Err(err) => s.set_error(err),
-            },
-        );
     }
 
     pub fn accept_invite(&mut self, invite: PendingInvite) {
+        self.clear_error();
         let core = self.core.clone();
+        let tx = self.tx.clone();
         let inv = invite.clone();
-        spawn_result(
-            self,
-            async move { core.accept_invite(&inv).await },
-            move |s, result, _| match result {
-                Ok(AcceptInviteResult {
-                    world: Some(record),
-                    ..
-                }) => {
-                    s.set_notice("Invitation accepted. You can now join when a friend hosts.");
-                    s.refresh_worlds();
-                    s.open_world(record.repo_name);
-                    s.screen = Screen::Home;
-                }
-                Ok(AcceptInviteResult {
-                    needs_browser: true,
-                    browser_url,
-                    message,
-                    ..
-                }) => {
-                    s.browser_url = browser_url;
-                    s.browser_invite = Some(invite.clone());
-                    s.set_notice(message);
-                }
-                Ok(AcceptInviteResult { message, .. }) => s.set_notice(message),
-                Err(err) => s.set_error(err),
-            },
-        );
-    }
-
-    pub fn import_invited(&mut self) {
-        let Some(invite) = self.browser_invite.clone() else {
-            self.set_error(Error::invalid("There is no pending browser acceptance."));
-            return;
-        };
-        let core = self.core.clone();
-        let full_name = invite.repo_full_name.clone();
-        spawn_result(
-            self,
-            async move { core.import_repo(&full_name).await },
-            |s, result, _| match result {
-                Ok(record) => {
-                    s.browser_invite = None;
-                    s.browser_url = None;
-                    s.refresh_worlds();
-                    s.open_world(record.repo_name);
-                    s.screen = Screen::Home;
-                    s.set_notice("World added.");
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Accepted(core.accept_invite(&inv).await));
+        });
+        self.browser_url = None;
+        self.browser_invite = None;
     }
 
     pub fn decline_invite(&mut self, id: u64) {
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.decline_invite(id).await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.set_notice("Invitation declined.");
-                    s.refresh_invitations();
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = core.decline_invite(id).await;
+            let _ = tx.send(Msg::Declined(Ok(())));
+        });
     }
 
-    pub fn logout(&mut self) {
+    pub fn import_invited(&mut self) {
+        let Some(invite) = self.browser_invite.clone() else {
+            self.set_error(Error::invalid("There is no pending GitHub approval."));
+            return;
+        };
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { core.logout().await },
-            |s, result, _| match result {
-                Ok(()) => {
-                    s.user = None;
-                    s.screen = Screen::Login;
-                    s.invitations.clear();
-                    s.worlds.clear();
-                    s.set_notice("Signed out.");
-                }
-                Err(err) => s.set_error(err),
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Imported(
+                core.import_repo(&invite.repo_full_name).await,
+            ));
+        });
     }
 
-    pub fn refresh_health_and_jres(&mut self) {
+    pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let port: u16 = match self.server_port.read(cx).value().trim().parse() {
+            Ok(v) if v > 1024 => v,
+            _ => {
+                self.set_error(Error::invalid("Server port must be above 1024."));
+                return;
+            }
+        };
+        let ram: u32 = match self.world_ram.read(cx).value().trim().parse() {
+            Ok(v) if v >= 512 => v,
+            _ => {
+                self.set_error(Error::invalid("RAM must be at least 512 MB."));
+                return;
+            }
+        };
+        let motd = self.motd.read(cx).value().trim().to_string();
+        let mut prefs = self.config.prefs(&id);
+        prefs.server_port = port;
+        prefs.ram_mb = ram;
+        prefs.motd = (!motd.is_empty()).then_some(motd);
+        self.config.set_prefs(&id, prefs.clone());
         let core = self.core.clone();
-        spawn_result(
-            self,
-            async move { Ok::<_, Error>((core.health().await, core.installed_jres().await)) },
-            |s, result, _| {
-                if let Ok((health, jres)) = result {
-                    s.health = Some(health);
-                    s.jres = jres;
-                    s.health_loaded = true;
-                }
-            },
-        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::PrefsSaved(core.set_prefs(&id, prefs).await));
+        });
     }
 
-    pub fn apply_event(&mut self, event: CoreEvent) {
-        match event {
-            CoreEvent::Progress {
-                world, task, pct, ..
-            } => {
-                if let Some(world) = world
-                    && self.selected.as_deref() != Some(&world)
-                    && self.screen == Screen::World
-                {
-                    return;
-                }
-                if let Some(item) = self.progress.iter_mut().find(|p| p.task == task) {
-                    item.pct = pct;
-                } else {
-                    self.progress.push(ProgressItem { task, pct });
-                }
-                if self.progress.len() > 6 {
-                    self.progress
-                        .retain(|p| p.pct.map(|v| v < 1.0).unwrap_or(true));
-                    let excess = self.progress.len().saturating_sub(6);
-                    self.progress.drain(0..excess);
-                }
+    pub fn save_device(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        config.device_name = self.device_name.read(cx).value().trim().to_string();
+        if config.device_name.is_empty() {
+            self.set_error(Error::invalid("Device name cannot be empty."));
+            return;
+        }
+        config.force_takeover_hours = self
+            .force_hours
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(12)
+            .max(1);
+        config.theme = self.theme_mode;
+        self.config = config.clone();
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::ConfigSaved(core.save_config(config).await));
+        });
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        self.theme = Theme::for_mode(mode, gpui::WindowAppearance::Dark);
+        cx.set_global(self.theme);
+        let mut config = self.config.clone();
+        config.theme = mode;
+        self.config = config.clone();
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let _ = core.save_config(config).await;
+        });
+        cx.notify();
+    }
+
+    pub fn open_path(&mut self, path: String) {
+        if let Err(err) = open::that(&path) {
+            self.set_error(Error::storage(format!("Could not open {path}: {err}")));
+        }
+    }
+
+    pub fn open_url(&mut self, url: String) {
+        if let Err(err) = open::that(&url) {
+            self.set_error(Error::storage(format!(
+                "Could not open your browser: {err}"
+            )));
+        }
+    }
+
+    fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        match msg {
+            Msg::Event(event) => self.apply_event(event, cx),
+            Msg::Health(health) => {
+                self.user = health.user.clone();
+                self.health = Some(health);
             }
-            CoreEvent::ConsoleLine { world, line } => {
-                let entry = self.console_by_world.entry(world).or_default();
-                entry.push(line);
-                if entry.len() > 2000 {
-                    let excess = entry.len() - 2000;
-                    entry.drain(0..excess);
-                }
-            }
-            CoreEvent::ServerState { world, status } => {
-                if let Some(card) = self.worlds.iter_mut().find(|w| w.record.repo_name == world) {
-                    card.server = status.clone();
-                }
-                if self.selected.as_deref() == Some(&world)
-                    && let Some(state) = &mut self.world
-                {
-                    state.server = status.clone();
-                }
-            }
-            CoreEvent::LockChanged { world, lock } => {
-                if let Some(card) = self.worlds.iter_mut().find(|w| w.record.repo_name == world) {
-                    card.lock = lock.clone();
-                }
-                if self.selected.as_deref() == Some(&world) {
-                    self.lock = lock.clone();
-                    if let Some(state) = &mut self.world {
-                        state.lock = lock;
-                    }
-                }
-            }
-            CoreEvent::WorldsChanged => {}
-            CoreEvent::InvitationsChanged { invitations } => {
-                let previous: Vec<_> = self.invitations.iter().map(|i| i.id).collect();
-                let fresh: Vec<_> = invitations
+            Msg::Config(config) => self.config = config,
+            Msg::Worlds(worlds) => self.worlds = worlds,
+            Msg::Invites(Ok(invites)) => {
+                let previous: Vec<u64> = self.invitations.iter().map(|i| i.id).collect();
+                let fresh: Vec<String> = invites
                     .iter()
                     .filter(|i| !previous.contains(&i.id))
                     .map(|i| i.repo_full_name.clone())
                     .collect();
-                self.invitations = invitations;
+                self.invitations = invites;
                 if !self.demo && !fresh.is_empty() {
                     self.set_notice(format!(
                         "New world request: {}. Open Requests to accept.",
@@ -948,152 +732,502 @@ impl State {
                     ));
                 }
             }
+            Msg::Invites(Err(err)) if err.kind != syncraft_core::ErrorKind::Auth => {
+                self.set_error(err)
+            }
+            Msg::Invites(Err(_)) => {}
+            Msg::Login(Ok(code)) => {
+                self.login.starting = false;
+                self.login.waiting = true;
+                let url = code.verification_uri.clone();
+                let user_code = code.user_code.clone();
+                self.login.device_code = Some(code);
+                cx.write_to_clipboard(ClipboardItem::new_string(user_code));
+                if let Err(err) = open::that(&url) {
+                    self.set_error(
+                        Error::storage(format!("Could not open your browser: {err}"))
+                            .with_action("Use the Open GitHub button and enter the code."),
+                    );
+                } else {
+                    self.set_notice("GitHub was opened. The sign-in code is on your clipboard.");
+                }
+            }
+            Msg::Login(Err(err)) => {
+                self.login.starting = false;
+                self.set_error(err);
+            }
+            Msg::Loaded { generation, result } => {
+                if generation != self.load_generation {
+                    return;
+                }
+                match result {
+                    Ok(loaded) => {
+                        self.lock = loaded.state.lock.clone();
+                        self.needs_eula = loaded.needs_eula;
+                        self.bridge_address = loaded.bridge_address;
+                        self.bridge_error = loaded.bridge_error;
+                        self.world = Some(loaded.state);
+                        self.console = loaded.history;
+                        self.server_port.update(cx, |input, cx| {
+                            input.set_value(loaded.prefs.server_port.to_string());
+                            cx.notify();
+                        });
+                        self.world_ram.update(cx, |input, cx| {
+                            input.set_value(loaded.prefs.ram_mb.to_string());
+                            cx.notify();
+                        });
+                        self.motd.update(cx, |input, cx| {
+                            input.set_value(loaded.prefs.motd.unwrap_or_default());
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
+            Msg::Created(result) => match result {
+                Ok(record) => {
+                    self.set_notice("World created. Invite friends by GitHub username.");
+                    self.new_name.update(cx, |i, cx| {
+                        i.set_value("");
+                        cx.notify();
+                    });
+                    self.refresh_worlds();
+                    self.refresh_config();
+                    self.open_world(record.repo_name, cx);
+                    self.tab = WorldTab::Members;
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Hosted(result) => match result {
+                Ok(state) => {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.needs_eula = false;
+                    self.confirm_force = false;
+                    self.progress.clear();
+                    self.set_notice("Hosting started. Friends can join from Play.");
+                    self.refresh_worlds();
+                }
+                Err(err) => {
+                    if err.message.to_ascii_lowercase().contains("eula") {
+                        self.needs_eula = true;
+                    }
+                    self.set_error(err);
+                }
+            },
+            Msg::Stopped(result) => match result {
+                Ok(state) => {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.set_notice("World saved, pushed and unlocked.");
+                    self.refresh_worlds();
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Eula(result) => match result {
+                Ok(()) => {
+                    self.needs_eula = false;
+                    self.set_notice("EULA accepted. You can start hosting.");
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Bridge(result) => match result {
+                Ok(port) => {
+                    self.bridge_address = Some(format!("localhost:{port}"));
+                    self.set_notice(format!(
+                        "Minecraft LAN bridge is listening on localhost:{port}."
+                    ));
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::BridgeStopped(result) => match result {
+                Ok(()) => {
+                    self.bridge_address = None;
+                    self.set_notice("Bridge stopped.");
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Invited(result) => match result {
+                Ok(invite) => {
+                    self.invite_github.update(cx, |i, cx| {
+                        i.set_value("");
+                        cx.notify();
+                    });
+                    self.set_notice(format!(
+                        "{}: {}. Ask them to open Requests.",
+                        invite.github, invite.collaborator_status
+                    ));
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::MemberRemoved(result) => match result {
+                Ok(()) => {
+                    self.set_notice("Member removed.");
+                    if let Some(id) = self.selected.clone() {
+                        self.open_world(id, cx);
+                    }
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Accepted(result) => match result {
+                Ok(AcceptInviteResult {
+                    world: Some(record),
+                    ..
+                }) => {
+                    self.set_notice("Request accepted. You can join when a friend hosts.");
+                    self.refresh_worlds();
+                    self.open_world(record.repo_name, cx);
+                }
+                Ok(AcceptInviteResult {
+                    needs_browser: true,
+                    browser_url,
+                    message,
+                    ..
+                }) => {
+                    self.browser_url = browser_url;
+                    self.set_notice(message);
+                }
+                Ok(AcceptInviteResult { message, .. }) => self.set_notice(message),
+                Err(err) => self.set_error(err),
+            },
+            Msg::Imported(result) => match result {
+                Ok(record) => {
+                    self.browser_invite = None;
+                    self.browser_url = None;
+                    self.set_notice("Request accepted. You can join when a friend hosts.");
+                    self.refresh_worlds();
+                    self.open_world(record.repo_name, cx);
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::Declined(result) => {
+                if let Err(err) = result {
+                    self.set_error(err);
+                } else {
+                    self.refresh_invites();
+                }
+            }
+            Msg::ConfigSaved(result) => match result {
+                Ok(()) => self.set_notice("Device settings saved."),
+                Err(err) => self.set_error(err),
+            },
+            Msg::PrefsSaved(result) => match result {
+                Ok(()) => self.set_notice("World settings saved."),
+                Err(err) => self.set_error(err),
+            },
+            Msg::Versions(result) => {
+                self.versions_loading = false;
+                match result {
+                    Ok(versions) => {
+                        self.versions = versions;
+                        if self.selected_version.is_none() {
+                            self.selected_version = self
+                                .versions
+                                .iter()
+                                .find(|v| !v.is_snapshot())
+                                .map(|v| v.id.clone());
+                        }
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
+            Msg::ConsoleSent(result) => {
+                if let Err(err) = result {
+                    self.set_error(err);
+                }
+            }
+            Msg::LocalDeleted(result) => match result {
+                Ok(()) => {
+                    self.set_notice("Local copy removed. Join mode can download it again.");
+                    self.refresh_worlds();
+                }
+                Err(err) => self.set_error(err),
+            },
+        }
+        cx.notify();
+    }
+
+    fn apply_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
+        match event {
+            CoreEvent::Progress { task, pct, .. } => {
+                if let Some(item) = self.progress.iter_mut().find(|p| p.task == task) {
+                    item.pct = pct;
+                } else {
+                    self.progress.push(ProgressItem { task, pct });
+                }
+                self.in_flight = self.progress.len();
+            }
+            CoreEvent::ConsoleLine { line, .. } => {
+                self.console.push(line);
+                if self.console.len() > 600 {
+                    self.console.drain(..100);
+                }
+            }
+            CoreEvent::ServerState { status, .. } => {
+                if let Some(world) = &mut self.world {
+                    world.server = status.clone();
+                }
+                if status.phase == ServerPhase::Stopped {
+                    self.lock = None;
+                }
+            }
+            CoreEvent::LockChanged { lock, .. } => self.lock = lock,
+            CoreEvent::WorldsChanged => self.refresh_worlds(),
+            CoreEvent::InvitationsChanged { invitations } => {
+                self.apply(Msg::Invites(Ok(invitations)), cx);
+            }
             CoreEvent::LoggedIn { login } => {
                 self.user = Some(login);
                 self.screen = Screen::Home;
-                self.login.waiting = false;
-                self.login.device_code = None;
+                self.login = LoginUi::default();
                 self.set_notice("Signed in to GitHub.");
+                self.refresh_worlds();
+                self.refresh_invites();
             }
             CoreEvent::LoggedOut => {
                 self.user = None;
                 self.screen = Screen::Login;
+                self.worlds.clear();
+                self.world = None;
             }
             CoreEvent::BridgeState {
-                world,
-                address,
-                detail,
+                address, detail, ..
             } => {
-                if self.selected.as_deref() == Some(&world) {
-                    self.bridge_address = address.clone();
-                    if let Some(detail) = detail {
-                        self.set_notice(detail);
-                    }
-                }
-            }
-            CoreEvent::Error { error, world: None } => {
-                if self.screen == Screen::Login {
-                    self.login.device_code = None;
-                    self.login.waiting = false;
-                    self.login.starting = false;
-                }
-                self.set_error(error);
+                self.bridge_address = address;
+                self.bridge_error = detail;
             }
             CoreEvent::Error { error, .. } => self.set_error(error),
-            CoreEvent::Warning { world, message } => {
-                if world.is_none() || world.as_deref() == self.selected.as_deref() {
-                    self.set_notice(message);
-                }
-            }
+            CoreEvent::Warning { message, .. } => self.set_notice(message),
         }
     }
-}
 
-pub fn spawn_result<T, F, D>(state: &mut State, future: F, done: D)
-where
-    T: Send + 'static,
-    F: Future<Output = std::result::Result<T, Error>> + Send + 'static,
-    D: FnOnce(&mut State, std::result::Result<T, Error>, &mut Tx) + Send + 'static,
-{
-    let handle = state.handle.clone();
-    let rt = state.rt.clone();
-    state.in_flight += 1;
-    rt.spawn(async move {
-        let result = future.await;
-        handle.update(move |s, tx| {
-            s.in_flight = s.in_flight.saturating_sub(1);
-            done(s, result, tx);
+    pub fn world_member_count(&self, card: &WorldCard) -> usize {
+        card.config.as_ref().map(|c| c.members.len()).unwrap_or(0)
+    }
+
+    pub fn demo(
+        scene: &str,
+        core: Core,
+        rt: Arc<Runtime>,
+        tx: UnboundedSender<Msg>,
+        rx: UnboundedReceiver<Msg>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let now = Utc::now();
+        let record = WorldRecord {
+            repo_name: "syncraft-friends-smp".into(),
+            repo_full_name: "alice/syncraft-friends-smp".into(),
+            owner: "alice".into(),
+            name: "Friends SMP".into(),
+            minecraft_version: "1.21.4".into(),
+            added_at: now,
+        };
+        let record2 = WorldRecord {
+            repo_name: "syncraft-builders-united".into(),
+            repo_full_name: "alice/syncraft-builders-united".into(),
+            owner: "alice".into(),
+            name: "Builders United".into(),
+            minecraft_version: "1.20.6".into(),
+            added_at: now,
+        };
+        let mut config = WorldConfig::new_owned("Friends SMP", "1.21.4", "alice");
+        config.members[0].iroh_id = "a1b2c3".into();
+        config.members.push(Member {
+            github: "bob".into(),
+            iroh_id: "d4e5f6".into(),
         });
-    });
-}
-
-pub fn start_event_listener(rt: &Arc<Runtime>, core: Core, handle: AppHandle<State>) {
-    let mut events = core.events();
-    let listener_core = core.clone();
-    rt.spawn(async move {
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            };
-            match event {
-                CoreEvent::WorldsChanged => {
-                    let worlds = listener_core.list_worlds().await;
-                    let handle = handle.clone();
-                    handle.update(move |s, _| {
-                        s.worlds = worlds;
-                    });
-                }
-                CoreEvent::LoggedIn { login } => {
-                    let worlds = listener_core.list_worlds().await;
-                    let handle = handle.clone();
-                    handle.update(move |s, _| {
-                        s.user = Some(login.clone());
-                        s.screen = Screen::Home;
-                        s.login.waiting = false;
-                        s.login.device_code = None;
-                        s.worlds = worlds;
-                        s.set_notice("Signed in to GitHub.");
-                    });
-                    let _ = listener_core.refresh_invites().await;
-                }
-                other => {
-                    handle.update(move |s, _| s.apply_event(other));
+        let config2 = WorldConfig::new_owned("Builders United", "1.20.6", "alice");
+        let lock = LockFile {
+            holder: "alice".into(),
+            device: "Alice-PC".into(),
+            iroh_id: "a1b2c3".into(),
+            session: "demo".into(),
+            started_at: now - ChronoDuration::minutes(24),
+        };
+        let state = WorldState {
+            record: record.clone(),
+            config: config.clone(),
+            lock: Some(lock.clone()),
+            server: ServerStatus {
+                phase: ServerPhase::Running,
+                detail: Some("Bridge ready".into()),
+                exit_code: None,
+            },
+            sync: SyncStatus {
+                has_clone: true,
+                clean: true,
+                ahead: 0,
+                behind: 0,
+                branch: Some("main".into()),
+                last_commit: Some("1a2b3c4 syncraft: save world and release host lock".into()),
+                detail: None,
+            },
+            bridge_location: Some("localhost:25565".into()),
+            local_copy: true,
+        };
+        let user = syncraft_core::github::auth::GithubUser {
+            login: "alice".into(),
+            id: 1,
+            name: Some("Alice".into()),
+            avatar_url: None,
+            html_url: None,
+        };
+        let health = CoreHealth {
+            git_version: Some("git version 2.45.2".into()),
+            git_error: None,
+            github_configured: true,
+            user: Some(user.clone()),
+            data_dir: "/home/alice/.local/share/syncraft".into(),
+            device_name: "Alice-PC".into(),
+            iroh_id: Some("demo-device-iroh-public-key".into()),
+            iroh_error: None,
+        };
+        let mut app = Self {
+            core,
+            rt,
+            tx,
+            screen: Screen::Home,
+            tab: WorldTab::Play,
+            user: Some(user),
+            health: Some(health),
+            config: DeviceConfig {
+                device_name: "Alice-PC".into(),
+                default_ram_mb: 4096,
+                force_takeover_hours: 12,
+                include_snapshots: false,
+                theme: ThemeMode::Dark,
+                ..DeviceConfig::default()
+            },
+            worlds: vec![
+                WorldCard {
+                    record: record.clone(),
+                    config: Some(config.clone()),
+                    lock: Some(lock.clone()),
+                    local_copy: true,
+                    server: state.server.clone(),
+                },
+                WorldCard {
+                    record: record2,
+                    config: Some(config2),
+                    lock: None,
+                    local_copy: true,
+                    server: ServerStatus::default(),
+                },
+            ],
+            selected: Some(record.repo_name.clone()),
+            world: Some(state),
+            needs_eula: false,
+            lock: Some(lock),
+            bridge_address: Some("localhost:25565".into()),
+            bridge_error: None,
+            invitations: vec![PendingInvite {
+                id: 1,
+                repo_full_name: "bob/syncraft-bobs-world".into(),
+                owner: "bob".into(),
+                inviter: "bob".into(),
+                html_url: "https://github.com/bob/syncraft-bobs-world/invitations".into(),
+                created_at: Some((now - ChronoDuration::hours(2)).to_rfc3339()),
+            }],
+            versions: Vec::new(),
+            versions_loading: false,
+            include_snapshots: false,
+            selected_version: Some("1.21.4".into()),
+            login: LoginUi::default(),
+            browser_url: None,
+            browser_invite: None,
+            error: None,
+            notice: None,
+            in_flight: 0,
+            progress: Vec::new(),
+            console: vec![
+                "[12:00:01] [Server thread/INFO]: Starting minecraft server version 1.21.4".into(),
+                "[12:00:03] [Server thread/INFO]: Preparing level \"world\"".into(),
+                "[12:00:04] [Server thread/INFO]: Done (2.841s)! For help, type \"help\"".into(),
+                "[12:00:18] [Server thread/INFO]: Alice joined the game".into(),
+                "[12:01:02] [Server thread/INFO]: Bob joined the game".into(),
+            ],
+            confirm_delete: false,
+            confirm_force: false,
+            confirm_remove: None,
+            theme_mode: ThemeMode::Dark,
+            theme: Theme::dark(),
+            demo: true,
+            load_generation: 0,
+            new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "Weekend Realm")),
+            new_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
+            version_input: cx.new(|cx| TextInput::new(cx, "1.21.4", "1.21.4")),
+            console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
+            invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "charlie")),
+            server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
+            world_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
+            motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "Friends only")),
+            device_name: cx.new(|cx| TextInput::new(cx, "This device", "Alice-PC")),
+            force_hours: cx.new(|cx| TextInput::new(cx, "12", "12")),
+        };
+        cx.spawn(async move |this, cx| {
+            let mut rx = rx;
+            while let Some(msg) = rx.recv().await {
+                if this.update(cx, |this, cx| this.apply(msg, cx)).is_err() {
+                    break;
                 }
             }
+        })
+        .detach();
+        match scene {
+            "login" => {
+                app.user = None;
+                app.screen = Screen::Login;
+            }
+            "login-code" => {
+                app.user = None;
+                app.screen = Screen::Login;
+                app.login.waiting = true;
+                app.login.device_code = Some(syncraft_core::github::auth::DeviceCode {
+                    device_code: syncraft_core::secret::SecretString::new("demo"),
+                    user_code: "ABCD-EFGH".into(),
+                    verification_uri: "https://github.com/login/device".into(),
+                    expires_in: 900,
+                    interval: 5,
+                });
+            }
+            "offline" => {
+                app.error = Some(UiError {
+                    message: "GitHub is unreachable. Check your connection and try again.".into(),
+                    action: None,
+                });
+            }
+            "new-world" => app.screen = Screen::NewWorld,
+            "world-play" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Play;
+            }
+            "world-console" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Console;
+            }
+            "world-members" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Members;
+            }
+            "world-settings" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Settings;
+            }
+            "invitations" => app.screen = Screen::Requests,
+            "settings" => app.screen = Screen::Settings,
+            "error" => {
+                app.error = Some(UiError {
+                    message: "A non-fast-forward push was rejected. Your local save was kept."
+                        .into(),
+                    action: Some("Retry when the other host has finished.".into()),
+                });
+            }
+            "home-light" => {
+                app.theme = Theme::light();
+                app.theme_mode = ThemeMode::Light;
+            }
+            _ => {}
         }
-    });
-}
-
-pub fn start_poll_loop(rt: &Arc<Runtime>, core: Core, handle: AppHandle<State>) {
-    rt.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let _ = core.refresh_invites().await;
-            let worlds = core.refresh_all_remote_states().await;
-            let handle = handle.clone();
-            handle.update(move |s, _| {
-                if !s.demo {
-                    if let Some(selected) = &s.selected
-                        && let Some(card) = worlds.iter().find(|w| &w.record.repo_name == selected)
-                    {
-                        s.lock = card.lock.clone();
-                        if let Some(world) = &mut s.world {
-                            world.lock = card.lock.clone();
-                        }
-                    }
-                    s.worlds = worlds;
-                }
-            });
-        }
-    });
-}
-
-fn watch_bridge(state: &mut State, world: String) {
-    let core = state.core.clone();
-    let handle = state.handle.clone();
-    state.rt.spawn(async move {
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let err = core.bridge_error(&world).await;
-            let handle = handle.clone();
-            let watch_id = world.clone();
-            handle.update(move |s, _| {
-                if s.selected.as_deref() == Some(watch_id.as_str()) {
-                    s.bridge_error = err;
-                }
-            });
-        }
-    });
-}
-
-pub fn on_quit(s: &mut State, _: &mut Tx) {
-    if s.demo {
-        return;
+        app
     }
-    let core = s.core.clone();
-    s.rt.block_on(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(90), core.shutdown()).await;
-    });
 }

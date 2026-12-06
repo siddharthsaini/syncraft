@@ -2,7 +2,7 @@
 
 **Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
 
-Syncraft is a cross-platform Rust desktop app (Rune UI) that creates a private GitHub repository per
+Syncraft is a cross-platform Rust desktop app (GPUI Fast UI) that creates a private GitHub repository per
 world, downloads the official vanilla Minecraft server and a matching Temurin JRE, takes a Git-backed
 host lock, and bridges players through iroh peer-to-peer QUIC. The Minecraft server itself binds only
 to `127.0.0.1`; nobody exposes a public port.
@@ -24,9 +24,11 @@ to `127.0.0.1`; nobody exposes a public port.
   line-ending protection, and 50 MB warnings / 100 MB hard blocks.
 - iroh bridge: members-only ALPN gate, host-side TCP forwarding, localhost client listener with port
   fallback, reconnect after host restart.
-- Rune UI for login, worlds, new world, Play/Console/Members/Settings tabs, invitations and global
-  settings, with **System / Light / Dark** themes, scrollable pages, wrapped copy, generous spacing
-  and macOS traffic-light clearance. Every screen has a deterministic headless snapshot.
+- GPUI Fast UI for login, worlds, new world, Play/Console/Members/Settings tabs, requests and global
+  settings, with **System / Light / Dark** themes, scrollable pages, wrapped copy and generous spacing.
+  The visual direction follows Horizon's dark violet glass and rail layout, built with GPUI Fast
+  0.1.20. The old Rune frontend remains as an experimental crate with its own workspace
+  ([README](crates/syncraft-rune/README.md)). Every GPUI screen has a deterministic headless snapshot.
 - No telemetry, no webview, no Electron, no client secret in the binary.
 
 ## Requirements
@@ -34,10 +36,12 @@ to `127.0.0.1`; nobody exposes a public port.
 - Rust 1.100+ stable (CI pins 1.100.0).
 - **Git** on `PATH`. Syncraft checks at startup and offers an install link if it is missing.
 - A GitHub account and a human-registered **GitHub App** (see below) to use the sync features.
-- Linux build dependencies: `libxkbcommon-dev`, `libwayland-dev`, `libxkbcommon-x11-0`,
-  `libx11-dev`, `libxcursor-dev`, `libxi-dev`, `libxrandr-dev`, `libxinerama-dev`,
-  `libvulkan1`, `mesa-vulkan-drivers`, `libasound2-dev`, `pkg-config`.
-  macOS and Windows need no extra system development packages beyond Rust and Git.
+- GPUI Fast system packages on Linux: `libxkbcommon-dev`, `libxkbcommon-x11-dev`,
+  `libwayland-dev`, `libfontconfig1-dev`, `libx11-dev`, `libx11-xcb-dev`, `libxcursor-dev`,
+  `libxi-dev`, `libxrandr-dev`, `libxinerama-dev`, `libvulkan1`, `libvulkan-dev`,
+  `mesa-vulkan-drivers`, `libasound2-dev`, `pkg-config`.
+  macOS and Windows need no extra system development packages beyond Rust and Git. On macOS,
+  `runtime_shaders` is enabled so the app builds without Xcode's `metal` compiler.
 
 ## GitHub App setup (release builder, once)
 
@@ -126,6 +130,12 @@ Headless UI renders (also used for the images in this README):
 scripts/render-screens.sh
 ```
 
+Run the experimental Rune frontend:
+
+```sh
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml
+```
+
 Real vanilla server smoke test (downloads the jar/JRE if not cached, starts the server, sends `stop`):
 
 ```sh
@@ -171,11 +181,12 @@ stop/save/push before exiting.
 
 ```
 syncraft/
-  crates/syncraft-core/   # all logic; no Rune/UI dependency
+  crates/syncraft-core/   # all logic; no UI dependency
     src/mojang.rs jre.rs server/ github/ sync/ members.rs net/
     examples/run_server.rs
     tests/network.rs
-  crates/syncraft-app/    # thin Rune UI: main.rs, state.rs, view.rs
+  crates/syncraft-app/    # primary GPUI Fast client: main.rs, state.rs, ui.rs, input.rs, theme.rs
+  crates/syncraft-rune/   # experimental Rune frontend, separate workspace
   docs/FINDINGS.md        # verified API facts, deviations, acceptance evidence
   docs/screens/           # deterministic headless renders
   config/app.example.toml

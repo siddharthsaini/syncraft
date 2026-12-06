@@ -1,21 +1,27 @@
-//! Syncraft desktop app. The Rune layer is deliberately thin: every operation goes through
-//! `syncraft-core` and every screen is a projection of `State`.
+//! Syncraft desktop application, built with GPUI Fast.
 
 #![forbid(unsafe_code)]
 
+mod input;
 mod state;
-mod view;
+mod theme;
+mod ui;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc::unbounded_channel;
 
-use rune::{App, AppSpec, ColorScheme};
-use syncraft_core::config::ThemeMode;
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_platform::application;
 use syncraft_core::github::auth::NoopTokenStore;
+use syncraft_core::github::auth::TokenStore;
 use syncraft_core::paths::DataPaths;
 use syncraft_core::{Core, CoreOptions};
 
-/// Log to the terminal and to `<data>/logs/syncraft.log` without adding a logging dependency.
+use crate::state::{Msg, SyncraftApp};
+use crate::theme::Theme;
+
 #[derive(Clone)]
 struct TeeWriter {
     file: Arc<Mutex<std::fs::File>>,
@@ -80,9 +86,73 @@ fn init_logging() {
     }
 }
 
+fn snake_args() -> (Option<String>, Option<String>) {
+    let args: Vec<String> = std::env::args().collect();
+    let scene = args
+        .iter()
+        .position(|a| a == "--scene")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let snap = args
+        .iter()
+        .position(|a| a == "--snap")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    (scene, snap)
+}
+
+fn run_headless(
+    scene: String,
+    snap: String,
+    core: Core,
+    runtime: Arc<tokio::runtime::Runtime>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Msg>,
+) -> anyhow::Result<()> {
+    use gpui::{HeadlessAppContext, px, size};
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut ctx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
+        gpui_platform::current_headless_renderer()
+    });
+    ctx.allow_parking();
+    let app = ctx.open_window(size(px(1180.0), px(760.0)), move |_window, cx| {
+        cx.new(|cx| SyncraftApp::demo(&scene, core, runtime, tx, rx, cx))
+    })?;
+    ctx.simulate_window_scale_factor_change(app.into(), 1.0);
+    ctx.advance_clock(Duration::from_millis(250));
+    ctx.run_until_parked();
+    ctx.update_window(app.into(), |_, window, _| window.refresh())?;
+    ctx.run_until_parked();
+    let image = ctx.capture_screenshot(app.into())?;
+    image.save(&snap)?;
+    // GPUI Fast's headless Metal path tiles at half height and leaves a one-pixel seam.
+    // Smooth only that capture row so documentation images match the live window.
+    if let Ok(image) = image::open(&snap) {
+        let mut rgba = image.to_rgba8();
+        let y = rgba.height() / 2;
+        if y > 0 && y + 1 < rgba.height() {
+            for x in 0..rgba.width() {
+                let above = *rgba.get_pixel(x, y - 1);
+                let below = *rgba.get_pixel(x, y + 1);
+                let blended = image::Rgba([
+                    ((above[0] as u16 + below[0] as u16) / 2) as u8,
+                    ((above[1] as u16 + below[1] as u16) / 2) as u8,
+                    ((above[2] as u16 + below[2] as u16) / 2) as u8,
+                    255,
+                ]);
+                rgba.put_pixel(x, y, blended);
+            }
+        }
+        rgba.save(&snap)?;
+    }
+    println!("rendered {snap}");
+    Ok(())
+}
+
 fn main() {
     init_logging();
-
+    let (scene, snap) = snake_args();
+    let headless = scene.is_some();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("syncraft-core")
@@ -94,17 +164,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let headless = std::env::args().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--snap" | "--tree" | "--html" | "--script" | "--trace" | "--strip" | "--video"
-        ) || arg.starts_with("--snap=")
-            || arg.starts_with("--tree=")
-    });
     let core = match runtime.block_on(Core::load(CoreOptions {
         allow_browser_open: !headless,
-        token_store: headless
-            .then(|| Arc::new(NoopTokenStore) as Arc<dyn syncraft_core::github::auth::TokenStore>),
+        token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
         ..CoreOptions::default()
     })) {
         Ok(core) => core,
@@ -117,42 +179,74 @@ fn main() {
         }
     };
     let runtime = Arc::new(runtime);
-
-    let scenes = &[
-        ("login", view::scene_login as fn(&mut state::State)),
-        ("login-code", view::scene_login_code),
-        ("offline", view::scene_offline),
-        ("home", view::scene_home),
-        ("home-light", view::scene_home_light),
-        ("new-world", view::scene_new_world),
-        ("world-play", view::scene_world_play),
-        ("world-console", view::scene_world_console),
-        ("world-members", view::scene_world_members),
-        ("world-settings", view::scene_world_settings),
-        ("invitations", view::scene_invitations),
-        ("settings", view::scene_settings),
-        ("error", view::scene_error),
-    ];
-    let spec = AppSpec::<state::State> {
-        scenes,
-        min_size: Some((1080.0, 700.0)),
-        ..AppSpec::new("Syncraft", (1180.0, 760.0), || unreachable!(), view::view)
-    };
+    let (tx, rx) = unbounded_channel::<Msg>();
+    if let (Some(scene), Some(snap)) = (scene.clone(), snap.clone()) {
+        if let Err(err) = run_headless(scene, snap, core, runtime, tx, rx) {
+            eprintln!("Syncraft snapshot failed: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let startup_theme = runtime.block_on(core.config()).theme;
-    let app = App::new(spec).color_scheme(match startup_theme {
-        ThemeMode::System => ColorScheme::System,
-        ThemeMode::Light => ColorScheme::Light,
-        ThemeMode::Dark => ColorScheme::Dark,
-    });
-    let handle = app.handle();
-    state::start_event_listener(&runtime, core.clone(), handle.clone());
-    state::start_poll_loop(&runtime, core.clone(), handle.clone());
 
-    let boot_handle = handle.clone();
-    app.init(move || state::State::new(core, runtime, handle))
-        .on_ready(move |_| {
-            boot_handle.update(|s, _| s.bootstrap_remote());
-        })
-        .on_quit(state::on_quit)
-        .run();
+    let event_core = core.clone();
+    let event_tx = tx.clone();
+    runtime.spawn(async move {
+        let mut events = event_core.events();
+        while let Ok(event) = events.recv().await {
+            if event_tx.send(Msg::Event(event)).is_err() {
+                break;
+            }
+        }
+    });
+    let poll_core = core.clone();
+    let poll_tx = tx.clone();
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let _ = poll_core.refresh_invites().await;
+            let _ = poll_tx.send(Msg::Worlds(poll_core.refresh_all_remote_states().await));
+        }
+    });
+
+    application().run(move |cx: &mut App| {
+        let theme = Theme::for_mode(startup_theme, gpui::WindowAppearance::Dark);
+        cx.set_global(theme);
+        let app = if let Some(scene) = scene.clone() {
+            let core = core.clone();
+            let runtime = runtime.clone();
+            let tx = tx.clone();
+            cx.new(|cx| SyncraftApp::demo(&scene, core, runtime, tx, rx, cx))
+        } else {
+            let core = core.clone();
+            let runtime = runtime.clone();
+            let tx = tx.clone();
+            cx.new(|cx| SyncraftApp::new(core, runtime, tx, rx, cx))
+        };
+        if !app.read(cx).demo {
+            app.update(cx, |app, _| app.bootstrap());
+        }
+        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.0), px(600.0))),
+                app_id: Some("syncraft".into()),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Syncraft".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                ..Default::default()
+            },
+            |_window, cx| {
+                let _ = cx;
+                app
+            },
+        )
+        .expect("open Syncraft window");
+        cx.activate(true);
+    });
 }

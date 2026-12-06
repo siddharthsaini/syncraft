@@ -1,17 +1,19 @@
 [package]
 name = "syncraft-app"
-description = "Syncraft desktop application"
+description = "Syncraft desktop application (GPUI Fast)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1"
 chrono.workspace = true
+gpui = { package = "gpui-fast", version = "=0.1.20" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.20", features = ["wayland", "x11", "font-kit", "runtime_shaders", "test-support"] }
 open.workspace = true
-rune = { workspace = true, default-features = true }
-rune-kit.workspace = true
 syncraft-core = { path = "../syncraft-core" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }

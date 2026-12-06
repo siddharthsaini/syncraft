@@ -5,3 +5,4 @@ target/
 .run-server-data/
 config/app.toml
 run-server-data/
+.reference/

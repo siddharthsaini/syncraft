@@ -905,19 +905,19 @@ variables or fixture files inside the function, or build the fixture in `init`. 
 
 ```sh
 # List the scene names (and JSON for tooling):
-cargo run -p syncraft-app -- --list-scenes
-cargo run -p syncraft-app -- --list-scenes --json
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --list-scenes
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --list-scenes --json
 
 # Render a scene offscreen to PNG (no window, deterministic virtual clock):
-cargo run -p syncraft-app -- --snap target/ui-default.png --scene default --size 1100x720 --scale 2
-cargo run -p syncraft-app -- --snap target/ui-filled.png --scene populated --theme dark --settle
-cargo run -p syncraft-app -- --snap target/ui-dialog.png --scene dialog-open --at 0.4
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --snap target/ui-default.png --scene default --size 1100x720 --scale 2
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --snap target/ui-filled.png --scene populated --theme dark --settle
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --snap target/ui-dialog.png --scene dialog-open --at 0.4
 
 # Inspect the element tree / styles / a11y instead of pixels:
-cargo run -p syncraft-app -- --tree target/ui-tree.json --scene populated --settle
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --tree target/ui-tree.json --scene populated --settle
 
 # Replay input against the mock state, then snap a later frame:
-cargo run -p syncraft-app -- --script scripts/form.json --snap target/ui-form.png --at 0.8 --settle
+cargo run --manifest-path crates/syncraft-rune/Cargo.toml -- --script scripts/form.json --snap target/ui-form.png --at 0.8 --settle
 ```
 
 Flags from `crates/rune/src/tooling/flags.rs`:

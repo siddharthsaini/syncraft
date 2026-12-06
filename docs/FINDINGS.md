@@ -10,8 +10,9 @@ GitHub App and two GitHub accounts; the implementation includes the documented f
 | Thing | Pin / observation |
 |---|---|
 | Rust | 1.100.0 stable (CI pin; no local rustup override) |
-| Rune | `github.com/anomalyco/rune` rev `b07a38725d17af9ca1fb7851429f1864c97af91d` (the `dev` branch tip inspected on 2026-12-06) |
-| Rune patches | All nine `[patch.crates-io]` entries from Rune's root manifest are copied at the same rev: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita`, `parley_engine`, `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix` |
+| GPUI Fast | crates.io `gpui-fast` / `gpui-fast-platform` 0.1.20 (pinned) |
+| Rune (experimental) | `github.com/anomalyco/rune` rev `b07a38725d17af9ca1fb7851429f1864c97af91d` |
+| Rune patches | In `crates/syncraft-rune/Cargo.toml` only; the primary GPUI workspace has no Rune patches |
 | iroh | 1.6.0 |
 | keyring | 4.2.0 |
 | GitHub API version header | `2026-03-10` |
@@ -19,9 +20,9 @@ GitHub App and two GitHub accounts; the implementation includes the documented f
 | Minecraft | Mojang `version_manifest_v2.json`; tested with 1.21.4 |
 | Java | Eclipse Temurin, resolved from Adoptium API v3; tested with Temurin 21.0.13.1 |
 
-Rune's README is correct that patches are not inherited from a git dependency. Copying the
-nine entries into the workspace root works. `cargo check`, headless render, tests and clippy
-all pass with the pin.
+Rune's README is correct that patches are not inherited from a git dependency. The nine entries are
+kept in the experimental crate's own workspace, isolated from GPUI. `cargo check` for that workspace
+passes with the pin. The primary GPUI workspace has no Rune patches.
 
 ## GitHub App spike (plan §2)
 
@@ -222,33 +223,42 @@ Verified against the actual crate source and by running in-process tests:
 - Tests in `net::bridge_tests` cover: end-to-end TCP echo through two endpoints, a non-member id
   being rejected with no echo, and reconnect after the host restarts.
 
-## Rune UI (plan §6, §7 M7)
+## GPUI Fast UI (primary) and Rune (experimental)
 
-- Rune builds from the pinned `dev` rev and renders headlessly (`--snap`). The UI uses `rune-kit`
-  components (`Select`, `TextInput`, `Button`, `Progress`, `SegmentedControl`, `Callout`, `Switch`,
-  `Badge`) rather than hand-building every primitive. This is an intentional deviation: the plan
-  allowed building minimal missing components, but Rune's own `rune-kit` contains them at this rev.
-- The Rune layer is thin. `syncraft-app/src/state.rs` owns screen state, spawns core futures on a
-  Tokio runtime, and applies `CoreEvent`s through `AppHandle::update`. All decisions and I/O live in
-  `syncraft-core`. Quitting the app runs a 90-second graceful shutdown that stops servers, saves,
-  pushes and releases locks before the process exits.
-- The main content column is a single-child Rune scroll viewport with padding on the content column
-  (Rune measures the first child). Pages therefore start at the top, grow naturally, and scroll only
-  when taller than the window. Long descriptions wrap and identifiers truncate instead of
-  overflowing. The macOS sidebar has a 42 pt top inset so the native red/yellow/green traffic lights
-  never overlap the Syncraft mark.
+- The primary client is `crates/syncraft-app`, built on **GPUI Fast** 0.1.20 (`gpui-fast` and
+  `gpui-fast-platform`). The reference implementations inspected for this pass are
+  `longbridge/gpui-fast` and `the original launcher repository`; neither is vendored into the
+  repository. The visual language follows Horizon's dark violet glass, wide cards, rail navigation
+  and restrained typography, without copying its launcher-specific code.
+- macOS builds enable GPUI Fast's `runtime_shaders` feature. This compiles the Metal shaders at
+  runtime through the Metal framework, so a development machine with only Command Line Tools (no
+  `metal` compiler from Xcode) can still build and run the app.
+- The app state lives in `syncraft-app/src/state.rs`; every operation still goes through
+  `syncraft-core`. A Tokio runtime owns core futures and an unbounded Tokio mailbox wakes the GPUI
+  entity when a result or core event arrives. Core events (console lines, lock changes, server state,
+  invitations, auth) update the same entity, so there is no UI-owned business logic and no idle
+  polling redraw.
+- `crates/syncraft-rune` is the previous Rune client, moved to its own workspace with its own
+  Rune-specific `[patch.crates-io]` table. It is kept buildable as an experiment and rendered with
+  `scripts/render-rune-screens.sh`; it is not the default client and is not in the root workspace.
+- The GPUI shell has a fixed left rail, a top bar with Home/Requests/Settings, a GitHub account chip,
+  and a scrolling page column. All pages share one scroll viewport; long copy wraps and identifiers
+  truncate instead of overflowing. The macOS window uses the native titlebar, so the traffic lights
+  never cross app content.
 - Appearance is persisted per device as `system`, `light` or `dark`. The content palette switches
-  immediately; `App::color_scheme` applies the saved choice to native window chrome at launch and
-  `Tx::set_color_scheme` applies it when changed in Global Settings. Headless runs use an isolated
-  no-op token store so a Keychain prompt can never block a snapshot.
-- Every screen has a deterministic scene and a rendered PNG in `docs/screens/`: login (button),
-  login-code, offline, home, home-light, new world, world Play, Console, Members, Settings, invitations, global
-  settings, and an error state. Reproduce with `scripts/render-screens.sh`.
+  immediately. The native title bar follows the OS; the content keeps AA-readable ink in light mode
+  rather than inverting the dark palette mechanically.
+- Screens are deterministic demo scenes rendered headlessly through GPUI Fast's
+  `HeadlessAppContext` + Metal headless renderer at 1x: login, login-code, offline, home, home-light,
+  new world, world Play/Console/Members/Settings, requests, global settings and error. The renderer's
+  half-height tile seam is smoothed only in the captured PNG. Reproduce with
+  `scripts/render-screens.sh`.
+- The Rune client still has its own snapshots under `docs/rune-screens/` when the experimental script
+  is run. The primary screenshots in `docs/screens/` are GPUI.
 - The app stores its data via `directories` under `<data>/syncraft`; `SYNCRAFT_DATA_DIR` overrides
-  the location for portable/test use. Quitting runs a synchronous graceful shutdown (`on_quit`) that
-  stops hosting and releases locks before the process exits; a 90-second cap prevents an indefinite
-  hang. App tracing goes to both stderr and `<data>/logs/syncraft.log`; server output goes to
-  `<data>/logs/<world>.log`. Neither path logs tokens or telemetry.
+  the location for portable/test use. App tracing goes to both stderr and
+  `<data>/logs/syncraft.log`; server output goes to `<data>/logs/<world>.log`. Neither path logs
+  tokens or telemetry.
 
 ## Unverified live / blockers
 
@@ -263,7 +273,7 @@ Verified against the actual crate source and by running in-process tests:
   cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
 - **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
   on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
-- The app was release-built locally on macOS (`cargo build --workspace --release`, 57 MB binary).
+- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 36 MB binary).
   It is not code-signed/notarized; CI builds release artifacts but does not sign them.
 
 ## Security invariants

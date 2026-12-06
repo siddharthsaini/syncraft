@@ -30,9 +30,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
-            libvulkan1 mesa-vulkan-drivers libasound2-dev pkg-config
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers libasound2-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -54,6 +54,10 @@ jobs:
 
       - name: Build release
         run: cargo build --workspace --release
+
+      - name: Check experimental Rune frontend
+        if: runner.os == 'macOS'
+        run: cargo check --manifest-path crates/syncraft-rune/Cargo.toml
 
       - name: Headless UI smoke render
         if: runner.os == 'Linux'
