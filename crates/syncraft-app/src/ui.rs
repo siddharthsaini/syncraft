@@ -376,6 +376,9 @@ impl SyncraftApp {
             .border_r_1()
             .border_color(theme.border_soft())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.demo {
+                    return;
+                }
                 if this.sidebar_hovered != *hovered {
                     this.sidebar_hovered = *hovered;
                     cx.notify();
@@ -543,9 +546,8 @@ impl SyncraftApp {
             .map(|u| u.login.clone())
             .unwrap_or_default();
         let busy = self.busy.clone();
-        let menu_open = self.account_menu_open;
         let current = format!("{eyebrow} · {page}");
-        let mut bar = div()
+        div()
             .relative()
             .flex()
             .items_center()
@@ -636,67 +638,84 @@ impl SyncraftApp {
                                 .on_click(cx.listener(|this, _, _, _| this.start_login())),
                         )
                     }),
-            );
-        if menu_open && !user.is_empty() {
-            let login = user.clone();
-            bar = bar.child(
+            )
+    }
+
+    fn account_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| u.login.clone())
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top(px(54.0))
+            .right(px(22.0))
+            .w(px(236.0))
+            .p(px(8.0))
+            .rounded(px(14.0))
+            .bg(theme.page_deep)
+            .border_1()
+            .border_color(theme.border_soft())
+            .shadow_lg()
+            .occlude()
+            .child(
                 div()
-                    .absolute()
-                    .top(px(50.0))
-                    .right(px(22.0))
-                    .w(px(236.0))
-                    .p(px(8.0))
-                    .rounded(px(14.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.border_soft())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(9.0))
+                    .pb(px(10.0))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .p(px(9.0))
-                            .pb(px(10.0))
-                            .child(
-                                text(12.5, theme.ink)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("@{login}")),
-                            )
-                            .child(text(10.0, theme.mint).child("GitHub connected")),
+                        text(12.5, theme.ink)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("@{user}")),
                     )
-                    .child(menu_item(
-                        theme,
-                        "github-profile",
-                        "GitHub profile",
-                        cx.listener({
-                            let login = login.clone();
-                            move |this, _, _, _| {
-                                this.account_menu_open = false;
-                                this.open_url(format!("https://github.com/{login}"));
-                            }
-                        }),
-                    ))
-                    .child(menu_item(
-                        theme,
-                        "github-app",
-                        "Manage GitHub App",
-                        cx.listener(|this, _, _, _| {
-                            this.account_menu_open = false;
-                            this.open_url("https://github.com/settings/installations".into());
-                        }),
-                    ))
-                    .child(menu_item(
-                        theme,
-                        "sign-out",
-                        "Sign out",
-                        cx.listener(|this, _, _, _| {
-                            this.account_menu_open = false;
-                            this.logout();
-                        }),
-                    )),
-            );
-        }
-        bar
+                    .child(text(10.0, theme.mint).child("GitHub connected")),
+            )
+            .child(menu_item(
+                theme,
+                "github-profile",
+                "GitHub profile",
+                cx.listener({
+                    let login = user.clone();
+                    move |this, _, _, _| {
+                        this.account_menu_open = false;
+                        this.open_url(format!("https://github.com/{login}"));
+                    }
+                }),
+            ))
+            .child(menu_item(
+                theme,
+                "github-app",
+                "GitHub settings",
+                cx.listener(|this, _, _, _| {
+                    this.account_menu_open = false;
+                    this.open_url(
+                        "https://github.com/settings/connections/applications/Iv23li5LAvR6NvPq92G3"
+                            .into(),
+                    );
+                }),
+            ))
+            .child(menu_item(
+                theme,
+                "github-install",
+                "Manage installation",
+                cx.listener(|this, _, _, _| {
+                    this.account_menu_open = false;
+                    this.open_url("https://github.com/settings/installations".into());
+                }),
+            ))
+            .child(menu_item(
+                theme,
+                "sign-out",
+                "Sign out",
+                cx.listener(|this, _, _, _| {
+                    this.account_menu_open = false;
+                    this.logout();
+                }),
+            ))
     }
 
     fn page(&mut self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
@@ -2878,6 +2897,9 @@ impl Render for SyncraftApp {
                         .child(page),
                 ),
             );
+            if self.account_menu_open && self.user.is_some() {
+                root = root.child(self.account_menu(cx));
+            }
         }
         if let Some(label) = busy {
             root = root.child(busy_toast(theme, label));

@@ -1572,6 +1572,12 @@ impl SyncraftApp {
                 app.theme = Theme::light();
                 app.theme_mode = ThemeMode::Light;
             }
+            "home-hover" => {
+                app.sidebar_hovered = true;
+            }
+            "account-menu" => {
+                app.account_menu_open = true;
+            }
             _ => {}
         }
         app
