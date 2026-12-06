@@ -34,6 +34,41 @@ pub struct Member {
     pub iroh_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerformanceSnapshot {
+    pub hosting: bool,
+    pub server_pid: Option<u32>,
+    pub server_cpu_pct: Option<f32>,
+    pub server_ram_mb: Option<u64>,
+    pub allocated_ram_mb: u32,
+    pub uptime_secs: Option<u64>,
+    pub system_cpu_pct: f32,
+    pub system_used_ram_mb: u64,
+    pub system_total_ram_mb: u64,
+    pub cpu_cores: usize,
+    pub world_disk_bytes: u64,
+    pub console_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorldSettings {
+    pub hardcore: bool,
+    pub online_mode: bool,
+    pub pvp: bool,
+    pub allow_flight: bool,
+}
+
+impl Default for NewWorldSettings {
+    fn default() -> Self {
+        Self {
+            hardcore: false,
+            online_mode: true,
+            pvp: true,
+            allow_flight: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorldConfig {
     #[serde(default = "world_schema")]

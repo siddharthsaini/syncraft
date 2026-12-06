@@ -124,6 +124,103 @@ fn divider(theme: Theme) -> gpui::Div {
     div().w_full().h(px(1.0)).bg(theme.border_soft())
 }
 
+fn perf_metric_card(
+    theme: Theme,
+    label: &'static str,
+    value: String,
+    detail: String,
+    bar: Option<(f32, Hsla)>,
+) -> gpui::Div {
+    let mut c = card(theme)
+        .w(px(350.0))
+        .gap(px(8.0))
+        .child(
+            text(11.0, theme.faint)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(
+            text(20.0, theme.ink)
+                .font_weight(FontWeight::BOLD)
+                .child(value),
+        )
+        .child(text(11.5, theme.muted).child(detail));
+    if let Some((pct, color)) = bar {
+        c = c.child(
+            div()
+                .w_full()
+                .h(px(6.0))
+                .rounded_full()
+                .bg(theme.panel_hover)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(pct.clamp(0.0, 1.0)))
+                        .rounded_full()
+                        .bg(color),
+                ),
+        );
+    }
+    c
+}
+
+fn setting_checkbox(
+    theme: Theme,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    checked: bool,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(9.0))
+        .cursor_pointer()
+        .bg(if checked {
+            theme.accent.opacity(0.14)
+        } else {
+            theme.page_deep
+        })
+        .border_1()
+        .border_color(if checked {
+            theme.accent.opacity(0.50)
+        } else {
+            theme.border_soft()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.0))
+                .rounded(px(4.0))
+                .bg(if checked {
+                    theme.accent
+                } else {
+                    theme.panel_hover
+                })
+                .border_1()
+                .border_color(if checked {
+                    theme.accent
+                } else {
+                    theme.border_soft()
+                })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.on_accent)
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            text(12.0, if checked { theme.ink } else { theme.muted })
+                .font_weight(FontWeight::MEDIUM)
+                .child(label),
+        )
+}
+
 fn field_label(theme: Theme, value: impl Into<SharedString>) -> gpui::Div {
     text(12.0, theme.muted)
         .font_weight(FontWeight::MEDIUM)
@@ -1027,6 +1124,57 @@ impl SyncraftApp {
                             .child(text(11.0, theme.faint).child("4096 is a good start for a few friends."))
                             .child(div().w(px(220.0)).child(self.new_ram.clone())),
                     )
+                    .child(divider(theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(9.0))
+                            .child(field_label(theme, "Basic settings"))
+                            .child(text(11.0, theme.faint).child("Saved to server.properties when the world is created."))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.0))
+                                    .child(setting_checkbox(
+                                        theme,
+                                        "new-hardcore",
+                                        "Hardcore mode",
+                                        self.new_settings.hardcore,
+                                    ).on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_settings.hardcore = !this.new_settings.hardcore;
+                                        cx.notify();
+                                    })))
+                                    .child(setting_checkbox(
+                                        theme,
+                                        "new-online-mode",
+                                        "Online authentication required",
+                                        self.new_settings.online_mode,
+                                    ).on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_settings.online_mode = !this.new_settings.online_mode;
+                                        cx.notify();
+                                    })))
+                                    .child(setting_checkbox(
+                                        theme,
+                                        "new-pvp",
+                                        "PvP enabled",
+                                        self.new_settings.pvp,
+                                    ).on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_settings.pvp = !this.new_settings.pvp;
+                                        cx.notify();
+                                    })))
+                                    .child(setting_checkbox(
+                                        theme,
+                                        "new-allow-flight",
+                                        "Allow flight",
+                                        self.new_settings.allow_flight,
+                                    ).on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_settings.allow_flight = !this.new_settings.allow_flight;
+                                        cx.notify();
+                                    }))),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1088,6 +1236,7 @@ impl SyncraftApp {
         let tabs = [
             ("Play", WorldTab::Play),
             ("Console", WorldTab::Console),
+            ("Performance", WorldTab::Performance),
             ("Members", WorldTab::Members),
             ("Settings", WorldTab::Settings),
         ];
@@ -1119,6 +1268,9 @@ impl SyncraftApp {
                     .hover(move |s| s.bg(theme.panel_hover.opacity(0.7)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        if tab == WorldTab::Performance {
+                            this.refresh_performance();
+                        }
                         cx.notify();
                     }))
                     .child(label),
@@ -1127,6 +1279,7 @@ impl SyncraftApp {
         let content = match self.tab {
             WorldTab::Play => self.play_tab(cx),
             WorldTab::Console => self.console_tab(cx),
+            WorldTab::Performance => self.performance_tab(cx),
             WorldTab::Members => self.members_tab(cx),
             WorldTab::Settings => self.world_settings_tab(cx),
         };
@@ -1534,6 +1687,194 @@ impl SyncraftApp {
             )
     }
 
+    fn performance_tab(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let perf = self.performance.clone();
+        let history = self.perf_history.clone();
+        let mut page = div().flex().flex_col().w_full().gap(px(14.0));
+
+        let status_label = match &perf {
+            Some(p) if p.hosting => "Hosting live (2s)",
+            Some(_) => "Idle",
+            None => "Loading…",
+        };
+        let status_color = match &perf {
+            Some(p) if p.hosting => theme.mint,
+            Some(_) => theme.faint,
+            None => theme.amber,
+        };
+
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(title(theme, 18.0, "Performance monitor"))
+                        .child(badge(theme, status_label, status_color)),
+                )
+                .child(
+                    button(theme, "perf-refresh", "Refresh", BtnKind::Soft)
+                        .on_click(cx.listener(|this, _, _, _| this.refresh_performance())),
+                ),
+        );
+
+        let Some(p) = perf else {
+            return page.child(
+                card(theme)
+                    .items_center()
+                    .justify_center()
+                    .py(px(36.0))
+                    .child(text(13.0, theme.muted).child("Collecting system and server metrics…")),
+            );
+        };
+
+        let server_ram_pct = p
+            .server_ram_mb
+            .map(|used| (used as f32 / p.allocated_ram_mb.max(1) as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let sys_ram_pct = if p.system_total_ram_mb > 0 {
+            (p.system_used_ram_mb as f32 / p.system_total_ram_mb as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let uptime_text = p
+            .uptime_secs
+            .map(|s| {
+                let h = s / 3600;
+                let m = (s % 3600) / 60;
+                let sec = s % 60;
+                if h > 0 {
+                    format!("{h}h {m}m {sec}s")
+                } else if m > 0 {
+                    format!("{m}m {sec}s")
+                } else {
+                    format!("{sec}s")
+                }
+            })
+            .unwrap_or_else(|| "—".into());
+        let disk_text = if p.world_disk_bytes >= 1024 * 1024 * 1024 {
+            format!(
+                "{:.2} GB",
+                p.world_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            )
+        } else {
+            format!("{:.1} MB", p.world_disk_bytes as f64 / (1024.0 * 1024.0))
+        };
+
+        page = page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(12.0))
+                .child(perf_metric_card(
+                    theme,
+                    "Server RAM",
+                    p.server_ram_mb
+                        .map(|m| format!("{m} MB / {} MB", p.allocated_ram_mb))
+                        .unwrap_or_else(|| format!("Idle ({} MB max)", p.allocated_ram_mb)),
+                    if p.hosting {
+                        format!("{:.0}% of allocated heap", server_ram_pct * 100.0)
+                    } else {
+                        "Start hosting to measure Java heap".into()
+                    },
+                    Some((server_ram_pct, theme.accent)),
+                ))
+                .child(perf_metric_card(
+                    theme,
+                    "Server CPU & Uptime",
+                    p.server_cpu_pct
+                        .map(|c| format!("{c:.1}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    format!(
+                        "PID: {}  ·  Uptime: {uptime_text}",
+                        p.server_pid
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "—".into())
+                    ),
+                    p.server_cpu_pct
+                        .map(|c| ((c / 100.0).clamp(0.0, 1.0), theme.mint)),
+                ))
+                .child(perf_metric_card(
+                    theme,
+                    "System Memory & CPU",
+                    format!("{} / {} MB", p.system_used_ram_mb, p.system_total_ram_mb),
+                    format!("CPU: {:.1}% across {} cores", p.system_cpu_pct, p.cpu_cores),
+                    Some((sys_ram_pct, theme.blue)),
+                ))
+                .child(perf_metric_card(
+                    theme,
+                    "World Disk & Logs",
+                    disk_text,
+                    format!("{} console lines buffered", p.console_lines),
+                    None,
+                )),
+        );
+
+        let mut bars = div()
+            .flex()
+            .items_end()
+            .gap(px(4.0))
+            .h(px(72.0))
+            .w_full()
+            .pt(px(8.0));
+        let sample_count = history.len().max(1);
+        for sample in &history {
+            let pct = if sample.hosting {
+                sample
+                    .server_ram_mb
+                    .map(|m| (m as f32 / sample.allocated_ram_mb.max(1) as f32).clamp(0.05, 1.0))
+                    .unwrap_or(0.05)
+            } else {
+                (sample.system_cpu_pct / 100.0).clamp(0.05, 1.0)
+            };
+            bars = bars.child(div().flex_1().h(px(64.0 * pct)).rounded(px(3.0)).bg(
+                if sample.hosting {
+                    theme.accent.opacity(0.85)
+                } else {
+                    theme.blue.opacity(0.65)
+                },
+            ));
+        }
+        for _ in history.len()..24 {
+            bars = bars.child(
+                div()
+                    .flex_1()
+                    .h(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(theme.panel_hover),
+            );
+        }
+
+        page.child(
+            card(theme)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(12.5, theme.ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if p.hosting {
+                                    "Recent Server RAM history"
+                                } else {
+                                    "Recent System CPU history"
+                                }),
+                        )
+                        .child(
+                            text(11.0, theme.faint)
+                                .child(format!("{sample_count} / 24 samples (2s interval)")),
+                        ),
+                )
+                .child(bars),
+        )
+    }
+
     fn members_tab(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
         let world = self.world.clone().unwrap();
@@ -1706,8 +2047,23 @@ impl SyncraftApp {
                             ),
                     )
                     .child(
-                        text(11.0, theme.faint)
-                            .child(format!("Minecraft {}", world.config.minecraft_version)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                text(11.0, theme.faint)
+                                    .child(format!("Minecraft {}", world.config.minecraft_version)),
+                            )
+                            .child(
+                                button(
+                                    theme,
+                                    "open-world-files",
+                                    "Open local files",
+                                    BtnKind::Soft,
+                                )
+                                .on_click(cx.listener(|this, _, _, _| this.open_world_folder())),
+                            ),
                     ),
             )
             .child(divider(theme))

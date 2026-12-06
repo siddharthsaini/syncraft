@@ -20,9 +20,9 @@ use crate::members::{
     GithubRemoteWorld, add_member, read_join_state, remove_member, update_my_member,
 };
 use crate::models::{
-    JoinState, LockFile, PendingInvite, ServerPhase, ServerStatus, SyncStatus, VersionEntry,
-    WorldConfig, WorldIndex, WorldRecord, WorldState, repo_name_for, repo_name_is_syncraft,
-    validate_github,
+    JoinState, LockFile, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
+    ServerStatus, SyncStatus, VersionEntry, WorldConfig, WorldIndex, WorldRecord, WorldState,
+    repo_name_for, repo_name_is_syncraft, validate_github,
 };
 use crate::mojang::MojangClient;
 use crate::net::client::ClientBridge;
@@ -112,6 +112,7 @@ struct CoreInner {
     join_cache: Mutex<HashMap<String, JoinState>>,
     console_history: Mutex<HashMap<String, Vec<String>>>,
     identity: Mutex<Option<Arc<DeviceIdentity>>>,
+    system_monitor: Mutex<sysinfo::System>,
     git_version: RwLock<Option<String>>,
     git_error: RwLock<Option<String>>,
     iroh_error: RwLock<Option<String>>,
@@ -176,6 +177,7 @@ impl Core {
                 join_cache: Mutex::new(HashMap::new()),
                 console_history: Mutex::new(HashMap::new()),
                 identity: Mutex::new(None),
+                system_monitor: Mutex::new(sysinfo::System::new()),
                 git_version: RwLock::new(None),
                 git_error: RwLock::new(None),
                 iroh_error: RwLock::new(None),
@@ -582,19 +584,48 @@ impl Core {
         version: &str,
         ram_mb: u32,
     ) -> Result<WorldRecord> {
+        self.create_world_with_settings(name, version, ram_mb, NewWorldSettings::default())
+            .await
+    }
+
+    pub async fn create_world_with_settings(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
+    ) -> Result<WorldRecord> {
         if ram_mb < 512 {
             return Err(Error::invalid("Give the server at least 512 MB of RAM."));
         }
         let repo_name = repo_name_for(name)?;
         let _ = self.ensure_runtime(version, Some(&repo_name)).await?;
-        self.create_world_repository(name, version, ram_mb).await
+        self.create_world_repository_with_settings(name, version, ram_mb, settings)
+            .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn create_world_repository(
         &self,
         name: &str,
         version: &str,
         ram_mb: u32,
+    ) -> Result<WorldRecord> {
+        self.create_world_repository_with_settings(
+            name,
+            version,
+            ram_mb,
+            NewWorldSettings::default(),
+        )
+        .await
+    }
+
+    async fn create_world_repository_with_settings(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
     ) -> Result<WorldRecord> {
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         if ram_mb < 512 {
@@ -619,11 +650,20 @@ impl Core {
         api.ensure_repo_access(&repo).await?;
         let mut config = WorldConfig::new_owned(name, version, &user.login);
         config.members[0].iroh_id = self.identity_id_optional().await.unwrap_or_default();
+        let server_props = format!(
+            "hardcore={}\nonline-mode={}\npvp={}\nallow-flight={}\n",
+            settings.hardcore, settings.online_mode, settings.pvp, settings.allow_flight
+        );
         let files: Vec<(&str, String, &str)> = vec![
             (
                 "syncraft.toml",
                 config.to_toml()?,
                 "syncraft: initialize world",
+            ),
+            (
+                "server.properties",
+                server_props,
+                "syncraft: initialize server settings",
             ),
             (
                 ".gitattributes",
@@ -1271,6 +1311,17 @@ impl Core {
         })
     }
 
+    pub async fn open_world_folder(&self, world: &str) -> Result<()> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        if !dir.exists() {
+            return Err(Error::not_ready("This world has no local files yet.")
+                .with_action("Start hosting once to clone the world files to this device."));
+        }
+        open::that(&dir)
+            .map_err(|e| Error::storage(format!("Could not open {}: {e}", dir.display())))
+    }
+
     pub async fn ensure_runtime(
         &self,
         version: &str,
@@ -1660,6 +1711,85 @@ impl Core {
 
     pub async fn world_members(&self, world: &str) -> Result<WorldConfig> {
         Ok(self.world_state(world).await?.config)
+    }
+
+    pub async fn world_performance(&self, world: &str) -> Result<PerformanceSnapshot> {
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        let prefs = self.inner.config.read().await.prefs(world);
+        let session = self.inner.servers.lock().await.get(world).cloned();
+        let console_lines = self
+            .inner
+            .console_history
+            .lock()
+            .await
+            .get(world)
+            .map(|h| h.len())
+            .unwrap_or(0);
+
+        let world_disk_bytes = if dir.exists() {
+            let scan_dir = dir.clone();
+            tokio::task::spawn_blocking(move || {
+                walkdir::WalkDir::new(&scan_dir)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_file())
+                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                    .sum::<u64>()
+            })
+            .await
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let (hosting, server_pid, allocated_ram_mb, uptime_secs) = match session {
+            Some(ref s) => {
+                let elapsed = Utc::now()
+                    .signed_duration_since(s.server.started_at())
+                    .num_seconds()
+                    .max(0) as u64;
+                (true, s.server.pid(), s.server.ram_mb(), Some(elapsed))
+            }
+            None => (false, None, prefs.ram_mb, None),
+        };
+
+        let mut sys = self.inner.system_monitor.lock().await;
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let cpu_cores = sys.cpus().len().max(1);
+        let system_cpu_pct = sys.global_cpu_usage();
+        let system_used_ram_mb = sys.used_memory() / (1024 * 1024);
+        let system_total_ram_mb = sys.total_memory() / (1024 * 1024);
+
+        let (server_cpu_pct, server_ram_mb) = if let Some(pid) = server_pid {
+            let sys_pid = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]));
+            match sys.process(sys_pid) {
+                Some(proc_info) => (
+                    Some(proc_info.cpu_usage() / cpu_cores as f32),
+                    Some(proc_info.memory() / (1024 * 1024)),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(PerformanceSnapshot {
+            hosting,
+            server_pid,
+            server_cpu_pct,
+            server_ram_mb,
+            allocated_ram_mb,
+            uptime_secs,
+            system_cpu_pct,
+            system_used_ram_mb,
+            system_total_ram_mb,
+            cpu_cores,
+            world_disk_bytes,
+            console_lines,
+        })
     }
 }
 
@@ -2071,5 +2201,128 @@ mod tests {
         // Persisted in worlds.json across restarts.
         let reloaded = WorldIndex::load(&dir.path().join("worlds.json")).unwrap();
         assert_eq!(reloaded.worlds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn creates_world_with_custom_server_properties() {
+        use base64::Engine;
+        use serde_json::json;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "login": "alice", "id": 1
+            })))
+            .mount(&server)
+            .await;
+        let repo = json!({
+            "id": 43, "name": "syncraft-hardcore-realm",
+            "full_name": "alice/syncraft-hardcore-realm", "private": true,
+            "owner": {"login": "alice"}, "default_branch": "main"
+        });
+        Mock::given(method("POST"))
+            .and(path("/user/repos"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(repo.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/alice/syncraft-hardcore-realm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(repo))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(
+                r"^/repos/alice/syncraft-hardcore-realm/contents/.*",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": {"sha": "abc"}, "commit": {"sha": "def"}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        store
+            .seed(
+                "test-token",
+                crate::github::auth::GithubUser {
+                    login: "alice".into(),
+                    id: 1,
+                    name: None,
+                    avatar_url: None,
+                    html_url: None,
+                },
+            )
+            .await;
+        let core = Core::load(CoreOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            client_id: Some("test-client".into()),
+            token_store: Some(store),
+            api_base: Some(server.uri()),
+            allow_browser_open: false,
+            ..CoreOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let settings = NewWorldSettings {
+            hardcore: true,
+            online_mode: false,
+            pvp: false,
+            allow_flight: true,
+        };
+        core.create_world_repository_with_settings("Hardcore Realm", "1.21.4", 4096, settings)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let props_req = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/contents/server.properties"))
+            .expect("server.properties should be committed on world creation");
+        let body: serde_json::Value = serde_json::from_slice(&props_req.body).unwrap();
+        let encoded = body["content"].as_str().unwrap();
+        let decoded = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.contains("hardcore=true"));
+        assert!(decoded.contains("online-mode=false"));
+        assert!(decoded.contains("pvp=false"));
+        assert!(decoded.contains("allow-flight=true"));
+
+        // Opening world folder before local clone returns a clear not-ready error.
+        let err = core
+            .open_world_folder("syncraft-hardcore-realm")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotReady);
+    }
+
+    #[tokio::test]
+    async fn world_performance_reports_system_and_world_disk_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("worlds")).unwrap();
+        seed_world(dir.path());
+        let region = dir.path().join("worlds/syncraft-friends/world/region");
+        std::fs::create_dir_all(&region).unwrap();
+        std::fs::write(region.join("r.0.0.mca"), vec![0u8; 4096]).unwrap();
+
+        let core = test_core(dir.path()).await;
+        let perf = core.world_performance("syncraft-friends").await.unwrap();
+        assert!(perf.system_total_ram_mb > 0);
+        assert!(perf.system_used_ram_mb > 0);
+        assert!(perf.world_disk_bytes >= 4096);
+        assert!(perf.server_pid.is_none());
+        assert!(perf.server_ram_mb.is_none());
+        assert!(perf.uptime_secs.is_none());
+        assert_eq!(perf.allocated_ram_mb, 4096);
+
+        assert!(core.world_performance("does-not-exist").await.is_err());
     }
 }

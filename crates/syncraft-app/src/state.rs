@@ -5,8 +5,8 @@ use gpui::{AppContext, ClipboardItem, Context, Entity};
 use syncraft_core::config::{DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::models::{
-    LockFile, Member, PendingInvite, ServerPhase, ServerStatus, SyncStatus, WorldConfig,
-    WorldRecord, WorldState,
+    LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot, ServerPhase,
+    ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
 };
 use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, Result};
 use tokio::runtime::Runtime;
@@ -29,6 +29,7 @@ pub enum Screen {
 pub enum WorldTab {
     Play,
     Console,
+    Performance,
     Members,
     Settings,
 }
@@ -100,6 +101,8 @@ pub enum Msg {
     Versions(Result<Vec<syncraft_core::models::VersionEntry>>),
     ConsoleSent(Result<()>),
     LocalDeleted(Result<()>),
+    FolderOpened(Result<()>),
+    Performance(Result<PerformanceSnapshot>),
 }
 
 pub struct SyncraftApp {
@@ -123,6 +126,7 @@ pub struct SyncraftApp {
     pub versions_loading: bool,
     pub include_snapshots: bool,
     pub selected_version: Option<String>,
+    pub new_settings: NewWorldSettings,
     pub login: LoginUi,
     pub browser_url: Option<String>,
     pub browser_invite: Option<PendingInvite>,
@@ -131,6 +135,8 @@ pub struct SyncraftApp {
     pub in_flight: usize,
     pub progress: Vec<ProgressItem>,
     pub console: Vec<String>,
+    pub performance: Option<PerformanceSnapshot>,
+    pub perf_history: Vec<PerformanceSnapshot>,
     pub confirm_delete: bool,
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
@@ -194,6 +200,7 @@ impl SyncraftApp {
             versions_loading: false,
             include_snapshots: false,
             selected_version: Some("1.21.4".into()),
+            new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
             browser_url: None,
             browser_invite: None,
@@ -202,6 +209,8 @@ impl SyncraftApp {
             in_flight: 0,
             progress: Vec::new(),
             console: Vec::new(),
+            performance: None,
+            perf_history: Vec::new(),
             confirm_delete: false,
             confirm_force: false,
             confirm_remove: None,
@@ -230,6 +239,24 @@ impl SyncraftApp {
             let mut rx = rx;
             while let Some(msg) = rx.recv().await {
                 if this.update(cx, |this, cx| this.apply(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, _| {
+                        if this.screen == Screen::World && this.tab == WorldTab::Performance {
+                            this.refresh_performance();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
                     break;
                 }
             }
@@ -335,6 +362,17 @@ impl SyncraftApp {
         });
     }
 
+    pub fn refresh_performance(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Performance(core.world_performance(&id).await));
+        });
+    }
+
     pub fn set_snapshots(&mut self, include: bool) {
         self.include_snapshots = include;
         self.versions.clear();
@@ -366,6 +404,8 @@ impl SyncraftApp {
         self.bridge_address = None;
         self.bridge_error = None;
         self.console.clear();
+        self.performance = None;
+        self.perf_history.clear();
         self.error = None;
         self.notice = None;
         self.confirm_delete = false;
@@ -466,8 +506,12 @@ impl SyncraftApp {
         self.progress.clear();
         let core = self.core.clone();
         let tx = self.tx.clone();
+        let settings = self.new_settings.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::Created(core.create_world(&name, &version, ram).await));
+            let _ = tx.send(Msg::Created(
+                core.create_world_with_settings(&name, &version, ram, settings)
+                    .await,
+            ));
         });
     }
 
@@ -720,6 +764,17 @@ impl SyncraftApp {
         }
     }
 
+    pub fn open_world_folder(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::FolderOpened(core.open_world_folder(&id).await));
+        });
+    }
+
     pub fn open_url(&mut self, url: String) {
         if let Err(err) = open::that(&url) {
             self.set_error(Error::storage(format!(
@@ -806,6 +861,7 @@ impl SyncraftApp {
             }
             Msg::Created(result) => match result {
                 Ok(record) => {
+                    self.new_settings = NewWorldSettings::default();
                     self.set_notice("World created. Invite friends by GitHub username.");
                     self.new_name.update(cx, |i, cx| {
                         i.set_value("");
@@ -968,6 +1024,20 @@ impl SyncraftApp {
                 }
                 Err(err) => self.set_error(err),
             },
+            Msg::FolderOpened(result) => {
+                if let Err(err) = result {
+                    self.set_error(err);
+                }
+            }
+            Msg::Performance(result) => {
+                if let Ok(snapshot) = result {
+                    self.performance = Some(snapshot.clone());
+                    self.perf_history.push(snapshot);
+                    if self.perf_history.len() > 24 {
+                        self.perf_history.drain(..self.perf_history.len() - 24);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -1157,6 +1227,7 @@ impl SyncraftApp {
             versions_loading: false,
             include_snapshots: false,
             selected_version: Some("1.21.4".into()),
+            new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
             browser_url: None,
             browser_invite: None,
@@ -1171,6 +1242,8 @@ impl SyncraftApp {
                 "[12:00:18] [Server thread/INFO]: Alice joined the game".into(),
                 "[12:01:02] [Server thread/INFO]: Bob joined the game".into(),
             ],
+            performance: None,
+            perf_history: Vec::new(),
             confirm_delete: false,
             confirm_force: false,
             confirm_remove: None,
@@ -1193,6 +1266,24 @@ impl SyncraftApp {
             let mut rx = rx;
             while let Some(msg) = rx.recv().await {
                 if this.update(cx, |this, cx| this.apply(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, _| {
+                        if this.screen == Screen::World && this.tab == WorldTab::Performance {
+                            this.refresh_performance();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
                     break;
                 }
             }
@@ -1229,6 +1320,10 @@ impl SyncraftApp {
             "world-console" => {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Console;
+            }
+            "world-performance" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Performance;
             }
             "world-members" => {
                 app.screen = Screen::World;

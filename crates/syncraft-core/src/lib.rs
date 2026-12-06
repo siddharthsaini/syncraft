@@ -28,6 +28,7 @@ pub use facade::{
     AcceptInviteResult, Core, CoreHealth, CoreOptions, InstalledJre, RuntimeArtifacts,
 };
 pub use models::{
-    InviteResult, JoinState, LockFile, Member, PendingInvite, ServerPhase, ServerStatus,
-    SyncStatus, VersionEntry, WorldConfig, WorldRecord, WorldState,
+    InviteResult, JoinState, LockFile, Member, NewWorldSettings, PendingInvite,
+    PerformanceSnapshot, ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig,
+    WorldRecord, WorldState,
 };

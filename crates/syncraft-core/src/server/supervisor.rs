@@ -52,6 +52,9 @@ impl ServerExit {
 pub type LineSink = Arc<dyn Fn(String, bool) + Send + Sync>;
 
 pub struct ServerSupervisor {
+    pid: Option<u32>,
+    ram_mb: u32,
+    started_at: chrono::DateTime<chrono::Utc>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     kill_tx: mpsc::UnboundedSender<()>,
     exit_rx: watch::Receiver<Option<ServerExit>>,
@@ -219,6 +222,9 @@ impl ServerSupervisor {
         });
 
         Ok(Self {
+            pid,
+            ram_mb: spec.ram_mb.max(512),
+            started_at: chrono::Utc::now(),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             kill_tx,
             exit_rx,
@@ -227,6 +233,18 @@ impl ServerSupervisor {
             _monitor: monitor,
             log_path,
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn ram_mb(&self) -> u32 {
+        self.ram_mb
+    }
+
+    pub fn started_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.started_at
     }
 
     pub fn phase(&self) -> ServerPhase {
