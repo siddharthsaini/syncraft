@@ -7,7 +7,7 @@ world, downloads the official vanilla Minecraft server and a matching Temurin JR
 host lock, and bridges players through iroh peer-to-peer QUIC. The Minecraft server itself binds only
 to `127.0.0.1`; nobody exposes a public port.
 
-![Syncraft worlds](docs/screens/home.png)
+![Syncraft worlds](docs/screens/default-home.png)
 
 ## What works
 
