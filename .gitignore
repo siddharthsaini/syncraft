@@ -6,3 +6,4 @@ target/
 config/app.toml
 run-server-data/
 .reference/
+dist/

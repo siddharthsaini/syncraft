@@ -277,7 +277,11 @@ Verified against the actual crate source and by running in-process tests:
   cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
 - **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
   on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
-- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 36 MB binary).
+- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 39 MB binary
+  including embedded brand marks). `scripts/package-macos.sh` assembles and ad-hoc-signs a
+  `Syncraft.app` and DMG; `.github/workflows/release.yml` is manual-only and attaches DMG/ZIP/tar.gz
+  assets to a GitHub Release. The workflow cannot be exercised in the local sandbox because
+  `hdiutil` is denied there.
   It is not code-signed/notarized; CI builds release artifacts but does not sign them.
 
 ## Security invariants

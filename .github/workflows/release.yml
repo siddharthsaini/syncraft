@@ -1,0 +1,106 @@
+name: Release
+
+# Manual only: nothing is published until a maintainer runs this workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+          - os: macos-latest
+            artifact: macos
+          - os: windows-latest
+            artifact: windows-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: syncraft-release
+
+      - name: Build
+        run: cargo build -p syncraft-app --release
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          chmod +x target/release/syncraft-app
+          tar -czf "dist/Syncraft-${{ inputs.version }}-linux-x86_64.tar.gz" \
+            -C target/release syncraft-app
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: scripts/package-macos.sh "${{ inputs.version }}"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/syncraft-app.exe dist/Syncraft.exe
+          Compress-Archive -Path dist/Syncraft.exe `
+            -DestinationPath "dist/Syncraft-${{ inputs.version }}-windows-x64.zip" -Force
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: syncraft-${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version }}
+          name: Syncraft ${{ inputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease }}
+          files: dist/*

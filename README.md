@@ -177,6 +177,27 @@ Deleting a local copy stops hosting first and refuses if the clone is dirty or h
 so a failed release cannot lose the only copy of a save. Quitting the app attempts a graceful
 stop/save/push before exiting.
 
+## Releases
+
+Releases are **manual only**. Nothing is published when you push or tag.
+
+1. Open **Actions → Release → Run workflow**.
+2. Enter a tag such as `v0.1.0`.
+3. Run it.
+
+The workflow builds on Linux, macOS and Windows and publishes a GitHub Release with:
+
+- `Syncraft-v0.1.0-macos-<arch>.dmg` — ad-hoc-signed `.app`; on first launch use right-click → Open.
+- `Syncraft-v0.1.0-windows-x64.zip` and a raw `Syncraft.exe`.
+- `Syncraft-v0.1.0-linux-x86_64.tar.gz`.
+
+Normal CI runs still upload build artifacts to the workflow run, not to Releases. To build the
+macOS app bundle locally:
+
+```sh
+./scripts/package-macos.sh v0.1.0
+```
+
 ## Repository layout
 
 ```
