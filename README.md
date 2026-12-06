@@ -2,7 +2,7 @@
   <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" alt="Syncraft logo" />
 </p>
 <h1 align="center">Syncraft</h1>
-<h3 align="center"><b>Serve Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.</b></h3>
+<h3 align="center"><b>Serve Minecraft Java worlds with friends, without port forwarding or a terminal.</b></h3>
 
 Syncraft is a cross-platform Rust desktop app (GPUI Fast UI) that creates a private GitHub repository per
 world, downloads the official vanilla Minecraft server and a matching Temurin JRE, takes a Git-backed
