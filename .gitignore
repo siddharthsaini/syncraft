@@ -7,3 +7,5 @@ config/app.toml
 run-server-data/
 .reference/
 dist/
+.npm-cache/
+agent/
