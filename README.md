@@ -1,3 +1,4 @@
+![Syncraft logo](crates/syncraft-app/logo/logo-main.png)
 # Syncraft
 
 **Serve Minecraft Java worlds with friends, without port forwarding, ngrok, or a terminal.**
