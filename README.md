@@ -2,6 +2,15 @@
   <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" alt="Syncraft logo" />
 </p>
 <h1 align="center">Syncraft</h1>
+<p align="center">
+  <a href="https://github.com/siddharthsaini/syncraft/actions/workflows/release.yml"><img src="https://github.com/siddharthsaini/syncraft/actions/workflows/release.yml/badge.svg" alt="Release builds" /></a>
+  <a href="https://github.com/siddharthsaini/syncraft/actions/workflows/ci.yml"><img src="https://github.com/siddharthsaini/syncraft/actions/workflows/ci.yml/badge.svg" alt="CI: fmt, clippy, tests" /></a>
+  <a href="https://github.com/siddharthsaini/syncraft/releases"><img src="https://img.shields.io/github/v/release/siddharthsaini/syncraft?color=7c3aed&amp;label=release" alt="Latest release" /></a>
+  <img src="https://img.shields.io/badge/rust-2024_stable-orange.svg?logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/UI-GPUI_Fast-blue.svg" alt="GPUI Fast UI" />
+  <img src="https://img.shields.io/github/license/siddharthsaini/syncraft?color=informational" alt="GPL-3.0 license" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Windows, macOS and Linux" />
+</p>
 <h3 align="center"><b>Serve Minecraft Java worlds with friends, without port forwarding or a terminal.</b></h3>
 
 Syncraft is a cross-platform Rust desktop app (GPUI Fast UI) that creates a private GitHub repository per
