@@ -10,6 +10,7 @@ host lock, and bridges players through iroh peer-to-peer QUIC. The Minecraft ser
 to `127.0.0.1`; nobody exposes a public port.
 
 ![Syncraft worlds](docs/screens/default-home.png)
+![Syncraft worlds](docs/screens/world-members.png)
 
 ## What works
 
