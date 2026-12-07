@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/syncraft-app/logo/logo-main.png" width="196" alt="Syncraft logo" />
+  <img src="crates/syncraft-app/logo/logo-main.png" width="184" alt="Syncraft logo" />
 </p>
 
 <h1 align="center">Syncraft</h1>
