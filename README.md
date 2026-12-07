@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" width="96" alt="Syncraft logo" />
+  <img src="crates/syncraft-app/logo/icon-dark/macos/AppIcon256.png" width="296" alt="Syncraft logo" />
 </p>
 
 <h1 align="center">Syncraft</h1>
