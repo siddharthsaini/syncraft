@@ -25,7 +25,8 @@ pub fn version() -> &'static str {
 pub use error::{Error, ErrorKind, Result};
 pub use events::{CoreEvent, ProgressView, WorldCard};
 pub use facade::{
-    AcceptInviteResult, Core, CoreHealth, CoreOptions, InstalledJre, RuntimeArtifacts,
+    AcceptInviteResult, Core, CoreHealth, CoreOptions, InstalledJre, RenameResult,
+    RuntimeArtifacts, SUPPORTED_SERVER_PROPERTIES, ServerPropertiesSaved,
 };
 pub use models::{
     IncomingInvite, InviteResult, JoinState, LockFile, Member, NewWorldSettings, PendingInvite,

@@ -1,11 +1,12 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use gpui::{AppContext, Bounds, ClipboardItem, Context, Entity, Pixels, Point};
+use gpui::{AppContext, Bounds, ClipboardItem, Context, Entity, PathPromptOptions, Pixels, Point};
 use syncraft_core::config::{Accent, DEFAULT_SERVER_PORT, DeviceConfig, ThemeMode, WorldPrefs};
 use syncraft_core::events::WorldCard;
 use syncraft_core::github::auth::LoginWait;
@@ -13,7 +14,10 @@ use syncraft_core::models::{
     IncomingInvite, LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot,
     ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
 };
-use syncraft_core::{AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, Result};
+use syncraft_core::{
+    AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, RenameResult, Result,
+    ServerPropertiesSaved,
+};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -43,12 +47,28 @@ pub enum WorldTab {
     Settings,
 }
 
+/// What the New World page is asking the user to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWorldMode {
+    Create,
+    LinkRepo,
+    ImportFolder,
+}
+
 /// The host job the Play button is waiting on, so the button can show its loader and stay
 /// disabled until the job ends (successfully or with a dismissible error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAction {
     Starting,
     Stopping,
+}
+
+/// The two sliders under the frosted-glass switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassSlider {
+    Frost,
+    Transparency,
+    Blur,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +113,7 @@ impl From<Error> for UiError {
 pub struct ProgressItem {
     pub task: String,
     pub pct: Option<f32>,
+    pub detail: Option<String>,
 }
 
 pub struct LoadedWorld {
@@ -144,9 +165,10 @@ pub enum Msg {
         result: Result<LoadedWorld>,
     },
     Created(Result<WorldRecord>),
+    AddedExisting(Result<WorldRecord>),
+    Renamed(Result<RenameResult>),
     Hosted(Result<WorldState>),
     Stopped(Result<WorldState>),
-    Eula(Result<()>),
     Bridge(Result<u16>),
     BridgeStopped(Result<()>),
     Invited(Result<syncraft_core::models::InviteResult>),
@@ -161,10 +183,14 @@ pub enum Msg {
     PrefsSaved(Result<()>),
     Versions(Result<Vec<syncraft_core::models::VersionEntry>>),
     ConsoleSent(Result<()>),
+    LocalChangesSynced(Result<WorldState>),
+    LocalChangesDiscarded(Result<WorldState>),
+    LocalChangesForcePushed(Result<WorldState>),
+    WorldRefreshed(Result<WorldState>),
     LocalDeleted(Result<()>),
     RepoDeleted(Result<()>),
     FolderOpened(Result<()>),
-    PropertiesSaved(Result<()>),
+    PropertiesSaved(Result<ServerPropertiesSaved>),
     Performance(Result<PerformanceSnapshot>),
     Ports(std::result::Result<Vec<PortOwner>, String>),
     PortFreed(std::result::Result<Vec<PortOwner>, String>),
@@ -214,19 +240,34 @@ pub struct SyncraftApp {
     pub performance: Option<PerformanceSnapshot>,
     pub perf_history: Vec<PerformanceSnapshot>,
     pub confirm_delete: bool,
+    pub confirm_discard: bool,
+    pub confirm_force_push: bool,
     pub confirm_repo_delete: bool,
     pub confirm_force: bool,
     pub confirm_remove: Option<String>,
     pub busy: Option<String>,
     pub busy_hidden: bool,
     pub host_action: Option<HostAction>,
+    /// True while the New world form is creating its repository and runtime.
+    pub creating: bool,
+    /// True while the Settings rename action is checking and publishing.
+    pub renaming: bool,
+    /// The New World page's chosen flow: a fresh world, a linked repository, or a copied folder.
+    pub new_world_mode: NewWorldMode,
     pub theme_mode: ThemeMode,
     pub theme: Theme,
     pub account_menu_open: bool,
     pub account_menu_closed_at: Option<gpui::Point<gpui::Pixels>>,
-    /// The Settings frost slider's track bounds, and whether it is being dragged.
+    /// The Settings sliders' track bounds, and which one is being dragged.
     pub frost_track: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub frost_dragging: bool,
+    pub transparency_track: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub blur_track: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub glass_dragging: Option<GlassSlider>,
+    /// The native window background last applied, so the blur view is not recreated each frame.
+    pub window_background: Option<gpui::WindowBackgroundAppearance>,
+    /// The blur radius and window size last requested from the native backdrop, so the view tree
+    /// is not walked every frame.
+    pub window_blur: Option<(u8, f32, f32)>,
     pub port_checked: bool,
     pub port_owners: Vec<PortOwner>,
     pub port_checking: bool,
@@ -235,12 +276,15 @@ pub struct SyncraftApp {
     pub demo: bool,
     pub load_generation: u64,
     pub new_name: Entity<TextInput>,
+    pub link_repo_input: Entity<TextInput>,
+    pub import_dir_input: Entity<TextInput>,
     pub new_ram: Entity<TextInput>,
     pub version_input: Entity<TextInput>,
     pub console_input: Entity<TextInput>,
     pub invite_github: Entity<TextInput>,
     pub server_port: Entity<TextInput>,
     pub world_ram: Entity<TextInput>,
+    pub server_name: Entity<TextInput>,
     pub motd: Entity<TextInput>,
     pub max_players: Entity<TextInput>,
     pub view_distance: Entity<TextInput>,
@@ -318,18 +362,27 @@ impl SyncraftApp {
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
+            confirm_discard: false,
+            confirm_force_push: false,
             confirm_repo_delete: false,
             confirm_force: false,
             confirm_remove: None,
             busy: None,
             busy_hidden: false,
             host_action: None,
+            creating: false,
+            renaming: false,
+            new_world_mode: NewWorldMode::Create,
             theme_mode,
             theme,
             account_menu_open: false,
             account_menu_closed_at: None,
             frost_track: Rc::new(Cell::new(None)),
-            frost_dragging: false,
+            transparency_track: Rc::new(Cell::new(None)),
+            blur_track: Rc::new(Cell::new(None)),
+            glass_dragging: None,
+            window_background: None,
+            window_blur: None,
             port_checked: false,
             port_owners: Vec::new(),
             port_checking: false,
@@ -338,12 +391,15 @@ impl SyncraftApp {
             demo: false,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "")),
+            link_repo_input: cx.new(|cx| TextInput::new(cx, "https://github.com/owner/repo", "")),
+            import_dir_input: cx.new(|cx| TextInput::new(cx, "Choose a world folder…", "")),
             new_ram: cx.new(|cx| TextInput::new(cx, "4096", new_ram)),
-            version_input: cx.new(|cx| TextInput::new(cx, "1.21.4", "1.21.4")),
+            version_input: cx.new(|cx| TextInput::new(cx, "e.g. 1.16.5", "")),
             console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
             invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "")),
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
             world_ram: cx.new(|cx| TextInput::new(cx, "4096", world_ram)),
+            server_name: cx.new(|cx| TextInput::new(cx, "Server name", "")),
             motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "")),
             max_players: cx.new(|cx| TextInput::new(cx, "20", "20")),
             view_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
@@ -435,6 +491,17 @@ impl SyncraftApp {
             .unwrap_or(false)
     }
 
+    /// True when the open world has work on this device that is not on GitHub yet.
+    pub(crate) fn local_changes_need_resolution(&self) -> bool {
+        let Some(world) = &self.world else {
+            return false;
+        };
+        world.local_copy
+            && self.host_action.is_none()
+            && !self.is_hosting()
+            && (!world.sync.clean || world.sync.ahead > 0)
+    }
+
     pub fn lock_is_mine(&self, lock: &LockFile) -> bool {
         let login_match = self
             .user
@@ -468,6 +535,33 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Config(core.config().await));
+        });
+    }
+
+    /// Re-read the open world so the Settings tab shows its current git state.
+    pub fn refresh_world(&mut self) {
+        self.refresh_world_with(true);
+    }
+
+    /// Reload the open world from the remote-state cache. Used right after a membership write,
+    /// which already refreshed that cache.
+    fn refresh_world_from_cache(&mut self) {
+        self.refresh_world_with(false);
+    }
+
+    fn refresh_world_with(&mut self, force: bool) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = if force {
+                core.refresh_world_state(&id).await
+            } else {
+                core.world_state(&id).await
+            };
+            let _ = tx.send(Msg::WorldRefreshed(result));
         });
     }
 
@@ -666,6 +760,8 @@ impl SyncraftApp {
         self.error = None;
         self.notice = None;
         self.confirm_delete = false;
+        self.confirm_discard = false;
+        self.confirm_force_push = false;
         self.confirm_repo_delete = false;
         self.confirm_force = false;
         self.confirm_remove = None;
@@ -676,7 +772,7 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let result = async {
-                let state = core.world_state(&id).await?;
+                let state = core.refresh_world_state(&id).await?;
                 let needs_eula = core.needs_eula(&id).await;
                 let history = core.console_history(&id).await;
                 let prefs = core.config().await.prefs(&id);
@@ -710,6 +806,11 @@ impl SyncraftApp {
         if screen == Screen::NewWorld {
             self.refresh_versions();
             self.selected_version = Some("1.21.4".into());
+            self.version_input.update(cx, |input, cx| {
+                input.set_value("");
+                cx.notify();
+            });
+            self.new_world_mode = NewWorldMode::Create;
         }
         if screen == Screen::Requests {
             self.refresh_invites();
@@ -785,29 +886,25 @@ impl SyncraftApp {
     }
 
     pub fn create_world(&mut self, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
         let name = self.new_name.read(cx).value().trim().to_string();
         if name.is_empty() {
             self.set_error(Error::invalid("Give the world a name."));
             return;
         }
-        let version = self
-            .selected_version
-            .clone()
-            .or_else(|| Some(self.version_input.read(cx).value().trim().to_string()))
-            .unwrap_or_default();
+        let version = self.new_world_version(cx);
         if version.is_empty() {
             self.set_error(Error::invalid("Pick a Minecraft version."));
             return;
         }
-        let ram: u32 = match self.new_ram.read(cx).value().trim().parse() {
-            Ok(v) if v >= 512 => v,
-            _ => {
-                self.set_error(Error::invalid("RAM must be a number of at least 512 MB."));
-                return;
-            }
+        let Some(ram) = self.new_world_ram(cx) else {
+            return;
         };
         self.clear_error();
         self.clear_progress();
+        self.creating = true;
         let core = self.core.clone();
         let tx = self.tx.clone();
         let settings = self.new_settings.clone();
@@ -817,6 +914,160 @@ impl SyncraftApp {
                     .await,
             ));
         });
+        cx.notify();
+    }
+
+    /// Switch the New World page between creating a fresh world, linking a GitHub repository, and
+    /// copying a local folder.
+    pub fn set_new_world_mode(&mut self, mode: NewWorldMode, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        self.new_world_mode = mode;
+        self.clear_error();
+        cx.notify();
+    }
+
+    /// Open the platform folder picker and put the chosen directory in the import field. Typing a
+    /// path by hand remains available when the platform has no picker.
+    pub fn browse_world_folder(&mut self, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a Minecraft world folder".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.new_world_mode = NewWorldMode::ImportFolder;
+                        this.import_dir_input.update(cx, |input, cx| {
+                            input.set_value(path.to_string_lossy().to_string());
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error(
+                        Error::storage(format!("Could not open the folder picker: {err}"))
+                            .with_action("Type the folder path in the field instead."),
+                    );
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error(
+                        Error::storage(format!("Could not read the folder picker: {err}"))
+                            .with_action("Type the folder path in the field instead."),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Link an existing GitHub repository as a world. The repository is cloned, renamed and made
+    /// private by the core.
+    pub fn add_world_from_repo(&mut self, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        let repo = self.link_repo_input.read(cx).value().trim().to_string();
+        if repo.is_empty() {
+            self.set_error(Error::invalid(
+                "Paste a GitHub repository URL or owner/repo.",
+            ));
+            return;
+        }
+        let name = self.new_name.read(cx).value().trim().to_string();
+        let version = self.new_world_version(cx);
+        if version.is_empty() {
+            self.set_error(Error::invalid(
+                "Pick a Minecraft version to use when the repository has none.",
+            ));
+            return;
+        }
+        let Some(ram) = self.new_world_ram(cx) else {
+            return;
+        };
+        self.clear_error();
+        self.clear_progress();
+        self.creating = true;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let settings = self.new_settings.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::AddedExisting(
+                core.add_world_from_github_repo(&name, &version, ram, settings, &repo)
+                    .await,
+            ));
+        });
+        cx.notify();
+    }
+
+    /// Copy a local world save or server folder into Syncraft and publish it to a new private
+    /// repository.
+    pub fn add_world_from_directory(&mut self, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        let dir = self.import_dir_input.read(cx).value().trim().to_string();
+        if dir.is_empty() {
+            self.set_error(Error::invalid("Choose a world folder to add."));
+            return;
+        }
+        let name = self.new_name.read(cx).value().trim().to_string();
+        let version = self.new_world_version(cx);
+        if version.is_empty() {
+            self.set_error(Error::invalid("Pick a Minecraft version."));
+            return;
+        }
+        let Some(ram) = self.new_world_ram(cx) else {
+            return;
+        };
+        self.clear_error();
+        self.clear_progress();
+        self.creating = true;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let settings = self.new_settings.clone();
+        let source = PathBuf::from(dir);
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::AddedExisting(
+                core.add_world_from_directory(&name, &version, ram, settings, &source)
+                    .await,
+            ));
+        });
+        cx.notify();
+    }
+
+    fn new_world_version(&self, cx: &Context<Self>) -> String {
+        let typed = self.version_input.read(cx).value().trim().to_string();
+        if typed.is_empty() {
+            self.selected_version.clone().unwrap_or_default()
+        } else {
+            typed
+        }
+    }
+
+    fn new_world_ram(&mut self, cx: &Context<Self>) -> Option<u32> {
+        match self.new_ram.read(cx).value().trim().parse() {
+            Ok(v) if v >= 512 => Some(v),
+            _ => {
+                self.set_error(Error::invalid("RAM must be a number of at least 512 MB."));
+                None
+            }
+        }
     }
 
     pub fn start_hosting(&mut self, force: bool) {
@@ -858,18 +1109,6 @@ impl SyncraftApp {
         });
     }
 
-    pub fn accept_eula(&mut self) {
-        self.begin_action("Accepting EULA…");
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let core = self.core.clone();
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let _ = tx.send(Msg::Eula(core.accept_eula(&id).await));
-        });
-    }
-
     pub fn start_bridge(&mut self) {
         self.begin_action("Starting bridge…");
         let Some(id) = self.selected.clone() else {
@@ -894,8 +1133,80 @@ impl SyncraftApp {
         });
     }
 
+    pub fn sync_local_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_discard = false;
+        self.confirm_force_push = false;
+        self.begin_action("Syncing local changes…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::LocalChangesSynced(core.sync_local_changes(&id).await));
+        });
+        cx.notify();
+    }
+
+    pub fn discard_local_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_discard {
+            self.confirm_force_push = false;
+            self.confirm_discard = true;
+            self.set_notice(
+                "This discards uncommitted changes and unpushed commits on this device, then resets to the latest GitHub copy. Press Confirm discard to continue.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_discard = false;
+        self.begin_action("Discarding local changes…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::LocalChangesDiscarded(
+                core.discard_local_changes(&id).await,
+            ));
+        });
+        cx.notify();
+    }
+
+    pub fn force_push_local_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_force_push {
+            self.confirm_force_push = true;
+            self.confirm_discard = false;
+            self.set_notice(
+                "Force push overwrites GitHub with this device and cannot be undone. Syncraft saves the current GitHub commit as a rescue tag first. Press Confirm force push to continue.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_force_push = false;
+        self.begin_action("Force pushing to GitHub…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::LocalChangesForcePushed(
+                core.force_push_local_changes(&id).await,
+            ));
+        });
+        cx.notify();
+    }
+
     pub fn delete_local_copy(&mut self, cx: &mut Context<Self>) {
         if !self.confirm_delete {
+            if self.local_changes_need_resolution() {
+                self.set_notice(
+                    "Sync (rebase + push) or discard local changes before deleting the local copy.",
+                );
+                cx.notify();
+                return;
+            }
             self.confirm_delete = true;
             self.set_notice("This removes the cloned world from this device. Press Delete local copy again to confirm.");
             cx.notify();
@@ -935,6 +1246,32 @@ impl SyncraftApp {
         cx.notify();
     }
 
+    pub fn rename_server(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let name = self.server_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.set_error(Error::invalid("Give the server a name."));
+            return;
+        }
+        if self.world.as_ref().map(|world| world.record.name.as_str()) == Some(name.as_str()) {
+            self.set_notice("Server name unchanged.");
+            return;
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        self.clear_error();
+        self.begin_action("Renaming server…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Renamed(core.rename_world(&id, &name).await));
+        });
+        cx.notify();
+    }
+
     pub fn save_server_properties(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             return;
@@ -947,6 +1284,9 @@ impl SyncraftApp {
         ] {
             values.insert(key.to_string(), input.read(cx).value().trim().to_string());
         }
+        // The editor loads every key in the file, but only these are editable. Sending the rest
+        // would fail validation on properties from newer Minecraft versions.
+        values.retain(|key, _| syncraft_core::SUPPORTED_SERVER_PROPERTIES.contains(&key.as_str()));
         self.begin_action("Saving server properties…");
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -1247,27 +1587,57 @@ impl SyncraftApp {
         cx.notify();
     }
 
-    /// The frost slider's live value while it is dragged; saved on release.
-    pub(crate) fn pick_frost(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(area) = self.frost_track.get() else {
+    /// Starts dragging one of the two glass sliders and takes its first value.
+    pub(crate) fn start_glass_slider(
+        &mut self,
+        kind: GlassSlider,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.glass_dragging = Some(kind);
+        self.pick_glass_slider(kind, at, cx);
+    }
+
+    /// The slider's live value while it is dragged; saved on release.
+    pub(crate) fn pick_glass_slider(
+        &mut self,
+        kind: GlassSlider,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let area = match kind {
+            GlassSlider::Frost => self.frost_track.get(),
+            GlassSlider::Transparency => self.transparency_track.get(),
+            GlassSlider::Blur => self.blur_track.get(),
+        };
+        let Some(area) = area else {
             return;
         };
         let width: f32 = area.size.width.into();
         if width <= 0. {
             return;
         }
+        let max = match kind {
+            GlassSlider::Frost | GlassSlider::Transparency => 100.,
+            GlassSlider::Blur => 100.,
+        };
         let across: f32 = (at.x - area.origin.x).into();
-        let value = ((across / width).clamp(0., 1.) * 100.).round() as u8;
-        if self.config.frost != value {
-            self.config.frost = value;
+        let value = ((across / width).clamp(0., 1.) * max).round() as u8;
+        let slot = match kind {
+            GlassSlider::Frost => &mut self.config.frost,
+            GlassSlider::Transparency => &mut self.config.transparency,
+            GlassSlider::Blur => &mut self.config.blur,
+        };
+        if *slot != value {
+            *slot = value;
             cx.notify();
         }
     }
 
-    /// Saves the frost amount once the slider is let go.
-    pub(crate) fn finish_frost(&mut self, cx: &mut Context<Self>) {
-        if self.frost_dragging {
-            self.frost_dragging = false;
+    /// Saves the slider amount once it is let go.
+    pub(crate) fn finish_glass_slider(&mut self, kind: GlassSlider, cx: &mut Context<Self>) {
+        if self.glass_dragging == Some(kind) {
+            self.glass_dragging = None;
             self.persist_config();
             cx.notify();
         }
@@ -1350,6 +1720,7 @@ impl SyncraftApp {
                 | Msg::Health(_)
                 | Msg::Config(_)
                 | Msg::Worlds(_)
+                | Msg::WorldRefreshed(_)
                 | Msg::Invites(_)
                 | Msg::IncomingList(_)
                 | Msg::Versions(_)
@@ -1376,14 +1747,30 @@ impl SyncraftApp {
                 // The remote `syncraft.toml` changes when a friend accepts (their iroh id is
                 // written at that point). Overlay the freshly polled remote config onto the open
                 // world so Members updates without leaving and reopening the tab.
+                let previous_name = self.world.as_ref().map(|world| world.config.name.clone());
+                let typed_name = self.server_name.read(cx).value().to_string();
+                let mut renamed_to = None;
                 if let Some(selected) = self.selected.clone()
                     && let Some(open) = self.world.as_mut()
                     && let Some(card) = worlds.iter().find(|card| card.record.repo_name == selected)
                 {
                     if let Some(config) = card.config.clone() {
+                        if previous_name.as_deref() == Some(typed_name.as_str())
+                            && config.name != typed_name
+                        {
+                            renamed_to = Some(config.name.clone());
+                        }
+                        open.record.name = config.name.clone();
+                        open.record.minecraft_version = config.minecraft_version.clone();
                         open.config = config;
                     }
                     open.lock = card.lock.clone();
+                }
+                if let Some(name) = renamed_to {
+                    self.server_name.update(cx, |input, cx| {
+                        input.set_value(name);
+                        cx.notify();
+                    });
                 }
                 self.worlds = worlds;
             }
@@ -1633,6 +2020,7 @@ impl SyncraftApp {
                         self.needs_eula = loaded.needs_eula;
                         self.bridge_address = loaded.bridge_address;
                         self.bridge_error = loaded.bridge_error;
+                        let loaded_name = loaded.state.config.name.clone();
                         self.world = Some(loaded.state);
                         self.console = loaded.history;
                         self.server_port.update(cx, |input, cx| {
@@ -1641,6 +2029,10 @@ impl SyncraftApp {
                         });
                         self.world_ram.update(cx, |input, cx| {
                             input.set_value(loaded.prefs.ram_mb.to_string());
+                            cx.notify();
+                        });
+                        self.server_name.update(cx, |input, cx| {
+                            input.set_value(loaded_name.clone());
                             cx.notify();
                         });
                         self.motd.update(cx, |input, cx| {
@@ -1673,6 +2065,7 @@ impl SyncraftApp {
             }
             Msg::Created(result) => match result {
                 Ok(record) => {
+                    self.creating = false;
                     self.clear_progress();
                     self.new_settings = NewWorldSettings::default();
                     self.set_notice("World created. Invite friends by GitHub username.");
@@ -1685,8 +2078,67 @@ impl SyncraftApp {
                     self.open_world(record.repo_name, cx);
                     self.tab = WorldTab::Members;
                 }
-                Err(err) => self.set_error(err),
+                Err(err) => {
+                    self.creating = false;
+                    self.set_error(err);
+                }
             },
+            Msg::AddedExisting(result) => match result {
+                Ok(record) => {
+                    self.creating = false;
+                    self.clear_progress();
+                    self.new_settings = NewWorldSettings::default();
+                    self.set_notice("World added. Invite friends by GitHub username.");
+                    self.new_name.update(cx, |input, cx| {
+                        input.set_value("");
+                        cx.notify();
+                    });
+                    self.link_repo_input.update(cx, |input, cx| {
+                        input.set_value("");
+                        cx.notify();
+                    });
+                    self.import_dir_input.update(cx, |input, cx| {
+                        input.set_value("");
+                        cx.notify();
+                    });
+                    self.refresh_worlds();
+                    self.refresh_config();
+                    self.open_world(record.repo_name, cx);
+                    self.tab = WorldTab::Members;
+                }
+                Err(err) => {
+                    self.creating = false;
+                    self.set_error(err);
+                }
+            },
+            Msg::Renamed(result) => {
+                self.renaming = false;
+                self.clear_progress();
+                match result {
+                    Ok(outcome) => {
+                        let record = outcome.record;
+                        let old_id = self.selected.clone();
+                        self.refresh_worlds();
+                        self.open_world(record.repo_name.clone(), cx);
+                        self.tab = WorldTab::Settings;
+                        let notice = if let Some(detail) = outcome.detail {
+                            format!(
+                                "Server renamed to “{}”, but the new name was not published to GitHub: {detail} Use Sync under Local changes to publish it.",
+                                record.name
+                            )
+                        } else if old_id.as_deref() != Some(record.repo_name.as_str()) {
+                            format!(
+                                "Server renamed to “{}”. GitHub repository renamed to {}.",
+                                record.name, record.repo_full_name
+                            )
+                        } else {
+                            format!("Server renamed to “{}”.", record.name)
+                        };
+                        self.set_notice(notice);
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
             Msg::Hosted(result) => {
                 self.host_action = None;
                 match result {
@@ -1725,13 +2177,6 @@ impl SyncraftApp {
                     Err(err) => self.set_error(err),
                 }
             }
-            Msg::Eula(result) => match result {
-                Ok(()) => {
-                    self.needs_eula = false;
-                    self.set_notice("EULA accepted. You can start hosting.");
-                }
-                Err(err) => self.set_error(err),
-            },
             Msg::Bridge(result) => match result {
                 Ok(port) => {
                     self.bridge_address = Some(format!("localhost:{port}"));
@@ -1769,15 +2214,16 @@ impl SyncraftApp {
                             invite.github, invite.collaborator_status
                         ));
                     }
+                    self.refresh_world_from_cache();
+                    self.refresh_worlds();
                 }
                 Err(err) => self.set_error(err),
             },
             Msg::MemberRemoved(result) => match result {
                 Ok(()) => {
                     self.set_notice("Member removed.");
-                    if let Some(id) = self.selected.clone() {
-                        self.open_world(id, cx);
-                    }
+                    self.refresh_world_from_cache();
+                    self.refresh_worlds();
                 }
                 Err(err) => self.set_error(err),
             },
@@ -1861,15 +2307,79 @@ impl SyncraftApp {
                     self.screen = Screen::Home;
                     self.refresh_worlds();
                 }
-                Err(err) => self.set_error(err),
+                Err(err) => {
+                    if err.kind == syncraft_core::ErrorKind::Conflict {
+                        self.refresh_world();
+                    }
+                    self.set_error(err);
+                }
             },
-            Msg::PropertiesSaved(result) => match result {
-                Ok(()) => self.set_notice("Server properties saved. They apply on the next start."),
-                Err(err) => self.set_error(err),
-            },
+            Msg::PropertiesSaved(result) => {
+                match result {
+                    Ok(saved) => {
+                        self.set_notice(if saved.pushed {
+                            "Server properties saved and pushed to GitHub. They apply on the next start."
+                        } else if saved.changed {
+                            "Server properties saved on this device. They apply on the next start."
+                        } else {
+                            "Server properties unchanged."
+                        });
+                    }
+                    Err(err) => self.set_error(err),
+                }
+                self.refresh_world_from_cache();
+            }
             Msg::ConsoleSent(result) => {
                 if let Err(err) = result {
                     self.set_error(err);
+                }
+            }
+            Msg::LocalChangesSynced(result) => match result {
+                Ok(state) => {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.set_notice("Local changes pushed to GitHub.");
+                    self.refresh_worlds();
+                }
+                Err(err) => {
+                    if err.kind == syncraft_core::ErrorKind::Conflict {
+                        self.refresh_world();
+                    }
+                    self.set_error(err);
+                }
+            },
+            Msg::LocalChangesDiscarded(result) => match result {
+                Ok(state) => {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.set_notice(
+                        "Local changes discarded. This device matches the latest GitHub copy.",
+                    );
+                    self.refresh_worlds();
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::LocalChangesForcePushed(result) => match result {
+                Ok(state) => {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.set_notice(
+                        "GitHub now matches this device. The previous GitHub commit is saved as a rescue tag.",
+                    );
+                    self.refresh_worlds();
+                }
+                Err(err) => {
+                    if err.kind == syncraft_core::ErrorKind::Conflict {
+                        self.refresh_world();
+                    }
+                    self.set_error(err);
+                }
+            },
+            Msg::WorldRefreshed(result) => {
+                if let Ok(state) = result {
+                    self.lock = state.lock.clone();
+                    self.world = Some(state);
+                    self.refresh_worlds();
                 }
             }
             Msg::LocalDeleted(result) => match result {
@@ -1877,7 +2387,12 @@ impl SyncraftApp {
                     self.set_notice("Local copy removed. Join mode can download it again.");
                     self.refresh_worlds();
                 }
-                Err(err) => self.set_error(err),
+                Err(err) => {
+                    if err.kind == syncraft_core::ErrorKind::Conflict {
+                        self.refresh_world();
+                    }
+                    self.set_error(err);
+                }
             },
             Msg::FolderOpened(result) => {
                 if let Err(err) = result {
@@ -1962,14 +2477,17 @@ impl SyncraftApp {
 
     fn apply_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
-            CoreEvent::Progress { task, pct, .. } => {
+            CoreEvent::Progress {
+                task, pct, detail, ..
+            } => {
                 if pct.is_some_and(|p| p >= 1.0) {
                     // A completed load leaves the card instead of sitting at 100 %.
                     self.progress.retain(|p| p.task != task);
                 } else if let Some(item) = self.progress.iter_mut().find(|p| p.task == task) {
                     item.pct = pct;
+                    item.detail = detail;
                 } else {
-                    self.progress.push(ProgressItem { task, pct });
+                    self.progress.push(ProgressItem { task, pct, detail });
                 }
                 self.in_flight = self.progress.len();
             }
@@ -2202,18 +2720,27 @@ impl SyncraftApp {
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
+            confirm_discard: false,
+            confirm_force_push: false,
             confirm_repo_delete: false,
             confirm_force: false,
             confirm_remove: None,
             busy: None,
             busy_hidden: false,
             host_action: None,
+            creating: false,
+            renaming: false,
+            new_world_mode: NewWorldMode::Create,
             theme_mode: ThemeMode::Dark,
             theme: Theme::dark(),
             account_menu_open: false,
             account_menu_closed_at: None,
             frost_track: Rc::new(Cell::new(None)),
-            frost_dragging: false,
+            transparency_track: Rc::new(Cell::new(None)),
+            blur_track: Rc::new(Cell::new(None)),
+            glass_dragging: None,
+            window_background: None,
+            window_blur: None,
             port_checked: true,
             port_owners: Vec::new(),
             port_checking: false,
@@ -2222,12 +2749,27 @@ impl SyncraftApp {
             demo: true,
             load_generation: 0,
             new_name: cx.new(|cx| TextInput::new(cx, "Weekend Realm", "Weekend Realm")),
+            link_repo_input: cx.new(|cx| {
+                TextInput::new(
+                    cx,
+                    "https://github.com/owner/repo",
+                    "https://github.com/alice/syncraft-weekend-realm",
+                )
+            }),
+            import_dir_input: cx.new(|cx| {
+                TextInput::new(
+                    cx,
+                    "Choose a world folder…",
+                    "~/Minecraft/saves/Weekend Realm",
+                )
+            }),
             new_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
-            version_input: cx.new(|cx| TextInput::new(cx, "1.21.4", "1.21.4")),
+            version_input: cx.new(|cx| TextInput::new(cx, "e.g. 1.16.5", "")),
             console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
             invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "charlie")),
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
             world_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
+            server_name: cx.new(|cx| TextInput::new(cx, "Server name", "Friends SMP")),
             motd: cx.new(|cx| TextInput::new(cx, "A private world for friends", "Friends only")),
             max_players: cx.new(|cx| TextInput::new(cx, "20", "20")),
             view_distance: cx.new(|cx| TextInput::new(cx, "10", "10")),
@@ -2309,6 +2851,14 @@ impl SyncraftApp {
                 });
             }
             "new-world" => app.screen = Screen::NewWorld,
+            "new-world-link" => {
+                app.screen = Screen::NewWorld;
+                app.new_world_mode = NewWorldMode::LinkRepo;
+            }
+            "new-world-folder" => {
+                app.screen = Screen::NewWorld;
+                app.new_world_mode = NewWorldMode::ImportFolder;
+            }
             "world-play" => {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Play;
@@ -2330,6 +2880,20 @@ impl SyncraftApp {
                     world.server = ServerStatus::default();
                     world.bridge_location = None;
                     world.lock = held;
+                }
+            }
+            "dirty" => {
+                app.screen = Screen::World;
+                app.tab = WorldTab::Settings;
+                app.bridge_address = None;
+                app.lock = None;
+                if let Some(world) = &mut app.world {
+                    world.server = ServerStatus::default();
+                    world.bridge_location = None;
+                    world.lock = None;
+                    world.sync.has_clone = true;
+                    world.sync.clean = false;
+                    world.sync.ahead = 1;
                 }
             }
             "world-console" => {
@@ -2390,6 +2954,35 @@ impl SyncraftApp {
                 app.theme = Theme::light();
                 app.theme_mode = ThemeMode::Light;
             }
+            "glass-clear" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+                app.config.transparency = 80;
+                app.config.blur = 0;
+            }
+            "glass-blur" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+                app.config.transparency = 80;
+                app.config.blur = 100;
+            }
+            "glass-opaque" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+                app.config.transparency = 0;
+            }
+            "glass-transparent" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 60;
+                app.config.transparency = 100;
+                app.config.blur = 0;
+            }
+            "glass-milky" => {
+                app.config.frosted_glass = true;
+                app.config.frost = 90;
+                app.config.transparency = 35;
+                app.config.blur = 50;
+            }
             "port-busy" => {
                 app.screen = Screen::Settings;
                 app.config.frosted_glass = true;
@@ -2407,10 +3000,14 @@ impl SyncraftApp {
             "frosted-clear" => {
                 app.config.frosted_glass = true;
                 app.config.frost = 10;
+                app.config.transparency = 80;
+                app.config.blur = 0;
             }
             "frosted-milky" => {
                 app.config.frosted_glass = true;
-                app.config.frost = 100;
+                app.config.frost = 90;
+                app.config.transparency = 20;
+                app.config.blur = 50;
             }
             "account-menu" => {
                 app.account_menu_open = true;

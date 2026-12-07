@@ -16,8 +16,9 @@ use syncraft_core::models::{LockFile, ServerPhase, WorldState};
 use crate::assets::LOGO_MAIN;
 use crate::frame::{CONTENT_INSET, world_tile};
 use crate::glass::{self as g, Tone, fill, ink, radius};
-use crate::state::{HostAction, Screen, SyncraftApp, UiError, WorldTab};
+use crate::state::{GlassSlider, HostAction, NewWorldMode, Screen, SyncraftApp, UiError, WorldTab};
 use crate::theme::Theme;
+use crate::window_blur;
 
 fn member_count(world: &WorldState) -> usize {
     world.config.members.len()
@@ -143,6 +144,32 @@ fn loading_action(
         .child(label.into())
 }
 
+/// A compact primary action that is working: the Create button grows a spinner and stops taking
+/// clicks until the operation reports back.
+fn loading_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Div {
+    let id: SharedString = id.into();
+    let look = g::look();
+    let fg = g::color(look.on_accent);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .h(px(40.))
+        .px(px(16.))
+        .rounded(px(radius::CONTROL))
+        .bg(g::color(look.accent))
+        .opacity(0.9)
+        .cursor_default()
+        .font_family(g::FONT)
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(g::spinner(format!("{id}-spinner"), 16., fg))
+        .child(label.into())
+}
+
 /// The design's destructive row: red text on a red 12 % hover.
 fn danger_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     let id: SharedString = id.into();
@@ -209,22 +236,144 @@ fn notice(
 fn field_width(input: impl IntoElement, width: f32) -> Div {
     div().w_full().max_w(px(width)).child(input)
 }
-/// The port card's info bubble: the destructive warning in the design's amber, or a quiet note
-/// when there is nothing to free.
-struct PortTip {
+
+fn plural_suffix(n: u32) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+/// One-line info bubble: the destructive warning in the design's amber, or a quiet note.
+struct Tip {
     text: String,
     warn: bool,
+    width: f32,
 }
 
-impl Render for PortTip {
+impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        g::float(radius::CONTROL).w(px(340.)).p(px(12.)).child(
-            g::text(12.5, FontWeight::NORMAL, 0.95)
-                .line_height(px(19.))
-                .text_color(if self.warn { g::warn() } else { g::white(0.75) })
-                .child(self.text.clone()),
-        )
+        g::float(radius::CONTROL)
+            .w(px(self.width))
+            .p(px(12.))
+            .child(
+                g::text(12.5, FontWeight::NORMAL, 0.95)
+                    .line_height(px(19.))
+                    .text_color(if self.warn { g::warn() } else { g::white(0.75) })
+                    .child(self.text.clone()),
+            )
     }
+}
+
+/// A primary New World choice: the large card at the top of the page.
+fn choice_card(
+    id: &'static str,
+    icon: &'static str,
+    title: &'static str,
+    note: &'static str,
+    active: bool,
+    disabled: bool,
+) -> Stateful<Div> {
+    let accent = g::color(g::look().accent_soft);
+    let card = div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w(px(280.))
+        .flex_col()
+        .gap(px(12.))
+        .p(px(20.))
+        .rounded(px(radius::LARGE))
+        .bg(g::white(if active { 0.10 } else { 0.045 }))
+        .border_1()
+        .border_color(if active {
+            accent.opacity(0.55)
+        } else {
+            g::white(0.06)
+        })
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(g::white(if active { 0.12 } else { 0.07 })))
+        })
+        .when(disabled, |d| d.opacity(0.55))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(g::icon(
+                    icon,
+                    20.,
+                    if active { accent } else { g::white(ink::BODY) },
+                ))
+                .child(
+                    g::text(
+                        18.,
+                        FontWeight::SEMIBOLD,
+                        if active { ink::FULL } else { ink::STRONG },
+                    )
+                    .child(title),
+                ),
+        )
+        .child(
+            g::text(13.5, FontWeight::NORMAL, ink::QUIET)
+                .line_height(px(20.))
+                .child(note),
+        )
+        .when(active, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(g::icon("tick-02", 14., accent))
+                    .child(g::text(12., FontWeight::MEDIUM, ink::BODY).child("Selected")),
+            )
+        });
+    if disabled { card } else { g::keyboard(card) }
+}
+
+/// The two smaller choices under "Add existing".
+fn sub_choice_card(
+    id: &'static str,
+    icon: &'static str,
+    title: &'static str,
+    note: &'static str,
+    active: bool,
+    disabled: bool,
+) -> Stateful<Div> {
+    let accent = g::color(g::look().accent_soft);
+    let card = div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w(px(260.))
+        .items_center()
+        .gap(px(12.))
+        .p(px(14.))
+        .rounded(px(radius::LARGE))
+        .bg(g::white(if active { 0.09 } else { 0.035 }))
+        .border_1()
+        .border_color(if active {
+            accent.opacity(0.45)
+        } else {
+            g::white(0.06)
+        })
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(g::white(if active { 0.11 } else { 0.06 })))
+        })
+        .when(disabled, |d| d.opacity(0.55))
+        .child(g::icon(
+            icon,
+            18.,
+            if active { accent } else { g::white(ink::BODY) },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(g::text(14., FontWeight::MEDIUM, ink::FULL).child(title))
+                .child(g::text(12.5, FontWeight::NORMAL, ink::QUIET).child(note)),
+        );
+    if disabled { card } else { g::keyboard(card) }
 }
 
 impl SyncraftApp {
@@ -251,7 +400,11 @@ impl SyncraftApp {
         };
         let page_key = format!("page-{:?}-{:?}", self.screen, self.selected);
         let progress = self.progress_card();
-        let has_progress = !self.progress.is_empty();
+        // Creation and rename show their progress inline next to the action, where the user is
+        // already looking.
+        let inline_progress = (self.screen == Screen::NewWorld && self.creating)
+            || (self.screen == Screen::World && self.tab == WorldTab::Settings && self.renaming);
+        let has_progress = !self.progress.is_empty() && !inline_progress;
         div()
             .id("main-scroll")
             .flex()
@@ -385,8 +538,8 @@ impl SyncraftApp {
             .into_any_element()
     }
 
-    fn progress_card(&self) -> Div {
-        let mut col = panel_card().gap(px(14.)).p(px(16.));
+    fn progress_rows(&self) -> Div {
+        let mut col = div().flex().flex_col().gap(px(14.));
         for item in &self.progress {
             let pct = item.pct.unwrap_or(0.0).clamp(0.0, 1.0);
             col = col.child(
@@ -409,10 +562,19 @@ impl SyncraftApp {
                                     .child(format!("{}%", (pct * 100.0) as u32)),
                             ),
                     )
-                    .child(g::bar(pct, g::look().accent_soft)),
+                    .child(g::bar(pct, g::look().accent_soft))
+                    .children(item.detail.clone().map(|detail| {
+                        g::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                            .line_height(px(18.))
+                            .child(detail)
+                    })),
             );
         }
         col
+    }
+
+    fn progress_card(&self) -> Div {
+        panel_card().p(px(16.)).child(self.progress_rows())
     }
 
     fn login_page(&mut self, cx: &mut Context<Self>) -> Div {
@@ -730,6 +892,308 @@ impl SyncraftApp {
     }
 
     fn new_world_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let mode = self.new_world_mode;
+        let header = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap(px(16.))
+            .child(g::page_head(
+                "New world",
+                "Start fresh, link an existing GitHub world, or copy a world folder from this device.",
+            ))
+            .child(
+                div().mb(px(28.)).child(
+                    g::button("new-back", "Back", g::Kind::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Home, cx))),
+                ),
+            );
+        let choices = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(12.))
+            .child(
+                choice_card(
+                    "new-mode-create",
+                    "plus-sign",
+                    "Create new world",
+                    "Download the official server, create a private repository, and start from a fresh save.",
+                    mode == NewWorldMode::Create,
+                    self.creating,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_new_world_mode(NewWorldMode::Create, cx)
+                })),
+            )
+            .child(
+                choice_card(
+                    "new-mode-add",
+                    "download-04",
+                    "Add existing",
+                    "Bring a world you already have: link a GitHub repository or copy a folder from this device.",
+                    mode != NewWorldMode::Create,
+                    self.creating,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.new_world_mode == NewWorldMode::Create {
+                        this.set_new_world_mode(NewWorldMode::LinkRepo, cx);
+                    }
+                })),
+            );
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(16.))
+            .child(header)
+            .child(choices);
+        if mode != NewWorldMode::Create {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .child(
+                        sub_choice_card(
+                            "new-mode-link",
+                            "github",
+                            "Link GitHub repository",
+                            "Import a public repository, or adopt one you own.",
+                            mode == NewWorldMode::LinkRepo,
+                            self.creating,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_new_world_mode(NewWorldMode::LinkRepo, cx)
+                        })),
+                    )
+                    .child(
+                        sub_choice_card(
+                            "new-mode-folder",
+                            "folder-01",
+                            "Select a folder",
+                            "Copy a world save or server folder into Syncraft and publish it.",
+                            mode == NewWorldMode::ImportFolder,
+                            self.creating,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_new_world_mode(NewWorldMode::ImportFolder, cx)
+                        })),
+                    ),
+            );
+        }
+        let card = match mode {
+            NewWorldMode::Create => self.create_world_card(cx),
+            NewWorldMode::LinkRepo => self.link_repo_card(cx),
+            NewWorldMode::ImportFolder => self.folder_import_card(cx),
+        };
+        page.child(card).child(match mode {
+            NewWorldMode::Create => notice(
+                "Before you host",
+                "Invite friends by GitHub username. Their request appears in their Syncraft Requests tab automatically.",
+                Tone::Accent(g::look().accent_soft),
+                None,
+            ),
+            NewWorldMode::LinkRepo => notice(
+                "Owned or public",
+                "Repositories you own are adopted in place and made private; no second repository is created. Public repositories owned by someone else are copied into a new private syncraft-<slug> repository.",
+                Tone::Accent(g::look().accent_soft),
+                None,
+            ),
+            NewWorldMode::ImportFolder => notice(
+                "The original stays put",
+                "Syncraft copies the folder into its own data directory. The folder you choose is not moved or changed.",
+                Tone::Accent(g::look().accent_soft),
+                None,
+            ),
+        })
+    }
+
+    fn create_world_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let card = panel_card()
+            .child(g::setting_row_stacked(
+                "World name",
+                Some(
+                    div()
+                        .child("This becomes a private repo named syncraft-<slug>.")
+                        .into_any_element(),
+                ),
+                field_width(self.new_name.clone(), 560.).into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "Minecraft version",
+                Some(
+                    div()
+                        .child("Official Mojang Java Edition releases. Snapshots can break worlds.")
+                        .into_any_element(),
+                ),
+                self.version_controls(cx).into_any_element(),
+            ))
+            .child(self.ram_row("4096 is a good start for a few friends."))
+            .child(self.new_world_switches(cx));
+        self.inline_progress(card).child(self.creation_footer(
+            cx,
+            "The repository stays private. Friends are added by GitHub username from Members.",
+            "create-world",
+            "Create world",
+            "Creating world…",
+            Self::create_world,
+        ))
+    }
+
+    fn link_repo_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let card = panel_card()
+            .child(g::setting_row_stacked(
+                "GitHub repository",
+                Some(
+                    div()
+                        .child("Paste a repository URL or owner/repo. A repository you own is adopted in place and made private (renamed to syncraft-<slug> if needed). A public repository owned by someone else is copied into a new private syncraft-<slug> repository.")
+                        .into_any_element(),
+                ),
+                field_width(self.link_repo_input.clone(), 560.).into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "World name",
+                Some(
+                    div()
+                        .child("Leave empty to keep the world name already in the repository (or derive one from the repo name).")
+                        .into_any_element(),
+                ),
+                field_width(self.new_name.clone(), 560.).into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "Minecraft version",
+                Some(
+                    div()
+                        .child("A repository with syncraft.toml keeps its version. Otherwise pick a release or type the exact version the server last ran.")
+                        .into_any_element(),
+                ),
+                self.version_controls(cx).into_any_element(),
+            ))
+            .child(self.ram_row("4096 is a good start for a few friends."))
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .child(g::text(13., FontWeight::NORMAL, ink::QUIET).child(
+                        "New-server defaults. They are written only when the repository has no server.properties.",
+                    )),
+            )
+            .child(self.new_world_switches(cx));
+        self.inline_progress(card).child(self.creation_footer(
+            cx,
+            "Repos you own are adopted and made private; public repos owned by someone else are copied.",
+            "add-repo-world",
+            "Link repository",
+            "Adding world…",
+            Self::add_world_from_repo,
+        ))
+    }
+
+    fn folder_import_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let path_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(field_width(self.import_dir_input.clone(), 520.))
+            .child(
+                g::button("browse-world-folder", "Browse…", g::Kind::Secondary)
+                    .on_click(cx.listener(|this, _, _, cx| this.browse_world_folder(cx))),
+            );
+        let card = panel_card()
+            .child(g::setting_row_stacked(
+                "World folder",
+                Some(
+                    div()
+                        .child("Choose the save folder that contains level.dat, or an existing server folder. Stop any server using it first.")
+                        .into_any_element(),
+                ),
+                path_row.into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "World name",
+                Some(
+                    div()
+                        .child("Leave empty to keep the world name already in the folder (or use the folder name). Syncraft creates a private syncraft-<slug> repository.")
+                        .into_any_element(),
+                ),
+                field_width(self.new_name.clone(), 560.).into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "Minecraft version",
+                Some(
+                    div()
+                        .child("Pick a release or type the exact version the world last ran. Snapshots can break worlds.")
+                        .into_any_element(),
+                ),
+                self.version_controls(cx).into_any_element(),
+            ))
+            .child(self.ram_row("4096 is a good start for a few friends."))
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .child(g::text(13., FontWeight::NORMAL, ink::QUIET).child(
+                        "New-server defaults. An imported server.properties is preserved.",
+                    )),
+            )
+            .child(self.new_world_switches(cx));
+        self.inline_progress(card).child(self.creation_footer(
+            cx,
+            "The folder is copied into Syncraft's data directory; the original is untouched.",
+            "add-folder-world",
+            "Add world",
+            "Adding world…",
+            Self::add_world_from_directory,
+        ))
+    }
+
+    fn inline_progress(&self, mut card: Div) -> Div {
+        if self.creating && !self.progress.is_empty() {
+            card = card.child(div().px(px(16.)).pb(px(4.)).child(self.progress_rows()));
+        }
+        card
+    }
+
+    fn creation_footer(
+        &mut self,
+        cx: &mut Context<Self>,
+        note: &'static str,
+        id: &'static str,
+        label: &'static str,
+        loading: &'static str,
+        action: fn(&mut Self, &mut Context<Self>),
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(16.))
+            .child(
+                g::text(13., FontWeight::NORMAL, ink::QUIET)
+                    .max_w(px(440.))
+                    .child(note),
+            )
+            .child(if self.creating {
+                loading_button(id, loading).into_any_element()
+            } else {
+                g::button(id, label, g::Kind::Primary)
+                    .h(px(40.))
+                    .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+                    .into_any_element()
+            })
+    }
+
+    fn ram_row(&mut self, note: &'static str) -> Div {
+        g::setting_row_stacked(
+            "Memory (MB)",
+            Some(div().child(note).into_any_element()),
+            field_width(self.new_ram.clone(), 220.).into_any_element(),
+        )
+    }
+
+    fn version_controls(&mut self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected_version.clone().unwrap_or_default();
         let versions = if self.versions.is_empty() {
             vec![
@@ -742,7 +1206,7 @@ impl SyncraftApp {
             self.versions
                 .iter()
                 .take(12)
-                .map(|v| v.id.clone())
+                .map(|version| version.id.clone())
                 .collect()
         };
         let mut version_row = div().flex().flex_wrap().gap(px(8.));
@@ -774,89 +1238,66 @@ impl SyncraftApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_version = Some(pick.clone());
+                        this.version_input.update(cx, |input, cx| {
+                            input.set_value("");
+                            cx.notify();
+                        });
                         cx.notify();
                     }))
                     .child(version),
             );
         }
-        let mut card = panel_card()
-            .child(g::setting_row_stacked(
-                "World name",
-                Some(
-                    div()
-                        .child("This becomes a private repo named syncraft-<slug>.")
-                        .into_any_element(),
-                ),
-                div()
-                    .w_full()
-                    .max_w(px(560.))
-                    .child(self.new_name.clone())
-                    .into_any_element(),
-            ))
-            .child(g::setting_row_stacked(
-                "Minecraft version",
-                Some(
-                    div()
-                        .child("Official Mojang Java Edition releases. Snapshots can break worlds.")
-                        .into_any_element(),
-                ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(12.))
+                    .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                g::switch("toggle-snapshots", self.include_snapshots).on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        let include = !this.include_snapshots;
-                                        this.set_snapshots(include);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                g::text(14., FontWeight::NORMAL, ink::BODY)
-                                    .child("Include snapshots"),
-                            ),
+                        g::switch("toggle-snapshots", self.include_snapshots).on_click(
+                            cx.listener(|this, _, _, _| {
+                                let include = !this.include_snapshots;
+                                this.set_snapshots(include);
+                            }),
+                        ),
                     )
-                    .child(version_row)
-                    .into_any_element(),
-            ))
-            .child(g::setting_row_stacked(
-                "Memory (MB)",
-                Some(
-                    div()
-                        .child("4096 is a good start for a few friends.")
-                        .into_any_element(),
-                ),
-                field_width(self.new_ram.clone(), 220.).into_any_element(),
-            ));
-        for (key, label, checked, default) in [
-            (
-                "new-hardcore",
-                "Hardcore mode",
-                self.new_settings.hardcore,
-                false,
-            ),
+                    .child(g::text(14., FontWeight::NORMAL, ink::BODY).child("Include snapshots")),
+            )
+            .child(version_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().w(px(180.)).child(self.version_input.clone()))
+                    .child(
+                        g::text(13., FontWeight::NORMAL, ink::QUIET)
+                            .child("Or type an exact version."),
+                    ),
+            )
+    }
+
+    fn new_world_switches(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut col = div().flex().flex_col();
+        for (key, label, checked) in [
+            ("new-hardcore", "Hardcore mode", self.new_settings.hardcore),
             (
                 "new-online-mode",
                 "Online authentication required",
                 self.new_settings.online_mode,
-                true,
             ),
-            ("new-pvp", "PvP enabled", self.new_settings.pvp, true),
+            ("new-pvp", "PvP enabled", self.new_settings.pvp),
             (
                 "new-allow-flight",
                 "Allow flight",
                 self.new_settings.allow_flight,
-                false,
             ),
         ] {
-            let _ = default;
-            card = card.child(g::setting_row(
+            col = col.child(g::setting_row(
                 label,
                 None,
                 Some(
@@ -881,54 +1322,7 @@ impl SyncraftApp {
                 ),
             ));
         }
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .px(px(16.))
-                .py(px(16.))
-                .child(
-                    g::text(13., FontWeight::NORMAL, ink::QUIET)
-                        .max_w(px(440.))
-                        .child("The repository stays private. Friends are added by GitHub username from Members."),
-                )
-                .child(
-                    g::button("create-world", "Create world", g::Kind::Primary)
-                        .h(px(40.))
-                        .on_click(cx.listener(|this, _, _, cx| this.create_world(cx))),
-                ),
-        );
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(16.))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(16.))
-                    .child(g::page_head(
-                        "New world",
-                        "Syncraft creates a private GitHub repository and downloads the official server runtime.",
-                    ))
-                    .child(
-                        div().mb(px(28.)).child(
-                            g::button("new-back", "Back", g::Kind::Ghost)
-                                .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Home, cx))),
-                        ),
-                    ),
-            )
-            .child(card)
-            .child(notice(
-                "Before you host",
-                "Invite friends by GitHub username. Their request appears in their Syncraft Requests tab automatically.",
-                Tone::Accent(g::look().accent_soft),
-                None,
-            ))
+        col
     }
 
     fn world_page(&mut self, cx: &mut Context<Self>) -> Div {
@@ -936,6 +1330,7 @@ impl SyncraftApp {
             return div()
                 .child(g::text(14., FontWeight::NORMAL, ink::NOTE).child("Loading world…"));
         };
+        let repo_url = format!("https://github.com/{}", world.record.repo_full_name);
         let (status, tone) = if self.is_hosting()
             || (world.server.phase == ServerPhase::Running && self.is_host())
         {
@@ -981,9 +1376,13 @@ impl SyncraftApp {
                     self.tab == tab,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let changed = this.tab != tab;
                     this.tab = tab;
                     if tab == WorldTab::Performance {
                         this.refresh_performance();
+                    }
+                    if changed && matches!(tab, WorldTab::Play | WorldTab::Settings) {
+                        this.refresh_world();
                     }
                     cx.notify();
                 })),
@@ -1060,13 +1459,44 @@ impl SyncraftApp {
                                     ),
                             )
                             .child(
-                                g::text(13., FontWeight::NORMAL, ink::QUIET)
-                                    .font_family(g::MONO)
+                                div()
                                     .mt(px(6.))
-                                    .child(format!(
-                                        "Minecraft {}  ·  {}",
-                                        world.config.minecraft_version, world.record.repo_full_name
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        g::text(13., FontWeight::NORMAL, ink::QUIET)
+                                            .font_family(g::MONO)
+                                            .child(format!(
+                                                "Minecraft {}  ·  {}",
+                                                world.config.minecraft_version,
+                                                world.record.repo_full_name
+                                            )),
+                                    )
+                                    .child(
+                                        g::icon_button(
+                                            "world-github",
+                                            "github",
+                                            24.,
+                                            14.,
+                                            radius::CONTROL,
+                                            false,
+                                        )
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| Tip {
+                                                text: "Open on GitHub".into(),
+                                                warn: false,
+                                                width: 170.,
+                                            })
+                                            .into()
+                                        })
+                                        .on_click(
+                                            cx.listener({
+                                                let url = repo_url.clone();
+                                                move |this, _, _, _| this.open_url(url.clone())
+                                            }),
+                                        ),
+                                    ),
                             )
                             .child(actions),
                     )
@@ -1196,24 +1626,13 @@ impl SyncraftApp {
         if self.needs_eula {
             page = page.child(notice(
                 "Minecraft EULA",
-                "Minecraft requires accepting the EULA before the server starts. Syncraft writes it only after you accept.",
-                Tone::Warn,
+                "Starting a session accepts the Minecraft EULA automatically and shares that acceptance through this world's GitHub repository.",
+                Tone::Off,
                 Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            g::button("accept-eula", "Accept EULA", g::Kind::Primary)
-                                .on_click(cx.listener(|this, _, _, _| this.accept_eula())),
-                        )
-                        .child(
-                            g::button("read-eula", "Read EULA", g::Kind::Secondary).on_click(
-                                cx.listener(|this, _, _, _| {
-                                    this.open_url(syncraft_core::server::eula::EULA_URL.to_string());
-                                }),
-                            ),
-                        )
+                    g::button("read-eula", "Read EULA", g::Kind::Secondary)
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.open_url(syncraft_core::server::eula::EULA_URL.to_string());
+                        }))
                         .into_any_element(),
                 ),
             ));
@@ -1398,6 +1817,11 @@ impl SyncraftApp {
                             .child(format!("↓{} behind", sync.behind)),
                     ),
             )
+            .children(sync.detail.clone().map(|detail| {
+                g::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                    .text_color(g::warn())
+                    .child(detail)
+            }))
             .child(
                 g::text(12., FontWeight::NORMAL, ink::FAINT)
                     .font_family(g::MONO)
@@ -1692,14 +2116,15 @@ impl SyncraftApp {
             .map(|u| u.login.clone())
             .unwrap_or_default();
         let is_owner = user.eq_ignore_ascii_case(&owner);
+        let members_locked = world.lock.is_some() || self.host_action.is_some();
         let members = world.config.members.clone();
         let mut list = div().flex().flex_col().w_full();
-        for (member_index, member) in members.into_iter().enumerate() {
+        for member in members {
             let github = member.github.clone();
             let is_self = github.eq_ignore_ascii_case(&user);
             let linked = !member.iroh_id.is_empty();
             list = list.child(
-                g::list_row(format!("member-{member_index}"), false)
+                g::list_row(format!("member-{github}"), false)
                     .child(
                         div()
                             .flex()
@@ -1743,10 +2168,10 @@ impl SyncraftApp {
                             "Waiting for app"
                         },
                     ))
-                    .when(is_owner && !is_self, |d| {
+                    .when(is_owner && !is_self && !members_locked, |d| {
                         d.child(
                             g::button(
-                                format!("remove-member-{member_index}"),
+                                format!("remove-member-{github}"),
                                 if self.confirm_remove.as_deref() == Some(github.as_str()) {
                                     "Confirm remove"
                                 } else {
@@ -1807,7 +2232,14 @@ impl SyncraftApp {
                 )),
             );
         }
-        if is_owner {
+        if is_owner && members_locked {
+            page = page.child(
+                tile().child(g::card_note(
+                    "Membership changes are locked while this world is hosted. Stop hosting on the device that holds the lock, then try again.",
+                )),
+            );
+        }
+        if is_owner && !members_locked {
             page = page.child(
                 tile()
                     .child(g::card_heading("Invite a friend"))
@@ -1878,6 +2310,146 @@ impl SyncraftApp {
             .map(|u| u.login.clone())
             .unwrap_or_default();
         let is_owner = user.eq_ignore_ascii_case(&world.record.owner);
+        let local_changes = self.local_changes_need_resolution();
+        let github_url = format!("https://github.com/{}", world.record.repo_full_name);
+        let changes = local_changes.then(|| {
+            let mut local = Vec::new();
+            if !world.sync.clean {
+                local.push("uncommitted changes".to_string());
+            }
+            if world.sync.ahead > 0 {
+                local.push(format!(
+                    "{} unpushed commit{}",
+                    world.sync.ahead,
+                    plural_suffix(world.sync.ahead)
+                ));
+            }
+            let mut sentences = Vec::new();
+            if !local.is_empty() {
+                sentences.push(format!(
+                    "This device has {}.",
+                    local
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+            }
+            if world.sync.behind > 0 {
+                sentences.push(format!(
+                    "GitHub has {} newer commit{}.",
+                    world.sync.behind,
+                    plural_suffix(world.sync.behind)
+                ));
+            }
+            if sentences.is_empty() {
+                sentences.push("This device has work that is not on GitHub yet.".to_string());
+            }
+            let sync_available = world.lock.is_none();
+            let detail = if sync_available {
+                format!(
+                    "{} Sync commits and rebases this device's work onto GitHub. If both copies changed the same file, Syncraft stops instead of guessing.",
+                    sentences.join(" ")
+                )
+            } else {
+                format!(
+                    "{} Sync is unavailable while a host lock exists. Stop hosting on the device that holds it; Discard changes still resets this device to GitHub.",
+                    sentences.join(" ")
+                )
+            };
+            let force_push_available = sync_available;
+            panel_card()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .px(px(16.))
+                        .pt(px(16.))
+                        .pb(px(16.))
+                        .child(g::card_heading("Local changes"))
+                        .child(g::card_note(detail)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .pb(px(16.))
+                        .child(if sync_available {
+                            g::button(
+                                "sync-local-changes",
+                                "Sync (rebase + push)",
+                                g::Kind::Primary,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.sync_local_changes(cx)),
+                            )
+                            .into_any_element()
+                        } else {
+                            g::text(
+                                13.,
+                                FontWeight::NORMAL,
+                                ink::QUIET,
+                            )
+                            .child("Sync unavailable while a host lock exists")
+                            .into_any_element()
+                        })
+                        .child(
+                            danger_button(
+                                "discard-local-changes",
+                                if self.confirm_discard {
+                                    "Confirm discard"
+                                } else {
+                                    "Discard changes"
+                                },
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.discard_local_changes(cx)),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().mx(px(16.)).h(px(1.)).bg(g::white(0.07)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .px(px(16.))
+                                .pt(px(12.))
+                                .pb(px(16.))
+                                .child(g::card_heading("Advanced"))
+                                .child(g::card_note(if force_push_available {
+                                    "Force push overwrites GitHub with this device's copy. This deletes other devices' commits and cannot be undone. Syncraft tags the current GitHub commit as a rescue point first."
+                                } else {
+                                    "Force push is unavailable while a host lock exists. Stop hosting on the device that holds it, then try again."
+                                }))
+                                .when(force_push_available, |d| {
+                                    d.child(
+                                        div().flex().justify_end().child(
+                                            danger_button(
+                                                "force-push-local-changes",
+                                                if self.confirm_force_push {
+                                                    "Confirm force push"
+                                                } else {
+                                                    "Force push…"
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.force_push_local_changes(cx)
+                                            })),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+        });
 
         let entity = cx.entity();
         let gamemode = g::segments(
@@ -1967,6 +2539,44 @@ impl SyncraftApp {
                 ),
             ));
         }
+
+        let identity = panel_card()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .child(g::card_heading("Server"))
+                    .child(g::card_note(
+                        "The name shown across Syncraft and synced to every device through syncraft.toml. Renaming also renames the GitHub repository to syncraft-<slug>. Stop hosting before renaming.",
+                    )),
+            )
+            .child(g::setting_row_stacked(
+                "Name",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().max_w(px(560.)).child(self.server_name.clone()))
+                    .child(if self.renaming {
+                        loading_button("rename-server", "Renaming…")
+                            .h(px(44.))
+                            .into_any_element()
+                    } else {
+                        g::button("rename-server", "Rename server", g::Kind::Primary)
+                            .h(px(44.))
+                            .on_click(cx.listener(|this, _, _, cx| this.rename_server(cx)))
+                            .into_any_element()
+                    })
+                    .into_any_element(),
+            ))
+            .when(self.renaming && !self.progress.is_empty(), |d| {
+                d.child(div().px(px(16.)).pb(px(12.)).child(self.progress_rows()))
+            });
 
         let properties = panel_card()
             .child(
@@ -2094,8 +2704,10 @@ impl SyncraftApp {
                         .flex()
                         .flex_col()
                         .gap(px(3.))
+                        .min_w_0()
                         .child(
                             g::text(15., FontWeight::SEMIBOLD, ink::FULL)
+                                .truncate()
                                 .child(world.record.repo_full_name.clone()),
                         )
                         .child(
@@ -2121,6 +2733,13 @@ impl SyncraftApp {
                             ),
                         )
                         .child(
+                            g::button("open-world-github", "Open on GitHub", g::Kind::Ghost)
+                                .on_click(cx.listener({
+                                    let url = github_url.clone();
+                                    move |this, _, _, _| this.open_url(url.clone())
+                                })),
+                        )
+                        .child(
                             g::button("open-world-files", "Open local files", g::Kind::Secondary)
                                 .on_click(cx.listener(|this, _, _, _| this.open_world_folder())),
                         ),
@@ -2139,7 +2758,11 @@ impl SyncraftApp {
                 "Delete local copy",
                 Some(
                     div()
-                        .child("The GitHub world and its history stay untouched.")
+                        .child(if local_changes {
+                            "Sync (rebase + push) or discard local changes first. The GitHub world and its history stay untouched."
+                        } else {
+                            "The GitHub world and its history stay untouched."
+                        })
                         .into_any_element(),
                 ),
                 Some(
@@ -2183,9 +2806,11 @@ impl SyncraftApp {
             .flex_col()
             .w_full()
             .gap(px(12.))
+            .when(is_owner, |d| d.child(identity))
             .child(properties)
             .child(runtime)
             .child(files)
+            .children(changes)
             .child(danger)
     }
 
@@ -2568,6 +3193,86 @@ impl SyncraftApp {
         page.child(panel)
     }
 
+    /// One of the two sliders under the frosted-glass switch: a 208 px track and its value.
+    fn glass_slider(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        kind: GlassSlider,
+        value: u8,
+        max: u8,
+        suffix: &'static str,
+    ) -> Div {
+        let area = match kind {
+            GlassSlider::Frost => self.frost_track.clone(),
+            GlassSlider::Transparency => self.transparency_track.clone(),
+            GlassSlider::Blur => self.blur_track.clone(),
+        };
+        let fraction = (value as f32 / max as f32).clamp(0., 1.);
+        let track = div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .w(px(208.))
+            .h(px(24.))
+            .cursor_pointer()
+            .child(
+                canvas(move |bounds, _, _| area.set(Some(bounds)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(
+                div()
+                    .h(px(4.))
+                    .w_full()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(g::white(0.12))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(fraction))
+                            .rounded_full()
+                            .bg(g::accent_soft()),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(fraction * (208. - 16.)))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(g::paper()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.start_glass_slider(kind, ev.position, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) && this.glass_dragging == Some(kind)
+                {
+                    this.pick_glass_slider(kind, ev.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.finish_glass_slider(kind, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.finish_glass_slider(kind, cx)),
+            );
+        div().flex().items_center().gap(px(16.)).child(track).child(
+            g::text(13., FontWeight::NORMAL, 0.6)
+                .w(px(56.))
+                .text_right()
+                .child(format!("{value}{suffix}")),
+        )
+    }
+
     fn settings_page(&mut self, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity();
         let modes = g::segments(
@@ -2620,76 +3325,30 @@ impl SyncraftApp {
                     })),
             );
         }
-        let frost = self.config.frost;
-        let f = frost as f32 / 100.;
-        let area = self.frost_track.clone();
-        let frost_track = div()
-            .id("frost-slider")
-            .relative()
-            .flex()
-            .items_center()
-            .w(px(208.))
-            .h(px(24.))
-            .cursor_pointer()
-            .child(
-                canvas(move |bounds, _, _| area.set(Some(bounds)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .child(
-                div()
-                    .h(px(4.))
-                    .w_full()
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(g::white(0.12))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(f))
-                            .rounded_full()
-                            .bg(g::accent_soft()),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(f * (208. - 16.)))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(g::paper()),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.frost_dragging = true;
-                    this.pick_frost(ev.position, cx);
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if ev.pressed_button == Some(MouseButton::Left) && this.frost_dragging {
-                    this.pick_frost(ev.position, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_frost(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_frost(cx)),
-            );
-        let frost_control = div()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .child(frost_track)
-            .child(
-                g::text(13., FontWeight::NORMAL, 0.6)
-                    .w(px(48.))
-                    .text_right()
-                    .child(format!("{frost}%")),
-            );
+        let frost_control = self.glass_slider(
+            cx,
+            "frost-slider",
+            GlassSlider::Frost,
+            self.config.frost,
+            100,
+            "%",
+        );
+        let transparency_control = self.glass_slider(
+            cx,
+            "transparency-slider",
+            GlassSlider::Transparency,
+            self.config.transparency,
+            100,
+            "%",
+        );
+        let blur_control = self.glass_slider(
+            cx,
+            "blur-slider",
+            GlassSlider::Blur,
+            self.config.blur,
+            100,
+            "",
+        );
         let frost_switch = g::switch("frosted-glass", self.config.frosted_glass).on_click(
             cx.listener(|this, _, _, cx| {
                 let on = !this.config.frosted_glass;
@@ -2720,7 +3379,7 @@ impl SyncraftApp {
                 Some(
                     div()
                         .child(
-                            "Translucent frosted panels over an accent-tinted gradient. Off keeps the plain look.",
+                            "Translucent frosted panels with a see-through window behind. Off keeps the plain look.",
                         )
                         .into_any_element(),
                 ),
@@ -2735,6 +3394,28 @@ impl SyncraftApp {
                             .into_any_element(),
                     ),
                     Some(frost_control.into_any_element()),
+                ))
+                .child(g::setting_row(
+                    "Transparency",
+                    Some(
+                        div()
+                            .child(
+                                "How transparent the app is. 0 is opaque; 100 lets the windows behind show through completely.",
+                            )
+                            .into_any_element(),
+                    ),
+                    Some(transparency_control.into_any_element()),
+                ))
+                .child(g::setting_row(
+                    "Blur",
+                    Some(
+                        div()
+                            .child(
+                                "How strongly the windows behind are blurred. 0 keeps them sharp; higher values blur more.",
+                            )
+                            .into_any_element(),
+                    ),
+                    Some(blur_control.into_any_element()),
                 ))
             });
         let device = panel_card()
@@ -2861,9 +3542,10 @@ impl SyncraftApp {
             false,
         )
         .tooltip(move |_, cx| {
-            cx.new(|_| PortTip {
+            cx.new(|_| Tip {
                 text: tip_text.clone(),
                 warn: tip_warn,
+                width: 340.,
             })
             .into()
         });
@@ -3002,8 +3684,52 @@ impl Render for SyncraftApp {
         self.refresh_theme(window, cx);
         g::set_look(self.theme.look);
         g::set_light(!self.theme.dark);
-        g::set_frosted(self.config.frosted_glass, self.config.frost as f32 / 100.);
+        g::set_frosted(
+            self.config.frosted_glass,
+            self.config.frost as f32 / 100.,
+            self.config.transparency as f32 / 100.,
+        );
+        let background = if !self.config.frosted_glass || self.config.transparency == 0 {
+            gpui::WindowBackgroundAppearance::Opaque
+        } else if self.config.blur == 0 {
+            // 0 means the windows behind stay sharp.
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Blurred
+        };
+        if self.window_background != Some(background) {
+            window.set_background_appearance(background);
+            self.window_background = Some(background);
+        }
+        if background == gpui::WindowBackgroundAppearance::Blurred {
+            let size = window.viewport_size();
+            let key = (
+                self.config.blur,
+                f32::from(size.width),
+                f32::from(size.height),
+            );
+            if self.window_blur != Some(key) {
+                // GPUI gives the blurred window background one fixed system radius. Push the
+                // slider's strength into the native backdrop so adjacent values differ smoothly.
+                // The effect view builds its backdrop layer lazily, so a bounded frame retry
+                // waits for it instead of depending on an unrelated repaint.
+                self.window_blur = Some(key);
+                let blur = self.config.blur;
+                if !window_blur::set_backdrop_blur_radius(window, blur) {
+                    window.on_next_frame(move |window, _| {
+                        window_blur::retry_backdrop_blur_radius(window, blur, 8);
+                    });
+                }
+            }
+        } else {
+            self.window_blur = None;
+        }
         let wide = f32::from(window.viewport_size().width) >= 1280.;
+        let root_background = if self.config.frosted_glass && self.config.transparency > 0 {
+            gpui::transparent_black()
+        } else {
+            g::page()
+        };
         let mut root = div()
             .relative()
             .flex()
@@ -3012,7 +3738,7 @@ impl Render for SyncraftApp {
             .overflow_hidden()
             .font_family(g::FONT)
             .text_color(g::white(ink::FULL))
-            .bg(g::page())
+            .bg(root_background)
             .child(g::app_background());
         if self.screen == Screen::Login {
             root = root.child(

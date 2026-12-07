@@ -151,9 +151,11 @@ thread_local! {
     static LOOK: std::cell::Cell<Glass> = std::cell::Cell::new(Glass::default_look());
     /// The light appearance: the glass look's white ink and fills turn to [`ON_LIGHT`].
     static LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The opt-in frosted presentation, and how strong its milkiness is (0 to 1).
+    /// The opt-in frosted presentation, its panel milkiness, and how transparent the app
+    /// window is.
     static FROSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FROST: std::cell::Cell<f32> = const { std::cell::Cell::new(0.6) };
+    static FROST: std::cell::Cell<f32> = const { std::cell::Cell::new(0.3) };
+    static TRANSPARENCY: std::cell::Cell<f32> = const { std::cell::Cell::new(0.5) };
 }
 
 /// Set as each frame's pages start being built: the colours for the player's accent.
@@ -166,11 +168,12 @@ pub fn set_light(light: bool) {
     LIGHT.set(light);
 }
 
-/// Set as each frame's pages start being built: the opt-in frosted presentation and its amount
-/// (0 to 1).
-pub fn set_frosted(on: bool, amount: f32) {
+/// Set as each frame's pages start being built: the opt-in frosted presentation, how milky its
+/// panels are, and how transparent the app window is.
+pub fn set_frosted(on: bool, frost: f32, transparency: f32) {
     FROSTED.set(on);
-    FROST.set(amount.clamp(0., 1.));
+    FROST.set(frost.clamp(0., 1.));
+    TRANSPARENCY.set(transparency.clamp(0., 1.));
 }
 
 /// Whether the frosted presentation is on.
@@ -178,9 +181,14 @@ pub fn frosted() -> bool {
     FROSTED.get()
 }
 
-/// How frosted the panels are, 0 (clear) to 1 (milky).
+/// How milky the panels are, 0 (clear) to 1 (milky).
 fn frost() -> f32 {
     FROST.get().clamp(0., 1.)
+}
+
+/// How transparent the app window is, 0 (opaque) to 1 (fully transparent).
+fn transparency() -> f32 {
+    TRANSPARENCY.get().clamp(0., 1.)
 }
 
 /// The look's colours.
@@ -208,13 +216,19 @@ pub fn page() -> Hsla {
     color(if light() { LIGHT_PAGE } else { PAGE })
 }
 
-/// The window's backdrop: the flat page when the plain look is on, a soft accent-tinted gradient
-/// under the frosted look. Deliberately no sunset: the hues come from the player's accent and the
-/// look's cool base.
+/// The window's backdrop: the flat page when the plain look is on; under the frosted look, a
+/// translucent accent-tinted page that lets the windows behind Syncraft show through. Deliberately
+/// no sunset: the hues come from the player's accent and the look's cool base.
 pub fn app_background() -> Div {
     let base = div().absolute().top_0().left_0().size_full();
     if !frosted() {
         return base.bg(page());
+    }
+    // Transparency is the window's alpha: 0 leaves the page opaque, 100 removes it entirely so the
+    // windows behind show through. Blur does not change this value; it only softens that backdrop.
+    let veil = 1. - transparency();
+    if veil <= 0. {
+        return base;
     }
     let accent = color(look().accent);
     let (top, bottom, cool) = if light() {
@@ -222,35 +236,46 @@ pub fn app_background() -> Div {
     } else {
         (0x0a0919, 0x14102b, 0x2a1b66)
     };
-    base.bg(linear_gradient(
-        150.,
-        linear_color_stop(color(top), 0.),
-        linear_color_stop(color(bottom), 1.),
-    ))
-    .child(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(linear_gradient(
-                25.,
-                linear_color_stop(accent.opacity(if light() { 0.14 } else { 0.26 }), 0.),
-                linear_color_stop(transparent_black(), 0.62),
-            )),
-    )
-    .child(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(linear_gradient(
-                225.,
-                linear_color_stop(color(cool).opacity(if light() { 0.55 } else { 0.42 }), 0.),
-                linear_color_stop(transparent_black(), 0.72),
-            )),
-    )
+    base.bg(color(top).opacity(veil))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(linear_gradient(
+                    150.,
+                    linear_color_stop(color(top).opacity(veil), 0.),
+                    linear_color_stop(color(bottom).opacity(veil * 0.75), 1.),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(linear_gradient(
+                    25.,
+                    linear_color_stop(accent.opacity(veil * if light() { 0.14 } else { 0.26 }), 0.),
+                    linear_color_stop(transparent_black(), 0.62),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(linear_gradient(
+                    225.,
+                    linear_color_stop(
+                        color(cool).opacity(veil * if light() { 0.55 } else { 0.42 }),
+                        0.,
+                    ),
+                    linear_color_stop(transparent_black(), 0.72),
+                )),
+        )
 }
 
 /// The look's green (`--live`): darker in light, to read on white plates.

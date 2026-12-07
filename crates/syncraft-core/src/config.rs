@@ -171,9 +171,15 @@ pub struct DeviceConfig {
     /// default; Settings can turn it off.
     #[serde(default = "default_frosted_glass")]
     pub frosted_glass: bool,
-    /// How frosted those panels are, 0 to 100.
+    /// How milky the frosted panels are, 0 to 100.
     #[serde(default = "default_frost")]
     pub frost: u8,
+    /// How transparent the app window is: 0 keeps it opaque, 100 shows the apps behind it.
+    #[serde(default = "default_transparency")]
+    pub transparency: u8,
+    /// How strongly the windows behind the transparent app are blurred, 0 (sharp) to 100.
+    #[serde(default = "default_blur")]
+    pub blur: u8,
     #[serde(default)]
     pub worlds: BTreeMap<String, WorldPrefs>,
 }
@@ -185,6 +191,12 @@ fn default_takeover_hours() -> u32 {
     12
 }
 fn default_frost() -> u8 {
+    30
+}
+fn default_transparency() -> u8 {
+    50
+}
+fn default_blur() -> u8 {
     60
 }
 fn default_frosted_glass() -> bool {
@@ -213,6 +225,8 @@ impl Default for DeviceConfig {
             font: FontChoice::System,
             frosted_glass: default_frosted_glass(),
             frost: default_frost(),
+            transparency: default_transparency(),
+            blur: default_blur(),
             worlds: BTreeMap::new(),
         }
     }
@@ -242,6 +256,8 @@ impl DeviceConfig {
             config.schema = CONFIG_SCHEMA;
         }
         config.frost = config.frost.min(100);
+        config.transparency = config.transparency.min(100);
+        config.blur = config.blur.min(100);
         config.validate()?;
         Ok(config)
     }

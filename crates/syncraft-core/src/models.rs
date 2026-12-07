@@ -1,6 +1,6 @@
 //! Persistent formats shared by the UI and core, plus domain validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -66,6 +66,22 @@ impl Default for NewWorldSettings {
             pvp: true,
             allow_flight: false,
         }
+    }
+}
+
+impl NewWorldSettings {
+    /// The `server.properties` values Syncraft writes for a world that has none. A world imported
+    /// with its own `server.properties` keeps that file untouched.
+    pub fn server_properties(&self) -> BTreeMap<String, String> {
+        [
+            ("hardcore", self.hardcore),
+            ("online-mode", self.online_mode),
+            ("pvp", self.pvp),
+            ("allow-flight", self.allow_flight),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
     }
 }
 

@@ -17,14 +17,32 @@ to `127.0.0.1`; nobody exposes a public port.
 - Mojang version picker (releases by default, snapshots toggle), cached and offline-aware.
 - Official server jar download with SHA-1 verification + Temurin JRE from Adoptium with SHA-256
   verification, safe archive extraction and atomic install.
-- Vanilla server supervisor: EULA gate, enforced localhost/online-mode properties, live console,
-  graceful stop, crash classification, Windows process-tree kill. No Minecraft whitelist or username
-  setup: the iroh member gate controls who can reach the server.
+- Vanilla server supervisor: automatic EULA acceptance shared through the world's GitHub repo,
+  enforced localhost/online-mode properties, live console, graceful stop, crash classification,
+  Windows process-tree kill. No Minecraft whitelist or username setup: the iroh member gate
+  controls who can reach the server.
 - GitHub App device-flow login with OS keychain storage (private `0600` fallback with a warning),
   expiring-token refresh without a client secret, private repo creation, collaborators, invitations,
   and Contents-API-based join mode.
-- Git sync with a host lock acquired by a successful push, never force-pushing, stale-lock takeover,
-  line-ending protection, and 50 MB warnings / 100 MB hard blocks.
+- Git sync with a host lock acquired by a successful push, fast-forward/rebase pushes by default,
+  explicit Force push only as an advanced recovery action, stale-lock takeover, line-ending
+  protection, and 50 MB warnings / 100 MB hard blocks.
+- Server properties saved from Settings are committed and pushed to GitHub. Properties Syncraft does
+  not expose, such as `accepts-transfers`, are preserved.
+- Settings → **Server → Name** renames the server and its GitHub repository (`syncraft-<slug>`).
+  The new name is committed to `syncraft.toml`; a local clone also moves its folder, remote URL,
+  preferences and index entry. Hosting, a host lock, or unsynced local changes block the rename.
+- Settings → **Local changes**: **Sync (rebase + push)** commits this device's work and rebases it
+  onto GitHub; **Discard changes** resets the clone to the latest GitHub copy. **Force push**
+  (Advanced) overwrites GitHub after saving the current GitHub commit as a rescue tag. Work must be
+  resolved before deleting a dirty local copy.
+- New world creation runs inline with a spinner button and weighted progress across the runtime
+  download, repository creation, file upload, and final settings. The page also offers **Add
+  existing**: **Link GitHub repository** adopts a repository you own in place (making it private
+  and renaming it to `syncraft-<slug>` if needed), or copies a public repository owned by someone
+  else into a new private `syncraft-<slug>` world (the source is untouched); **Select a folder**
+  copies a Minecraft save or server folder into Syncraft's data directory, creates a private
+  repository, and publishes the copy.
 - iroh bridge: members-only ALPN gate, host-side TCP forwarding, localhost client listener with port
   fallback, reconnect after host restart.
 - GPUI Fast UI for login, worlds, new world, Play/Console/Performance/Members/Settings tabs, requests
@@ -32,9 +50,12 @@ to `127.0.0.1`; nobody exposes a public port.
   sidebar, a top bar of glass page tabs and the account chip, frosted plates, Geist and Bricolage
   Grotesque, one accent, System/Light/Dark mode with five accents, and the design's 150/200 ms
   eased hovers, page arrivals, switch slides and toast. The design's pixel-sunset scene is
-  deliberately not drawn. The frosted look is the default: an accent-tinted gradient backdrop,
-  translucent frosted panels and a live frost slider in Settings → Appearance. The Frosted glass
-  switch there returns to the plain flat look. The local UI reference is ignored and
+  deliberately not drawn. The frosted look is the default: translucent panels over a see-through,
+  natively blurred window, with **Frost**, **Transparency** and **Blur** sliders in
+  Settings → Appearance. Transparency is the app window's alpha (0 is opaque, 100 shows the apps
+  behind it completely); Blur (0–100) sets how strongly those windows are blurred behind it, from
+  sharp at 0 to twice macOS's stock backdrop radius at 100.
+  The Frosted glass switch there returns to the plain flat look. The local UI reference is ignored and
   documented in
   [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md). The old Rune frontend remains as an experimental
   crate with its own workspace ([README](crates/syncraft-rune/README.md)). Every GPUI screen has a
@@ -96,8 +117,13 @@ build supports sign-in without any setup. The steps below are for replacing it w
    consent instead of configuring a client ID themselves.
 
 > The app can technically see every repo in its installation. Syncraft enforces "only repos it
-> created" in code: every operation requires a `syncraft-` name **and** a `syncraft.toml` marker;
-> invitations to other repos are refused. No GitHub permission can express that invariant by itself.
+> created" for automatic discovery, joining and invitation operations: those require a `syncraft-`
+> name **and** a `syncraft.toml` marker; invitations to other repos are refused. The one explicit
+> exception is **Add existing → Link GitHub repository**. A repository owned by the signed-in
+> account is adopted in place and made private (renamed to `syncraft-<slug>` if needed). A public
+> repository owned by someone else is read-only source material and is copied into a new private
+> repo. A private repository owned by someone else is refused. Invitations to other repos are still
+> refused. No GitHub permission can express that invariant by itself.
 
 This build includes the registered Client ID, so the browser flow is available out of the box.
 There is no way to implement GitHub OAuth without a GitHub App Client ID; the URL scheme and browser
@@ -152,7 +178,8 @@ SYNCRAFT_DATA_DIR=/tmp/syncraft-data cargo run -p syncraft-app
 
 ## Tests and acceptance checks
 
-No network is required for the default suite:
+No network and no OS keychain are required for the default suite; the tests use in-memory token
+stores, so running them never prompts for keychain access:
 
 ```sh
 cargo fmt --all -- --check
@@ -195,7 +222,10 @@ macOS and Windows, renders a headless screen on Linux, and uploads release binar
 
 1. **Create** — choose a name/version/RAM. Syncraft downloads the official jar and JRE, creates a
    private `syncraft-<slug>` repo, and commits `syncraft.toml`, `.gitattributes` (`* binary`), and
-   `.gitignore`.
+   `.gitignore`. A world can also be **added from an existing repository**: a repo you own is
+   renamed/adopted in place and made private, while a public repo owned by someone else is copied
+   into a new private `syncraft-<slug>` repo. **From a local folder**, a save folder or server folder
+   is copied into Syncraft's data directory first, so the original stays untouched.
 2. **Invite** — enter only the friend's **GitHub username**. Syncraft adds them as a push
    collaborator, writes their member entry, and mints a `syncraft:invite/...` link. The request
    appears in the friend's **Requests** tab automatically when GitHub exposes the invitation; if it
@@ -279,8 +309,8 @@ syncraft/
 ```
 
 A world repo contains `.gitattributes`, `.gitignore`, `syncraft.toml`, `host.lock.json` only while
-hosting, generated server settings, and `world/`. `eula.txt`, jars, logs, caches and
-`session.lock` are gitignored.
+hosting, generated server settings, and `world/`. On the first host start, `eula.txt` is force-added
+so every device shares the acceptance; jars, logs, caches and `session.lock` are gitignored.
 
 ## Security notes
 

@@ -1,6 +1,8 @@
 //! Syncraft desktop application, built with GPUI Fast.
 
-#![forbid(unsafe_code)]
+// The macOS backdrop-blur adapter in `window_blur.rs` is the only code that talks to AppKit
+// directly; `unsafe` stays forbidden everywhere else.
+#![deny(unsafe_code)]
 
 mod assets;
 mod frame;
@@ -10,6 +12,7 @@ mod ports;
 mod state;
 mod theme;
 mod ui;
+mod window_blur;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -179,6 +182,7 @@ fn main() {
     let core = match runtime.block_on(Core::load(CoreOptions {
         allow_browser_open: !headless,
         token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
+        invite_token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
         ..CoreOptions::default()
     })) {
         Ok(core) => core,

@@ -22,11 +22,18 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
 - The page is the scene's base colour (`#0a0919` dark, a washed light page for the light
   appearance). **The design's pixel-sunset scene is deliberately not drawn**, as requested.
 - The frosted look is the default (Settings → Appearance → **Frosted glass** turns it off). The
-  page gets an accent-tinted gradient backdrop, the plates become translucent/milky and take a
-  1 px light edge and a top sheen, and the **Frost** slider (0–100 %) changes how opaque the milky
-  fill is. Turning the switch off returns to the plain flat page and the design's tint-only
-  plates. The look is stored per device as `frosted_glass` and `frost` in `config.toml`; older
-  configs pick up the frosted default once.
+  window itself becomes transparent and, when Blur is above 0, takes a native blurred backdrop;
+  the page is a translucent accent tint and the plates take a 1 px light edge and a top sheen.
+  Three sliders control it:
+  **Frost** (0–100 %: how milky the panels are),
+  **Transparency** (0–100 %: the app window's alpha; 0 is opaque and 100 shows the windows behind
+  it completely) and
+  **Blur** (0–100: the gaussian radius applied to the windows behind the transparent app; 0 keeps
+  them sharp and 100 doubles macOS's stock backdrop radius). The Blur slider changes the native
+  backdrop continuously instead of fading a fixed radius in and out.
+  Turning the switch off returns to the plain flat, opaque page and the design's tint-only
+  plates. The look is stored per device as `frosted_glass`, `frost`, `transparency` and `blur` in
+  `config.toml`; older configs pick up the frosted default once.
 - Settings has a **Server port** card. It lists the process listening on 25565; the amber warning
   (freeing the port terminates it) appears in the info tooltip left of **Check again**, and the
   action requires a second **Confirm free port** click. It never offers to kill Syncraft itself,

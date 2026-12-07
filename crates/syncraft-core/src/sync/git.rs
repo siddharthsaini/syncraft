@@ -207,6 +207,19 @@ impl WorldGit {
         &self.remote
     }
 
+    /// Point `origin` at a different URL (used after GitHub renames an adopted repository).
+    pub async fn set_remote(&mut self, remote: &str) -> Result<()> {
+        self.run_checked(&[
+            "remote".into(),
+            "set-url".into(),
+            "origin".into(),
+            remote.into(),
+        ])
+        .await?;
+        self.remote = remote.to_string();
+        Ok(())
+    }
+
     pub async fn is_repo(&self) -> bool {
         self.root.join(".git").exists()
     }
@@ -307,6 +320,42 @@ impl WorldGit {
         Ok(())
     }
 
+    /// Replay this branch's local commits on top of `upstream`. The caller must abort on failure so
+    /// a conflicted, half-rebased working tree never survives the operation.
+    pub async fn rebase(&self, upstream: &str) -> Result<()> {
+        let output = self.run(&["rebase".into(), upstream.to_string()]).await?;
+        if !output.success {
+            return Err(git_failure("rebase the world", &output));
+        }
+        Ok(())
+    }
+
+    pub async fn rebase_abort(&self) -> Result<()> {
+        self.run_checked(&["rebase".into(), "--abort".into()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn conflicted_files(&self) -> Result<Vec<String>> {
+        let output = self
+            .run(&[
+                "diff".into(),
+                "--name-only".into(),
+                "--diff-filter=U".into(),
+            ])
+            .await?;
+        if !output.success {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     pub async fn ahead_behind(&self) -> Result<(u32, u32)> {
         let branch = self.current_branch().await?;
         let spec = format!("origin/{branch}...HEAD");
@@ -347,6 +396,14 @@ impl WorldGit {
         Ok(())
     }
 
+    /// Stage a path even when `.gitignore` matches it. Used for files Syncraft deliberately
+    /// promotes into the repository, such as the accepted `eula.txt`.
+    pub async fn add_force(&self, path: &str) -> Result<()> {
+        self.run_checked(&["add".into(), "-f".into(), "--".into(), path.into()])
+            .await?;
+        Ok(())
+    }
+
     pub async fn has_staged_changes(&self) -> Result<bool> {
         let output = self
             .run(&["diff".into(), "--cached".into(), "--quiet".into()])
@@ -377,9 +434,53 @@ impl WorldGit {
         Ok(())
     }
 
+    /// Push this branch over GitHub, but only if GitHub still points at `expected_remote`.
+    pub async fn force_push(&self, expected_remote: &str) -> Result<()> {
+        let branch = self.current_branch().await?;
+        let lease = format!("--force-with-lease={branch}:{expected_remote}");
+        let output = self
+            .run(&[
+                "push".into(),
+                lease,
+                "origin".into(),
+                format!("HEAD:{branch}"),
+            ])
+            .await?;
+        if !output.success {
+            let stderr = output.stderr.to_ascii_lowercase();
+            if stderr.contains("stale info") || stderr.contains("failed to update ref") {
+                return Err(Error::conflict(
+                    "GitHub changed after Syncraft checked it, so nothing was overwritten.",
+                )
+                .with_action("Review the latest GitHub copy and try again."));
+            }
+            return Err(git_failure("force push the world", &output));
+        }
+        Ok(())
+    }
+
+    pub async fn tag(&self, name: &str, rev: &str) -> Result<()> {
+        self.run_checked(&["tag".into(), name.into(), rev.into()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn push_tag(&self, name: &str) -> Result<()> {
+        self.run_checked(&["push".into(), "origin".into(), format!("refs/tags/{name}")])
+            .await?;
+        Ok(())
+    }
+
     pub async fn reset_hard(&self, rev: &str) -> Result<()> {
         self.run_checked(&["reset".into(), "--hard".into(), rev.into()])
             .await?;
+        Ok(())
+    }
+
+    /// Remove untracked files and folders. Files matched by `.gitignore` are intentionally kept:
+    /// they are generated server files, not world changes the user made.
+    pub async fn clean_untracked(&self) -> Result<()> {
+        self.run_checked(&["clean".into(), "-fd".into()]).await?;
         Ok(())
     }
 
@@ -406,6 +507,22 @@ impl WorldGit {
 
     pub async fn read_lock(&self) -> Result<Option<crate::models::LockFile>> {
         crate::models::LockFile::load(&self.root.join(crate::sync::gitignore::LOCK_FILE))
+    }
+
+    /// Read a file from a commit or remote-tracking ref without touching the working tree.
+    pub async fn file_at(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}:{path}");
+        let exists = self
+            .run(&["cat-file".into(), "-e".into(), spec.clone()])
+            .await?;
+        if !exists.success {
+            return Ok(None);
+        }
+        let output = self.run(&["show".into(), spec]).await?;
+        if !output.success {
+            return Ok(None);
+        }
+        Ok(Some(output.stdout))
     }
 }
 

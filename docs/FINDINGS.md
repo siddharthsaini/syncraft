@@ -179,8 +179,9 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   `server-port=<port>`, `online-mode=true`, `white-list=false`, `enforce-whitelist=false`,
   preserving unrelated settings and comments. Membership is enforced by the authenticated iroh
   endpoint id at the bridge, not by Minecraft usernames.
-- `eula.txt` is never committed (it is in `.gitignore`) and is only written by an explicit Accept
-  action. The link is `https://aka.ms/MinecraftEULA`.
+- `eula.txt` is still listed in the generated `.gitignore`, but first host start writes it
+  automatically and force-adds it to the host-lock commit. Every clone then receives the accepted
+  file and does not need to accept again. The link is `https://aka.ms/MinecraftEULA`.
 
 
 ## Git sync and lock (plan §4.4)
@@ -197,13 +198,17 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   commit only the lock → push. Push success is acquisition. On a rejected push, local state is reset
   to the pre-attempt HEAD, fetched again and reported as a lost race.
 - Release: stop server → remove lock → `git add -A` → one commit → push. On a non-fast-forward push,
-  the commit is kept locally and the error tells the user to retry; force-push is never used.
+  the commit is kept locally and the error tells the user to retry. Force push is never automatic;
+  it exists only as an explicit Settings → Local changes → Advanced recovery action, which saves a
+  rescue tag of the GitHub head first and uses `--force-with-lease`.
 - Member metadata writes (`syncraft.toml`) are refused while a remote `host.lock.json` exists.
   Otherwise a friend accepting a request during a session would advance the remote branch and make
   the host's final save push unrecoverable. The UI action tells the user to stop hosting
   first. This is a deliberate v1 serialization rule.
 - Deleting a local copy first stops hosting when needed, then refuses if the clone is dirty or has
-  unpushed commits. It cannot discard the only copy of a failed release.
+  unpushed commits. Settings → Local changes can rebase/push that work, discard it, or force push
+  after saving a rescue tag, then deletion is allowed. It cannot discard the only copy of a failed
+  release without the explicit discard or force-push action.
 - Member edits during hosting are blocked; the iroh allowed-id set is therefore consistent for the
   session. Changing membership requires stopping and starting the host.
 - Invitations are GitHub-gated: the owner enters a GitHub username, which creates a push
@@ -258,9 +263,10 @@ Verified against the actual crate source and by running in-process tests:
   The visual language is inspired by Horizon's **Glass** look: a 248 px glass sidebar, a top bar
   of glass page tabs and the account chip, frosted plates, Geist and Bricolage Grotesque, one accent
   and the design's 150/200 ms eased motion. The design's pixel-sunset scene is deliberately
-  not drawn; the frosted look (accent-tinted gradient backdrop and translucent panels) is the
-  default. Settings → Appearance has a **Frosted glass** switch and a **Frost** slider; turning it
-  off returns to the flat page. See `docs/UI-REFERENCE.md`.
+  not drawn; the frosted look (translucent panels over a see-through, natively blurred window) is
+  the default. Settings → Appearance has a **Frosted glass** switch plus **Frost**,
+  **Transparency** and **Blur** sliders; turning it off returns to the flat page. See
+  `docs/UI-REFERENCE.md`.
 - macOS builds enable GPUI Fast's `runtime_shaders` feature. This compiles the Metal shaders at
   runtime through the Metal framework, so a development machine with only Command Line Tools (no
   `metal` compiler from Xcode) can still build and run the app.
@@ -281,19 +287,53 @@ Verified against the actual crate source and by running in-process tests:
   carrying GitHub profile/settings/installation and sign-out. All pages share one scroll viewport;
   long copy wraps and identifiers truncate instead of overflowing. The macOS window uses the native
   titlebar, so the traffic lights never cross app content.
+- GPUI Fast only exposes an on/off native backdrop blur. To make the Blur slider continuous, the
+  app sets the private `filters.gaussianBlur.inputRadius` on the `CABackdropLayer` inside GPUI's
+  `NSVisualEffectView` (30 pt stock radius, the slider maps 0–100 to 0–60 pt). This is the only
+  `unsafe` code in the app, isolated in `window_blur.rs`; the layer is built lazily, so applying
+  retries for a bounded number of frames. If a future macOS removes that key the backdrop keeps
+  the system radius instead of crashing.
 - Appearance is the design's glass look in `system`/`light`/`dark` mode with five accents. The
   old `theme_preset` and `font` config keys are still read for older installs but no longer change
   the look. Themes switch immediately; light mode uses the design's washed page and AA-readable
   ink. Bundled Geist and Bricolage Grotesque load from the app bundle so typography is identical on
   every platform.
 - The world editor exposes `server.properties` gameplay controls (mode, difficulty, rules, player
-  and distance limits); the owner can delete the private GitHub repository and local copy. Every
-  mutation is routed through `syncraft-core` and guarded by loading feedback.
+  and distance limits). Saving commits only those supported keys, preserves unrelated existing
+  properties (for example `accepts-transfers`), and pushes the change to GitHub when the world is
+  unlocked. The owner can delete the private GitHub repository and local copy. Every mutation is
+  routed through `syncraft-core` and guarded by loading feedback.
+- Settings → **Server → Name** renames a world and its GitHub repository. The new display name is
+  written to `syncraft.toml` (a local clone commits and pushes it; join mode uses the Contents API),
+  and the repository is renamed to `syncraft-<slug>` through the API. A local clone's folder, remote
+  URL, preferences key, join cache, recent status/console/bridge entries and world-index id move
+  with it. Renaming is blocked while hosting, while a host lock exists, or while the local clone has
+  unsynced work. Other devices show the new name from `syncraft.toml` even when their `worlds.json`
+  still has the old one. Covered by `crates/syncraft-core/tests/rename_world.rs` (six cases).
+- **Add existing** on the New world page has two paths. **Link GitHub repository** first checks
+  ownership. A repository **owned by the signed-in user** is adopted in place: it is cloned into
+  `worlds/syncraft-<slug>`, made private, renamed to `syncraft-<slug>` when the world name differs,
+  and synced; no second repository is created. A **public** repository owned by someone else is
+  cloned to a staging folder; its world directories and small server configuration files are copied
+  into a new private `syncraft-<slug>` repository, while jars, launchers, tunnels, crash logs, logs
+  and other runtime baggage are skipped. The public source is never renamed or modified. A
+  **private** repository owned by someone else is refused. Adoption refuses a repository with a
+  host lock. All paths update `syncraft.toml` (display name, Minecraft version, member entry), write
+  canonical `.gitattributes`/`.gitignore`, preserve an existing `server.properties`, then commit and
+  push.
+  **Select a folder** accepts a save folder (`level.dat`), a server folder (with `world/` and
+  `server.properties`), or a `saves` directory that contains exactly one world; it copies the
+  folder into `worlds/syncraft-<slug>` (save contents under `world/`), skipping `.git`, host locks,
+  logs, caches, jars, `session.lock` and `usercache.json`, then creates the private repository and
+  pushes. Both paths download the matching runtime first unless `skip_runtime_download` is set.
+  Covered by `crates/syncraft-core/tests/add_existing.rs` (fourteen cases against local bare remotes
+  and wiremock) and the `new-world`, `new-world-link` and `new-world-folder` headless screens.
+
 - Screens are deterministic demo scenes rendered headlessly through GPUI Fast's
   `HeadlessAppContext` + Metal headless renderer at 1x: login, login-code, offline, home, home-light,
-  account-menu, new world, world Play/Console/Performance/Members/Settings, requests, global
-  settings, error and the busy toast. The renderer's
-  half-height tile seam is smoothed only in the captured PNG. Reproduce with
+  account-menu, new world, new-world-link, new-world-folder, world
+  Play/Console/Performance/Members/Settings, requests, global settings, error and the busy toast. The
+  renderer's half-height tile seam is smoothed only in the captured PNG. Reproduce with
   `scripts/render-screens.sh`.
 - The Rune client still has its own snapshots under `docs/rune-screens/` when the experimental script
   is run. The primary screenshots in `docs/screens/` are GPUI.
@@ -331,8 +371,12 @@ Verified against the actual crate source and by running in-process tests:
 - Sensitive files (`secrets.json`, `iroh.key`) are created with mode `0600` from the first write on
   Unix, not chmodded after a window-readable rename.
 - Git authentication is ephemeral environment configuration, not a URL or `.git/config` value.
-- Only repos named `syncraft-*` that contain `syncraft.toml` are created or mutated; all other
-  invitations are refused.
+- Only repos named `syncraft-*` that contain `syncraft.toml` are created or mutated by automatic
+  discovery/join/invitation flows; invitations to other repos are refused. The one explicit
+  exception is **Add existing → Link GitHub repository**: a repository owned by the signed-in user
+  is adopted in place and made private; a public source owned by someone else is read-only and is
+  copied into a new private repo; a private repository owned by someone else is refused. The action
+  is user-initiated and the UI says what it changes.
 - `server-ip=127.0.0.1` and `online-mode=true` force all remote play through the iroh bridge.
-- `eula.txt`, logs, caches and jars are gitignored.
+- `eula.txt` is force-added on first host start; logs, caches and jars are gitignored.
 - Tokens fall back to a `0600` file only when the OS keychain is unavailable, with a visible warning.

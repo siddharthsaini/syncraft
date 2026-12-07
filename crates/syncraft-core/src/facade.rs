@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::config::{self, DeviceConfig, WorldPrefs};
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{CoreEvent, WorldCard};
-use crate::github::api::GithubApi;
+use crate::github::api::{GithubApi, RepoInfo};
 use crate::github::auth::{
     AuthManager, DeviceCode, GithubUser, INVITE_KEYRING_ACCOUNT, KeyringTokenStore, LoginWait,
     TokenStore,
@@ -23,9 +23,9 @@ use crate::members::{
     GithubRemoteWorld, add_member, read_join_state, remove_member, update_my_member,
 };
 use crate::models::{
-    IncomingInvite, JoinState, LockFile, NewWorldSettings, PendingInvite, PerformanceSnapshot,
-    ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig, WorldIndex, WorldRecord,
-    WorldState, repo_name_for, repo_name_is_syncraft, validate_github,
+    IncomingInvite, JoinState, LockFile, Member, NewWorldSettings, PendingInvite,
+    PerformanceSnapshot, ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig,
+    WorldIndex, WorldRecord, WorldState, repo_name_for, repo_name_is_syncraft, validate_github,
 };
 use crate::mojang::MojangClient;
 use crate::net::client::ClientBridge;
@@ -40,6 +40,27 @@ use crate::sync::lock;
 
 const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The `server.properties` keys the world Settings editor can change. Other keys (including ones
+/// added by newer Minecraft versions) are preserved by [`crate::server::props::merge`].
+pub const SUPPORTED_SERVER_PROPERTIES: &[&str] = &[
+    "difficulty",
+    "gamemode",
+    "hardcore",
+    "pvp",
+    "allow-flight",
+    "spawn-monsters",
+    "spawn-animals",
+    "spawn-npcs",
+    "generate-structures",
+    "allow-nether",
+    "enable-command-block",
+    "force-gamemode",
+    "max-players",
+    "view-distance",
+    "simulation-distance",
+    "online-mode",
+];
+
 #[derive(Default)]
 pub struct CoreOptions {
     pub data_dir: Option<PathBuf>,
@@ -48,8 +69,17 @@ pub struct CoreOptions {
     pub invite_client_id: Option<String>,
     pub git: Option<Arc<dyn GitBackend>>,
     pub token_store: Option<Arc<dyn TokenStore>>,
+    /// Override the invitation-token store; headless renders and tests use a no-op so they never
+    /// touch the OS keychain.
+    pub invite_token_store: Option<Arc<dyn TokenStore>>,
     pub allow_browser_open: bool,
     pub api_base: Option<String>,
+    /// The base URL for Git remotes. Defaults to `https://github.com`; tests point this at local
+    /// bare repositories so cloning and pushing stay offline.
+    pub git_remote_base: Option<String>,
+    /// Test/offline seam: skip the eager Minecraft runtime download when adding an existing
+    /// world. Hosting still ensures the runtime before it starts the server.
+    pub skip_runtime_download: bool,
 }
 
 impl CoreOptions {
@@ -98,6 +128,23 @@ pub struct AcceptInviteResult {
     pub needs_browser: bool,
     pub browser_url: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerPropertiesSaved {
+    /// The local `server.properties` changed, or a pending property commit was published.
+    pub changed: bool,
+    /// The change is on GitHub, not only on this device.
+    pub pushed: bool,
+}
+
+/// The result of renaming a server. `pushed` is false when the local name and repository rename
+/// succeeded but publishing the new `syncraft.toml` failed; `detail` explains why.
+#[derive(Debug, Clone)]
+pub struct RenameResult {
+    pub record: WorldRecord,
+    pub pushed: bool,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -175,10 +222,13 @@ impl Core {
             .invite_client_id
             .clone()
             .or_else(|| config::github_invite_client_id(&paths));
-        let invite_store: Arc<dyn TokenStore> = Arc::new(KeyringTokenStore::with_account(
-            INVITE_KEYRING_ACCOUNT,
-            paths.invite_secrets_file(),
-        ));
+        let invite_store: Arc<dyn TokenStore> =
+            options.invite_token_store.clone().unwrap_or_else(|| {
+                Arc::new(KeyringTokenStore::with_account(
+                    INVITE_KEYRING_ACCOUNT,
+                    paths.invite_secrets_file(),
+                ))
+            });
         let mut invite_auth_manager =
             AuthManager::new(http.clone(), invite_client_id, invite_store)
                 .with_scope("repo:invite");
@@ -655,11 +705,21 @@ impl Core {
         let clients = self.inner.clients.lock().await.clone();
         let cache = self.inner.join_cache.lock().await.clone();
         let mut cards = Vec::new();
-        for record in records {
+        for mut record in records {
             let dir = self.world_dir(&record).ok();
-            let config = dir
+            let local_config = dir
                 .as_ref()
                 .and_then(|d| WorldConfig::load(&d.join("syncraft.toml")).ok());
+            let remote_config = cache.get(&record.repo_name).and_then(|c| c.config.clone());
+            let config = remote_config.or(local_config);
+            if let Some(config) = &config {
+                if !config.name.trim().is_empty() {
+                    record.name = config.name.clone();
+                }
+                if !config.minecraft_version.trim().is_empty() {
+                    record.minecraft_version = config.minecraft_version.clone();
+                }
+            }
             let local_lock = dir
                 .as_ref()
                 .and_then(|d| LockFile::load(&d.join("host.lock.json")).ok().flatten());
@@ -690,14 +750,20 @@ impl Core {
     }
 
     async fn world_state_inner(&self, world: &str, force: bool) -> Result<WorldState> {
-        let record = self.record(world).await?;
+        let mut record = self.record(world).await?;
         let dir = self.world_dir(&record)?;
         let local_copy = dir.join(".git").exists();
         let mut local_config = None;
         let mut local_lock = None;
         let mut sync = SyncStatus::default();
         if local_copy {
-            let repo = self.world_git(&record, None);
+            let repo = self.world_git(&record, self.git_auth().await.ok());
+            let mut detail = None;
+            if force && let Err(err) = repo.fetch().await {
+                tracing::debug!(error = %err, "could not fetch while refreshing the world state");
+                detail =
+                    Some("Could not check GitHub. The counts are from the last fetch.".to_string());
+            }
             local_config = WorldConfig::load(&dir.join("syncraft.toml")).ok();
             local_lock = repo.read_lock().await.unwrap_or(None);
             let clean = repo.is_clean().await.unwrap_or(false);
@@ -709,7 +775,7 @@ impl Core {
                 behind,
                 branch: repo.current_branch().await.ok(),
                 last_commit: repo.last_commit().await,
-                detail: None,
+                detail,
             };
         }
         let mut remote_config = None;
@@ -728,13 +794,18 @@ impl Core {
         } else {
             remote_lock.or(local_lock.clone())
         };
-        let config = local_config.or(remote_config).ok_or_else(|| {
+        // Membership and the other repo-level fields live in `syncraft.toml`. The remote copy is
+        // authoritative when it is reachable: member edits go through the Contents API, and a
+        // local clone can stay one commit behind until its next fetch.
+        let config = remote_config.or(local_config).ok_or_else(|| {
             Error::not_ready(format!(
                 "Could not read syncraft.toml for {}. {}",
                 record.name,
                 remote_error.unwrap_or_default()
             ))
         })?;
+        record.name = config.name.clone();
+        record.minecraft_version = config.minecraft_version.clone();
         let server = self
             .inner
             .last_server
@@ -788,7 +859,14 @@ impl Core {
             return Err(Error::invalid("Give the server at least 512 MB of RAM."));
         }
         let repo_name = repo_name_for(name)?;
+        self.emit_create_progress(&repo_name, 0.02, "Preparing the server runtime");
+        self.emit_create_progress(&repo_name, 0.05, "Downloading the server runtime");
         let _ = self.ensure_runtime(version, Some(&repo_name)).await?;
+        self.emit_create_progress(
+            &repo_name,
+            0.50,
+            "Runtime ready; creating the GitHub repository",
+        );
         self.create_world_repository_with_settings(name, version, ram_mb, settings)
             .await
     }
@@ -826,6 +904,7 @@ impl Core {
                 "You already have a world called {name}."
             )));
         }
+        self.emit_create_progress(&repo_name, 0.55, "Creating the private GitHub repository");
         self.emit_progress(
             Some(&repo_name),
             "Creating private GitHub repository",
@@ -843,12 +922,10 @@ impl Core {
             Some(1.0),
             None,
         );
+        self.emit_create_progress(&repo_name, 0.68, "Repository created; writing world files");
         let mut config = WorldConfig::new_owned(name, version, &user.login);
         config.members[0].iroh_id = self.identity_id_optional().await.unwrap_or_default();
-        let server_props = format!(
-            "hardcore={}\nonline-mode={}\npvp={}\nallow-flight={}\n",
-            settings.hardcore, settings.online_mode, settings.pvp, settings.allow_flight
-        );
+        let server_props = properties_text(&settings);
         let files: Vec<(&str, String, &str)> = vec![
             (
                 "syncraft.toml",
@@ -882,6 +959,7 @@ impl Core {
             )
             .await?;
         }
+        self.emit_create_progress(&repo_name, 0.90, "World files uploaded; finalizing");
         let record = WorldRecord {
             repo_name: repo.name.clone(),
             repo_full_name: repo.full_name.clone(),
@@ -891,15 +969,549 @@ impl Core {
             added_at: Utc::now(),
         };
         self.index_upsert(record.clone()).await?;
-        let mut device_config = self.inner.config.read().await.clone();
-        let mut prefs = device_config.prefs(&repo.name);
-        prefs.ram_mb = ram_mb;
-        device_config.set_prefs(&repo.name, prefs);
-        device_config.save(&self.inner.paths)?;
-        *self.inner.config.write().await = device_config;
+        self.set_world_ram(&repo.name, ram_mb).await?;
         self.emit(CoreEvent::WorldsChanged);
+        self.emit_create_progress(&repo_name, 0.97, "Saving world settings");
         self.emit_progress(Some(&repo_name), "World created", Some(1.0), None);
+        self.emit_create_progress(&repo_name, 1.0, "World created");
         Ok(record)
+    }
+
+    /// Add a world from a GitHub repository.
+    ///
+    /// - A repository **owned by the signed-in user** is adopted in place: Syncraft makes it
+    ///   private, renames it to `syncraft-<slug>` when the world name differs, and pushes the world
+    ///   metadata. No second repository is created.
+    /// - A **public** repository owned by someone else is cloned and copied into a new private
+    ///   `syncraft-<slug>` repository. The source is never renamed or modified, so any public
+    ///   Minecraft server repository can be imported.
+    /// - A **private** repository owned by someone else is refused.
+    ///
+    /// `version` is only a fallback when the repository has no `syncraft.toml`.
+    pub async fn add_world_from_github_repo(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
+        repo_input: &str,
+    ) -> Result<WorldRecord> {
+        if ram_mb < 512 {
+            return Err(Error::invalid("Give the server at least 512 MB of RAM."));
+        }
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let (owner, source_name) = parse_github_repo_input(repo_input)?;
+        let source_full_name = format!("{owner}/{source_name}");
+        let source_repo = self
+            .api()
+            .await?
+            .repo(&source_full_name)
+            .await
+            .map_err(|err| {
+                let mut mapped = Error::github(format!(
+                    "Syncraft could not read {source_full_name}: {}",
+                    err.message
+                ));
+                if err.status == Some(404) {
+                    mapped = mapped.with_action(
+                        "Check the repository URL. For a private repository, install the Syncraft GitHub App on its owner and include the repository.",
+                    );
+                }
+                mapped
+            })?;
+
+        let owned_by_user = source_repo.owner.login.eq_ignore_ascii_case(&user.login);
+        if owned_by_user {
+            self.adopt_owned_repo(&user, &source_repo, name, version, ram_mb, settings)
+                .await
+        } else if source_repo.private {
+            Err(Error::auth(format!(
+                "{} is a private repository owned by {}. Syncraft can adopt a repository in place only when it belongs to the signed-in account.",
+                source_repo.full_name, source_repo.owner.login
+            ))
+            .with_action(
+                "Ask the owner for an invitation, or make the repository public and link it again to import a copy.",
+            ))
+        } else {
+            self.import_public_repo(&user, &source_repo, name, version, ram_mb, settings)
+                .await
+        }
+    }
+
+    /// Adopt a repository owned by the signed-in user in place. A public repository is made
+    /// private; a repository whose name differs from the world slug is renamed to
+    /// `syncraft-<slug>`. It is then cloned into the app directory and given the Syncraft metadata.
+    /// No second GitHub repository is created.
+    #[allow(clippy::too_many_arguments)]
+    async fn adopt_owned_repo(
+        &self,
+        user: &GithubUser,
+        source_repo: &RepoInfo,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
+    ) -> Result<WorldRecord> {
+        let api = self.api().await?;
+        let source_full_name = source_repo.full_name.clone();
+        if let Some(permissions) = &source_repo.permissions
+            && !permissions.push
+        {
+            return Err(Error::auth(format!(
+                "Syncraft can see {source_full_name} but does not have write access."
+            ))
+            .with_action(
+                "Include the repository in the Syncraft GitHub App installation, then link it again.",
+            ));
+        }
+
+        // A repository that already has a world keeps its display name when the user leaves the
+        // field empty; the repo slug is only the fallback. Do not spend an extra Contents call when
+        // the user typed a name.
+        let requested_name = if name.trim().is_empty() {
+            match api.get_file(&source_full_name, "syncraft.toml", None).await {
+                Ok(Some(file)) => {
+                    let text = String::from_utf8(file.decode()?)
+                        .map_err(|_| Error::github("syncraft.toml is not valid UTF-8."))?;
+                    WorldConfig::parse(&text)?.name
+                }
+                Ok(None) => String::new(),
+                Err(err) => return Err(err),
+            }
+        } else {
+            name.to_string()
+        };
+        let display_name = world_name_or_default(&requested_name, &source_repo.name);
+        let target_repo_name = repo_name_for(&display_name)?;
+        self.ensure_new_world_name_available(&target_repo_name, &source_full_name)
+            .await?;
+
+        let dest = self.inner.paths.world_dir(&target_repo_name);
+        ensure_empty_destination(&dest)?;
+
+        self.emit_add_progress(&target_repo_name, 0.05, "Cloning the GitHub repository");
+        let auth = self.git_auth().await?;
+        let source_url = self.remote_url(&source_repo.full_name);
+        let mut clone =
+            match WorldGit::clone(self.inner.git.clone(), &source_url, &dest, Some(auth)).await {
+                Ok(clone) => clone,
+                Err(err) => {
+                    remove_local_copy(&dest).await;
+                    return Err(err);
+                }
+            };
+
+        let config_path = dest.join("syncraft.toml");
+        let mut config = match WorldConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(_) if !config_path.exists() => {
+                WorldConfig::new_owned(&display_name, version.trim(), &user.login)
+            }
+            Err(err) => {
+                remove_local_copy(&dest).await;
+                return Err(err.with_action(
+                    "Fix or remove syncraft.toml in the repository, then link it again.",
+                ));
+            }
+        };
+        if config.minecraft_version.trim().is_empty() {
+            config.minecraft_version = version.trim().to_string();
+        }
+        if config.minecraft_version.trim().is_empty() {
+            remove_local_copy(&dest).await;
+            return Err(Error::invalid(
+                "This repository has no Minecraft version. Add one to syncraft.toml or choose a version in Syncraft.",
+            ));
+        }
+        config.name = display_name.clone();
+        if !config.is_member(&user.login) {
+            config.members.push(Member {
+                github: user.login.clone(),
+                iroh_id: self.identity_id_optional().await.unwrap_or_default(),
+            });
+        }
+        let final_version = config.minecraft_version.clone();
+        if let Err(err) = config.validate() {
+            remove_local_copy(&dest).await;
+            return Err(err.with_action("Fix syncraft.toml in the repository, then link it again."));
+        }
+
+        // Check the lock while the clone still points at the original repository, so a locked
+        // world is refused before Syncraft renames anything on GitHub.
+        let branch = match clone.current_branch().await {
+            Ok(branch) => branch,
+            Err(_) => {
+                if let Err(err) = clone
+                    .run_checked(&["checkout".into(), "-b".into(), "main".into()])
+                    .await
+                {
+                    remove_local_copy(&dest).await;
+                    return Err(err);
+                }
+                "main".to_string()
+            }
+        };
+        if let Err(err) = self
+            .ensure_no_host_lock(&clone, &branch, "Linking the world")
+            .await
+        {
+            remove_local_copy(&dest).await;
+            return Err(err);
+        }
+
+        if !self.inner.options.skip_runtime_download {
+            self.emit_add_progress(&target_repo_name, 0.25, "Downloading the server runtime");
+            if let Err(err) = self
+                .ensure_runtime(&final_version, Some(&target_repo_name))
+                .await
+            {
+                remove_local_copy(&dest).await;
+                return Err(err);
+            }
+        }
+
+        self.emit_add_progress(&target_repo_name, 0.45, "Updating the GitHub repository");
+        let needs_update =
+            !source_repo.name.eq_ignore_ascii_case(&target_repo_name) || !source_repo.private;
+        let renamed = if needs_update {
+            match api
+                .update_repo(&source_repo.full_name, &target_repo_name, true)
+                .await
+            {
+                Ok(repo) => repo,
+                Err(err) => {
+                    remove_local_copy(&dest).await;
+                    return Err(err);
+                }
+            }
+        } else {
+            source_repo.clone()
+        };
+        if !renamed.name.eq_ignore_ascii_case(&target_repo_name) {
+            remove_local_copy(&dest).await;
+            return Err(Error::github(format!(
+                "GitHub did not rename the repository to {target_repo_name}. Rename it manually, then link it again."
+            )));
+        }
+        if let Err(err) = clone.set_remote(&self.remote_url(&renamed.full_name)).await {
+            remove_local_copy(&dest).await;
+            return Err(err);
+        }
+
+        if let Err(err) = write_world_metadata(&dest, &config, &settings) {
+            remove_local_copy(&dest).await;
+            return Err(err);
+        }
+
+        self.emit_add_progress(&target_repo_name, 0.80, "Publishing the world settings");
+        let commit = async {
+            clone.add_all().await?;
+            if clone.has_staged_changes().await? {
+                self.ensure_pushable(&target_repo_name, &clone)?;
+                clone.commit("syncraft: adopt existing world").await?;
+                clone.push().await?;
+            }
+            Ok::<(), Error>(())
+        }
+        .await;
+        if let Err(err) = commit {
+            remove_local_copy(&dest).await;
+            return Err(err);
+        }
+
+        let record = WorldRecord {
+            repo_name: target_repo_name.clone(),
+            repo_full_name: format!("{}/{}", renamed.owner.login, target_repo_name),
+            owner: renamed.owner.login.clone(),
+            name: display_name,
+            minecraft_version: final_version,
+            added_at: Utc::now(),
+        };
+        self.index_upsert(record.clone()).await?;
+        self.set_world_ram(&record.repo_name, ram_mb).await?;
+        self.emit(CoreEvent::WorldsChanged);
+        self.emit_add_progress(&target_repo_name, 1.0, "World added");
+        Ok(record)
+    }
+
+    /// Import a public repository by cloning it to a staging folder and copying its world data into
+    /// a new private `syncraft-<slug>` repository. The public source is left untouched.
+    #[allow(clippy::too_many_arguments)]
+    async fn import_public_repo(
+        &self,
+        user: &GithubUser,
+        source_repo: &RepoInfo,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
+    ) -> Result<WorldRecord> {
+        let staging = self
+            .inner
+            .paths
+            .cache_dir()
+            .join(format!("public-import-{}", uuid::Uuid::new_v4()));
+        self.emit_add_progress(&source_repo.name, 0.02, "Cloning the public repository");
+        let auth = self.git_auth().await?;
+        let source_url = self.remote_url(&source_repo.full_name);
+        if let Err(err) =
+            WorldGit::clone(self.inner.git.clone(), &source_url, &staging, Some(auth)).await
+        {
+            remove_local_copy(&staging).await;
+            return Err(err);
+        }
+
+        let result = async {
+            let (copy_source, is_save) = resolve_import_source(&staging)?;
+            let source_config_path = copy_source.join("syncraft.toml");
+            let source_config = if source_config_path.exists() {
+                Some(WorldConfig::load(&source_config_path)?)
+            } else {
+                None
+            };
+            let requested_name = if name.trim().is_empty() {
+                source_config
+                    .as_ref()
+                    .map(|config| config.name.clone())
+                    .unwrap_or_default()
+            } else {
+                name.to_string()
+            };
+            let display_name = world_name_or_default(&requested_name, &source_repo.name);
+            let final_version = source_config
+                .as_ref()
+                .map(|config| config.minecraft_version.trim().to_string())
+                .filter(|version| !version.is_empty())
+                .unwrap_or_else(|| version.trim().to_string());
+            if final_version.is_empty() {
+                return Err(Error::invalid(
+                    "This repository has no Minecraft version. Choose one in Syncraft.",
+                ));
+            }
+            self.create_world_from_folder(
+                &display_name,
+                &final_version,
+                ram_mb,
+                &settings,
+                &copy_source,
+                is_save,
+                FolderCopy::WorldDataOnly,
+                &user.login,
+            )
+            .await
+        }
+        .await;
+        remove_local_copy(&staging).await;
+        result
+    }
+
+    /// Import a local Minecraft world save (the folder with `level.dat`) or an existing server
+    /// folder. Syncraft copies the folder into its data directory, creates a private
+    /// `syncraft-<slug>` repository, and pushes the copy. The original folder is not changed.
+    pub async fn add_world_from_directory(
+        &self,
+        name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: NewWorldSettings,
+        source_dir: &Path,
+    ) -> Result<WorldRecord> {
+        if ram_mb < 512 {
+            return Err(Error::invalid("Give the server at least 512 MB of RAM."));
+        }
+        let version = version.trim();
+        if version.is_empty() {
+            return Err(Error::invalid(
+                "Choose a Minecraft version for this folder.",
+            ));
+        }
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let source = source_dir.canonicalize().map_err(|err| {
+            Error::storage(format!("Could not open {}: {err}", source_dir.display()))
+                .with_action("Choose an existing folder on this device.")
+        })?;
+        if !source.is_dir() {
+            return Err(Error::invalid("That path is not a folder."));
+        }
+        let (copy_source, is_save) = resolve_import_source(&source)?;
+        let source_config_path = copy_source.join("syncraft.toml");
+        let source_config = if source_config_path.exists() {
+            Some(WorldConfig::load(&source_config_path)?)
+        } else {
+            None
+        };
+        let requested_name = if name.trim().is_empty() {
+            source_config
+                .as_ref()
+                .map(|config| config.name.clone())
+                .unwrap_or_default()
+        } else {
+            name.to_string()
+        };
+        let display_name = world_name_or_default(&requested_name, &folder_name(&copy_source));
+        self.create_world_from_folder(
+            &display_name,
+            version,
+            ram_mb,
+            &settings,
+            &copy_source,
+            is_save,
+            FolderCopy::WholeServer,
+            &user.login,
+        )
+        .await
+    }
+
+    /// Create the private repository and publish a folder into it. The caller decides whether the
+    /// copy is a whole user-chosen server folder or only world data from a public repository.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_world_from_folder(
+        &self,
+        display_name: &str,
+        version: &str,
+        ram_mb: u32,
+        settings: &NewWorldSettings,
+        source: &Path,
+        is_save: bool,
+        copy: FolderCopy,
+        owner_login: &str,
+    ) -> Result<WorldRecord> {
+        let target_repo_name = repo_name_for(display_name)?;
+        self.ensure_new_world_name_available(&target_repo_name, "")
+            .await?;
+        let dest = self.inner.paths.world_dir(&target_repo_name);
+        ensure_empty_destination(&dest)?;
+        if copy == FolderCopy::WholeServer {
+            self.ensure_import_source_allowed(source, &dest)?;
+            ensure_source_pushable(source)?;
+        }
+
+        if !self.inner.options.skip_runtime_download {
+            self.emit_add_progress(&target_repo_name, 0.05, "Downloading the server runtime");
+            self.ensure_runtime(version, Some(&target_repo_name))
+                .await?;
+        }
+
+        self.emit_add_progress(
+            &target_repo_name,
+            0.30,
+            "Creating the private GitHub repository",
+        );
+        let api = self.api().await?;
+        let repo = api
+            .create_repo(
+                &target_repo_name,
+                &format!("Syncraft world: {display_name}"),
+            )
+            .await?;
+        if let Err(err) = api.ensure_repo_access(&repo).await {
+            let _ = api.delete_repo(&repo.owner.login, &repo.name).await;
+            return Err(err);
+        }
+
+        let record = match self
+            .publish_directory_import(
+                display_name,
+                version,
+                settings,
+                source,
+                &dest,
+                &repo,
+                is_save,
+                owner_login,
+                copy,
+            )
+            .await
+        {
+            Ok(record) => record,
+            Err(err) => {
+                remove_local_copy(&dest).await;
+                let _ = api.delete_repo(&repo.owner.login, &repo.name).await;
+                return Err(err);
+            }
+        };
+        // The world is on GitHub now. A registration failure must not delete it: the next launch
+        // discovers the local `syncraft.toml` and rebuilds the index from disk.
+        self.index_upsert(record.clone()).await?;
+        self.set_world_ram(&record.repo_name, ram_mb).await?;
+        self.emit(CoreEvent::WorldsChanged);
+        self.emit_add_progress(&record.repo_name, 1.0, "World added");
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_directory_import(
+        &self,
+        display_name: &str,
+        version: &str,
+        settings: &NewWorldSettings,
+        source: &Path,
+        dest: &Path,
+        repo: &RepoInfo,
+        is_save: bool,
+        owner_login: &str,
+        copy: FolderCopy,
+    ) -> Result<WorldRecord> {
+        self.emit_add_progress(&repo.name, 0.40, "Preparing the local copy");
+        let auth = self.git_auth().await?;
+        let url = self.remote_url(&repo.full_name);
+        let clone = WorldGit::clone(self.inner.git.clone(), &url, dest, Some(auth)).await?;
+
+        self.emit_add_progress(&repo.name, 0.55, "Copying the folder into Syncraft");
+        let source = source.to_path_buf();
+        let target = dest.to_path_buf();
+        let (files, _bytes) =
+            tokio::task::spawn_blocking(move || copy_world_tree(&source, &target, is_save, copy))
+                .await
+                .map_err(|err| {
+                    Error::storage(format!("The folder copy was interrupted: {err}"))
+                })??;
+        if files == 0 {
+            return Err(Error::invalid("No Minecraft world files were found to add.").with_action(
+                "Choose a save folder with level.dat, a server folder with world/, or a repository that contains one.",
+            ));
+        }
+
+        let config_path = dest.join("syncraft.toml");
+        let mut config = if config_path.exists() {
+            WorldConfig::load(&config_path)?
+        } else {
+            WorldConfig::new_owned(display_name, version, owner_login)
+        };
+        config.name = display_name.to_string();
+        config.minecraft_version = version.to_string();
+        make_config_owner(&mut config, owner_login, self.identity_id_optional().await);
+        config.validate()?;
+        write_world_metadata(dest, &config, settings)?;
+
+        let branch = match clone.current_branch().await {
+            Ok(branch) => branch,
+            Err(_) => {
+                clone
+                    .run_checked(&["checkout".into(), "-b".into(), "main".into()])
+                    .await?;
+                "main".to_string()
+            }
+        };
+        self.ensure_no_host_lock(&clone, &branch, "Adding the world")
+            .await?;
+
+        self.emit_add_progress(&repo.name, 0.85, "Uploading world files");
+        clone.add_all().await?;
+        if clone.has_staged_changes().await? {
+            self.ensure_pushable(&repo.name, &clone)?;
+            clone.commit("syncraft: import existing world").await?;
+            clone.push().await?;
+        }
+
+        Ok(WorldRecord {
+            repo_name: repo.name.clone(),
+            repo_full_name: repo.full_name.clone(),
+            owner: repo.owner.login.clone(),
+            name: display_name.to_string(),
+            minecraft_version: version.to_string(),
+            added_at: Utc::now(),
+        })
     }
 
     pub async fn delete_world(&self, world: &str) -> Result<()> {
@@ -931,13 +1543,14 @@ impl Core {
         Ok(crate::server::props::read(&dir))
     }
 
-    /// Merge validated `server.properties` values. The server must be stopped so the change applies
-    /// on the next start.
+    /// Merge validated `server.properties` values into this device's copy, commit that file, and
+    /// push it when the world has a GitHub clone. The local edit survives a failed push; the returned
+    /// error says so. The server must be stopped so the value applies on the next start.
     pub async fn set_server_properties(
         &self,
         world: &str,
         values: BTreeMap<String, String>,
-    ) -> Result<()> {
+    ) -> Result<ServerPropertiesSaved> {
         let record = self.record(world).await?;
         let dir = self.world_dir(&record)?;
         if !dir.exists() {
@@ -950,29 +1563,10 @@ impl Core {
                 "Stop hosting before changing server properties.",
             ));
         }
-        const KEYS: &[&str] = &[
-            "difficulty",
-            "gamemode",
-            "hardcore",
-            "pvp",
-            "allow-flight",
-            "spawn-monsters",
-            "spawn-animals",
-            "spawn-npcs",
-            "generate-structures",
-            "allow-nether",
-            "enable-command-block",
-            "force-gamemode",
-            "max-players",
-            "view-distance",
-            "simulation-distance",
-            "online-mode",
-        ];
+        let mut supported = BTreeMap::new();
         for (key, value) in &values {
-            if !KEYS.contains(&key.as_str()) {
-                return Err(Error::invalid(format!(
-                    "Unsupported server property: {key}."
-                )));
+            if !SUPPORTED_SERVER_PROPERTIES.contains(&key.as_str()) {
+                continue;
             }
             match key.as_str() {
                 "difficulty" => {
@@ -1038,8 +1632,365 @@ impl Core {
                 | "force-gamemode" => {}
                 _ => {}
             }
+            supported.insert(key.clone(), value.clone());
         }
-        crate::server::props::merge(&dir, &values)?;
+        if supported.is_empty() && !values.is_empty() {
+            return Err(Error::invalid(
+                "No supported server properties were provided.",
+            ));
+        }
+        let path = crate::server::props::properties_path(&dir);
+        let before = std::fs::read(&path).unwrap_or_default();
+        crate::server::props::merge(&dir, &supported)?;
+        let after = std::fs::read(&path).unwrap_or_default();
+        let file_changed = before != after;
+
+        if !dir.join(".git").exists() {
+            return Ok(ServerPropertiesSaved {
+                changed: file_changed,
+                pushed: false,
+            });
+        }
+
+        let repo = self.world_git(&record, self.git_auth().await.ok());
+        let branch = repo
+            .current_branch()
+            .await
+            .map_err(|err| saved_properties_error("could not read the Git branch", err))?;
+        repo.fetch()
+            .await
+            .map_err(|err| saved_properties_error("could not check GitHub", err))?;
+        self.ensure_no_host_lock(&repo, &branch, "Saving server properties")
+            .await
+            .map_err(|err| saved_properties_error("the push was blocked", err))?;
+        repo.add("server.properties")
+            .await
+            .map_err(|err| saved_properties_error("could not stage server.properties", err))?;
+        let committed = if repo
+            .has_staged_changes()
+            .await
+            .map_err(|err| saved_properties_error("could not inspect server.properties", err))?
+        {
+            repo.commit("syncraft: update server properties")
+                .await
+                .map_err(|err| saved_properties_error("could not commit server.properties", err))?;
+            true
+        } else {
+            false
+        };
+        let (ahead, behind) = repo
+            .ahead_behind()
+            .await
+            .map_err(|err| saved_properties_error("could not compare with GitHub", err))?;
+        if behind > 0 {
+            return Err(Error::conflict(
+                "Server properties saved on this device, but GitHub has newer changes, so the property change was not pushed.",
+            )
+            .with_action(
+                "Use Sync (rebase + push) under Settings → Local changes to publish it.",
+            ));
+        }
+        let changed = file_changed || committed;
+        if ahead == 0 {
+            return Ok(ServerPropertiesSaved {
+                changed,
+                pushed: false,
+            });
+        }
+        repo.push()
+            .await
+            .map_err(|err| saved_properties_error("the push did not finish", err))?;
+        Ok(ServerPropertiesSaved {
+            changed,
+            pushed: true,
+        })
+    }
+
+    /// Rename a world. The new name is stored in `syncraft.toml` and synced to every device. The
+    /// GitHub repository keeps its current name; renaming it is a separate operation.
+    pub async fn rename_world(&self, world: &str, name: &str) -> Result<RenameResult> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::invalid("Give the server a name."));
+        }
+        if name.chars().count() > 64 {
+            return Err(Error::invalid(
+                "Server name must be 64 characters or fewer.",
+            ));
+        }
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        if !user.login.eq_ignore_ascii_case(&record.owner) {
+            return Err(Error::auth("Only the world owner can rename the server.")
+                .with_action("Ask the owner to rename it, or create your own world."));
+        }
+        let new_repo_name = repo_name_for(name)?;
+        let repo_rename_needed = !new_repo_name.eq_ignore_ascii_case(&record.repo_name);
+        if !repo_rename_needed && record.name == name {
+            return Ok(RenameResult {
+                record,
+                pushed: true,
+                detail: None,
+            });
+        }
+        if self.inner.servers.lock().await.contains_key(world) {
+            return Err(Error::conflict("Stop hosting before renaming the server.")
+                .with_action("Use Stop hosting on the Play tab, then rename the server."));
+        }
+
+        self.emit_rename_progress(&record.repo_name, 0.05, "Checking for local changes");
+        let dir = self.world_dir(&record)?;
+        let mut new_full_name = record.repo_full_name.clone();
+        let mut new_owner = record.owner.clone();
+        let mut pushed = true;
+        let mut detail = None;
+
+        if dir.join(".git").exists() {
+            let auth = self.git_auth().await.ok();
+            let mut repo = self.world_git(&record, auth.clone());
+            repo.fetch().await?;
+            let branch = repo.current_branch().await?;
+            self.ensure_no_host_lock(&repo, &branch, "Renaming the server")
+                .await?;
+            let clean = repo.is_clean().await?;
+            let (ahead, behind) = repo.ahead_behind().await?;
+            if !clean || ahead > 0 || behind > 0 {
+                return Err(Error::conflict(
+                    "Resolve this device's local changes before renaming the server.",
+                )
+                .with_action(
+                    "Use Sync (rebase + push) or Discard changes under Local changes, then rename the server.",
+                ));
+            }
+
+            let config_path = dir.join("syncraft.toml");
+            let old_config = WorldConfig::load(&config_path)?;
+            let mut new_config = old_config.clone();
+            new_config.name = name.to_string();
+            if new_config.name != old_config.name {
+                self.emit_rename_progress(&record.repo_name, 0.20, "Preparing the new name");
+                new_config.save(&config_path)?;
+            }
+
+            let repo = if repo_rename_needed {
+                let api = self.api().await?;
+                let new_dir_path = self.inner.paths.world_dir(&new_repo_name);
+                ensure_empty_destination(&new_dir_path)?;
+                self.emit_rename_progress(
+                    &record.repo_name,
+                    0.40,
+                    "Renaming the GitHub repository",
+                );
+                let renamed = match api
+                    .update_repo(&record.repo_full_name, &new_repo_name, true)
+                    .await
+                {
+                    Ok(repo) => repo,
+                    Err(err) => {
+                        let _ = old_config.save(&config_path);
+                        return Err(err);
+                    }
+                };
+                new_full_name = renamed.full_name.clone();
+                new_owner = renamed.owner.login.clone();
+                let new_url = self.remote_url(&new_full_name);
+                if let Err(err) = repo.set_remote(&new_url).await {
+                    let _ = old_config.save(&config_path);
+                    let _ = api
+                        .update_repo(&new_full_name, &record.repo_name, true)
+                        .await;
+                    return Err(err);
+                }
+                if new_dir_path.exists()
+                    && let Err(err) = tokio::fs::remove_dir(&new_dir_path).await
+                {
+                    let _ = old_config.save(&config_path);
+                    let _ = api
+                        .update_repo(&new_full_name, &record.repo_name, true)
+                        .await;
+                    let _ = repo
+                        .set_remote(&self.remote_url(&record.repo_full_name))
+                        .await;
+                    return Err(Error::storage(format!(
+                        "Could not clear {} before moving the world: {err}",
+                        new_dir_path.display()
+                    )));
+                }
+                if let Err(err) = tokio::fs::rename(&dir, &new_dir_path).await {
+                    let _ = old_config.save(&config_path);
+                    let _ = api
+                        .update_repo(&new_full_name, &record.repo_name, true)
+                        .await;
+                    let _ = repo
+                        .set_remote(&self.remote_url(&record.repo_full_name))
+                        .await;
+                    return Err(Error::storage(format!(
+                        "GitHub renamed the repository, but this device's folder could not be moved: {err}"
+                    ))
+                    .with_action(
+                        "Rename the local world folder manually, or re-add the world from its new repository.",
+                    ));
+                }
+                WorldGit::open(self.inner.git.clone(), &new_dir_path, &new_url, auth)
+            } else {
+                repo
+            };
+
+            self.emit_rename_progress(&new_repo_name, 0.65, "Committing the new name");
+            let publish = async {
+                repo.add("syncraft.toml").await?;
+                if repo.has_staged_changes().await? {
+                    repo.commit("syncraft: rename server").await?;
+                    self.emit_rename_progress(&new_repo_name, 0.85, "Pushing to GitHub");
+                    repo.push().await?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(err) = publish {
+                pushed = false;
+                detail = Some(err.message);
+            }
+        } else {
+            let api = self.api().await?;
+            if api
+                .get_file(&record.repo_full_name, "host.lock.json", None)
+                .await?
+                .is_some()
+            {
+                return Err(Error::conflict(
+                    "Someone is hosting this world. Stop hosting before renaming the server.",
+                )
+                .with_action("Ask the host to stop, then retry."));
+            }
+            let Some(file) = api
+                .get_file(&record.repo_full_name, "syncraft.toml", None)
+                .await?
+            else {
+                return Err(Error::not_ready(
+                    "This world's repository has no syncraft.toml.",
+                ));
+            };
+            let sha = file.sha.clone();
+            let text = String::from_utf8(file.decode()?)
+                .map_err(|_| Error::github("syncraft.toml is not valid UTF-8."))?;
+            let mut config = WorldConfig::parse(&text)?;
+            if repo_rename_needed {
+                self.emit_rename_progress(
+                    &record.repo_name,
+                    0.35,
+                    "Renaming the GitHub repository",
+                );
+                let renamed = api
+                    .update_repo(&record.repo_full_name, &new_repo_name, true)
+                    .await?;
+                new_full_name = renamed.full_name;
+                new_owner = renamed.owner.login;
+            }
+            if config.name != name {
+                config.name = name.to_string();
+                self.emit_rename_progress(&new_repo_name, 0.60, "Updating syncraft.toml");
+                if let Err(err) = api
+                    .put_file(
+                        &new_full_name,
+                        "syncraft.toml",
+                        "syncraft: rename server",
+                        config.to_toml()?.as_bytes(),
+                        Some(&sha),
+                        None,
+                    )
+                    .await
+                {
+                    if repo_rename_needed {
+                        let _ = api
+                            .update_repo(&new_full_name, &record.repo_name, true)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let updated = WorldRecord {
+            repo_name: new_repo_name,
+            repo_full_name: new_full_name,
+            owner: new_owner,
+            name: name.to_string(),
+            minecraft_version: record.minecraft_version.clone(),
+            added_at: record.added_at,
+        };
+        self.finalize_world_rename(&record, &updated).await?;
+        self.emit_rename_progress(&updated.repo_name, 1.0, "Server renamed");
+        Ok(RenameResult {
+            record: updated,
+            pushed,
+            detail,
+        })
+    }
+
+    /// Migrate local bookkeeping after a rename. Server preferences, the join cache, the recent
+    /// status/console/bridge entries and the world index all move from the old repository id to the
+    /// new one.
+    async fn finalize_world_rename(&self, old: &WorldRecord, new: &WorldRecord) -> Result<()> {
+        if old.repo_name != new.repo_name {
+            let mut config = self.inner.config.read().await.clone();
+            if let Some(prefs) = config.worlds.remove(&old.repo_name) {
+                config.worlds.insert(new.repo_name.clone(), prefs);
+                config.save(&self.inner.paths)?;
+                *self.inner.config.write().await = config;
+            }
+        }
+        {
+            let mut cache = self.inner.join_cache.lock().await;
+            if old.repo_name != new.repo_name
+                && let Some(state) = cache.remove(&old.repo_name)
+            {
+                cache.insert(new.repo_name.clone(), state);
+            }
+            if let Some(state) = cache.get_mut(&new.repo_name)
+                && let Some(config) = state.config.as_mut()
+            {
+                config.name = new.name.clone();
+            }
+        }
+        if old.repo_name != new.repo_name {
+            if let Some(status) = self.inner.last_server.write().await.remove(&old.repo_name) {
+                self.inner
+                    .last_server
+                    .write()
+                    .await
+                    .insert(new.repo_name.clone(), status);
+            }
+            if let Some(client) = self.inner.clients.lock().await.remove(&old.repo_name) {
+                self.inner
+                    .clients
+                    .lock()
+                    .await
+                    .insert(new.repo_name.clone(), client);
+            }
+            if let Some(history) = self
+                .inner
+                .console_history
+                .lock()
+                .await
+                .remove(&old.repo_name)
+            {
+                self.inner
+                    .console_history
+                    .lock()
+                    .await
+                    .insert(new.repo_name.clone(), history);
+            }
+        }
+        if old.repo_name != new.repo_name {
+            let mut index = self.inner.index.write().await;
+            index.remove(&old.repo_name);
+            index.upsert(new.clone());
+            index.save(&self.inner.paths.index_file())?;
+        } else {
+            self.index_upsert(new.clone()).await?;
+        }
+        self.emit(CoreEvent::WorldsChanged);
         Ok(())
     }
 
@@ -1060,6 +2011,108 @@ impl Core {
         self.delete_world(world).await?;
         self.emit(CoreEvent::WorldsChanged);
         Ok(())
+    }
+
+    /// Save this device's local world edits to GitHub, rebasing them onto any commits another
+    /// device made. A rebase conflict aborts and leaves the local commits untouched.
+    pub async fn sync_local_changes(&self, world: &str) -> Result<WorldState> {
+        let repo = self.local_changes_repo(world).await?;
+        self.ensure_pushable(world, &repo)?;
+        repo.fetch().await?;
+
+        let branch = repo.current_branch().await?;
+        self.ensure_no_host_lock(&repo, &branch, "Sync").await?;
+        repo.add_all().await?;
+        if repo.has_staged_changes().await? {
+            repo.commit("syncraft: save local changes").await?;
+        }
+
+        let (ahead, behind) = repo.ahead_behind().await?;
+        if behind > 0 {
+            if ahead > 0 {
+                let upstream = format!("origin/{branch}");
+                if repo.rebase(&upstream).await.is_err() {
+                    let conflicts = repo.conflicted_files().await.unwrap_or_default();
+                    let _ = repo.rebase_abort().await;
+                    let detail = if conflicts.is_empty() {
+                        "Sync stopped because this device's commits could not be rebased onto GitHub. Nothing was pushed.".to_string()
+                    } else {
+                        let names = conflicts
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "Sync stopped because this device and GitHub changed the same files: {names}. Nothing was pushed."
+                        )
+                    };
+                    return Err(Error::conflict(detail).with_action(
+                        "Use Discard changes to reset to GitHub, or Force push under Advanced to overwrite GitHub with this device.",
+                    ));
+                }
+            } else {
+                repo.fast_forward().await?;
+            }
+        }
+
+        let (ahead, _) = repo.ahead_behind().await?;
+        if ahead > 0 {
+            repo.push().await?;
+        }
+        self.emit(CoreEvent::WorldsChanged);
+        self.refresh_world_state(world).await
+    }
+
+    /// Replace the GitHub branch with this device's copy. Saves a rescue tag first and uses
+    /// `--force-with-lease` so a concurrent GitHub change still stops the push.
+    pub async fn force_push_local_changes(&self, world: &str) -> Result<WorldState> {
+        let repo = self.local_changes_repo(world).await?;
+        self.ensure_pushable(world, &repo)?;
+        repo.fetch().await?;
+
+        let branch = repo.current_branch().await?;
+        self.ensure_no_host_lock(&repo, &branch, "Force push")
+            .await?;
+
+        repo.add_all().await?;
+        if repo.has_staged_changes().await? {
+            repo.commit("syncraft: save local changes").await?;
+        }
+
+        let previous_github_head = repo.remote_head().await?;
+        let rescue_tag = format!(
+            "syncraft-rescue-{}-{}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        );
+        repo.tag(&rescue_tag, &previous_github_head).await?;
+        repo.push_tag(&rescue_tag).await.map_err(|err| {
+            Error::new(err.kind, err.message).with_action(
+                "Syncraft could not save a rescue tag, so Force push did not run. Check GitHub access and try again.",
+            )
+        })?;
+
+        repo.force_push(&previous_github_head).await?;
+        self.emit(CoreEvent::WorldsChanged);
+        self.refresh_world_state(world).await
+    }
+
+    /// Throw away this device's local edits and reset the clone to the latest GitHub copy. Ignored
+    /// generated files such as the server jar stay in place.
+    pub async fn discard_local_changes(&self, world: &str) -> Result<WorldState> {
+        let repo = self.local_changes_repo(world).await?;
+        repo.fetch().await?;
+        let head = repo.remote_head().await?;
+        repo.reset_hard(&head).await?;
+        repo.clean_untracked().await?;
+        if !repo.is_clean().await? {
+            return Err(Error::conflict(
+                "Some local files could not be discarded. Remove them from the world folder and retry.",
+            ));
+        }
+        self.emit(CoreEvent::WorldsChanged);
+        self.refresh_world_state(world).await
     }
 
     /// Remove only the clone, keeping the world in the list so it can be re-cloned or joined.
@@ -1088,17 +2141,97 @@ impl Core {
             let repo = self.world_git(&record, None);
             if !repo.is_clean().await? {
                 return Err(Error::conflict(
-                    "The local world has uncommitted changes. Sync or discard them before deleting the local copy.",
-                ));
+                    "The local copy has uncommitted changes. Sync or discard them before deleting the local copy.",
+                )
+                .with_action("Use Sync (rebase + push) or Discard changes under Settings → Local changes."));
             }
             let (ahead, _) = repo.ahead_behind().await.unwrap_or((0, 0));
             if ahead > 0 {
                 return Err(Error::conflict(
-                    "The local world has commits that were never pushed. Sign in, retry Save & release, then delete it.",
-                ));
+                    "The local copy has commits that were never pushed. Sync or discard them before deleting the local copy.",
+                )
+                .with_action("Use Sync (rebase + push) or Discard changes under Settings → Local changes."));
             }
         }
         Ok(())
+    }
+
+    /// Refuse to commit work GitHub will reject, and warn about files close to its limit.
+    fn ensure_pushable(&self, world: &str, repo: &WorldGit) -> Result<()> {
+        let check = lock::scan_large_files(repo.root())?;
+        if !check.blocked.is_empty() {
+            let names = check
+                .blocked
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::conflict(format!(
+                "The world contains a file larger than GitHub's 100 MB limit: {names}. Syncraft did not commit or push."
+            ))
+            .with_action(
+                "Delete or move the large files out of the world folder, then try again.",
+            ));
+        }
+        for path in check.warnings {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.emit(CoreEvent::Warning {
+                world: Some(world.to_string()),
+                message: format!(
+                    "{} is {} (GitHub warns above 50 MB).",
+                    path.strip_prefix(repo.root()).unwrap_or(&path).display(),
+                    crate::fsutil::human_size(size)
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse to publish world data while any device holds the host lock.
+    async fn ensure_no_host_lock(&self, repo: &WorldGit, branch: &str, action: &str) -> Result<()> {
+        let remote_ref = format!("origin/{branch}");
+        if let Some(lock) = repo.file_at(&remote_ref, "host.lock.json").await? {
+            let message = match LockFile::parse(&lock) {
+                Ok(lock) => format!(
+                    "{} is hosting this world on GitHub. {action} would interfere with their session.",
+                    lock.holder
+                ),
+                Err(_) => format!(
+                    "GitHub has a host lock. {action} would interfere with a hosting session."
+                ),
+            };
+            return Err(Error::conflict(message).with_action(
+                "Stop hosting on the device that holds the lock, or wait for it to finish, then retry.",
+            ));
+        }
+        if repo.read_lock().await?.is_some() {
+            return Err(Error::conflict(format!(
+                "This device still has a host lock. Save and release it before {}.",
+                action.to_lowercase()
+            ))
+            .with_action("Use Stop hosting on the Play tab to save and release the world."));
+        }
+        Ok(())
+    }
+
+    /// Open this device's clone after checking that it exists and no server is writing to it.
+    async fn local_changes_repo(&self, world: &str) -> Result<WorldGit> {
+        if self.inner.servers.lock().await.contains_key(world) {
+            return Err(
+                Error::conflict("Stop hosting before changing this device's local copy.")
+                    .with_action("Stop hosting, then retry."),
+            );
+        }
+        let record = self.record(world).await?;
+        let dir = self.world_dir(&record)?;
+        if !dir.join(".git").exists() {
+            return Err(
+                Error::not_ready("This world has no local copy on this device.")
+                    .with_action("Host or join it once to download the world."),
+            );
+        }
+        Ok(self.world_git(&record, Some(self.git_auth().await?)))
     }
 
     pub async fn accept_eula(&self, world: &str) -> Result<()> {
@@ -1154,17 +2287,13 @@ impl Core {
             .ensure_runtime(&record.minecraft_version, Some(world))
             .await?;
         let repo = self.ensure_clone(&record).await?;
-        if !eula::is_accepted(repo.root()) {
-            return Err(Error::not_ready(
-                "Minecraft's EULA must be accepted before this world can start.",
-            )
-            .with_action(eula::EULA_URL));
-        }
         let identity_id = self.identity_id_optional().await.unwrap_or_default();
         let device_name = self.inner.config.read().await.device_name.clone();
         let lock = LockFile::new(&user.login, device_name, identity_id);
         let threshold = self.inner.config.read().await.force_takeover_hours;
-        let acquired = lock::acquire(&repo, lock, force, threshold).await?;
+        // Starting a session accepts the EULA and publishes it with the host lock, so every
+        // device that clones this world gets it.
+        let acquired = lock::acquire(&repo, lock, force, threshold, true).await?;
         self.emit(CoreEvent::LockChanged {
             world: world.to_string(),
             lock: Some(acquired.lock.clone()),
@@ -1473,7 +2602,8 @@ impl Core {
         let invitation = api.add_collaborator(owner, repo, github).await?;
         let remote = self.remote_world().await?;
         match add_member(&remote, &record.repo_full_name, github).await {
-            Ok(_) => {
+            Ok(config) => {
+                self.cache_remote_config(&record, config).await;
                 // A fresh GitHub invitation is the only case that needs a link. "Already had
                 // access" means there is nothing to accept, so the friend needs no ticket.
                 let invite_link = if invitation.is_some() {
@@ -1523,7 +2653,9 @@ impl Core {
             Err(err) if err.status == Some(404) => {}
             Err(err) => return Err(err),
         }
-        remove_member(&self.remote_world().await?, &record.repo_full_name, github).await?;
+        let config =
+            remove_member(&self.remote_world().await?, &record.repo_full_name, github).await?;
+        self.cache_remote_config(&record, config).await;
         self.revoke_invite_links(&record.repo_full_name).await;
         self.emit(CoreEvent::WorldsChanged);
         Ok(())
@@ -1883,6 +3015,19 @@ impl Core {
         Ok(state)
     }
 
+    /// Keep the remote-state cache in step with a membership write. Member edits are serialized
+    /// against the host lock, so the fresh state has no lock.
+    async fn cache_remote_config(&self, record: &WorldRecord, config: WorldConfig) {
+        let mut cache = self.inner.join_cache.lock().await;
+        let state = cache
+            .entry(record.repo_name.clone())
+            .or_insert_with(JoinState::default);
+        state.config = Some(config);
+        state.lock = None;
+        state.error = None;
+        state.checked_at = Some(Utc::now());
+    }
+
     async fn ensure_git_access(&self, record: &WorldRecord) -> Result<()> {
         let api = self.api().await?;
         let repo = api.repo(&record.repo_full_name).await.map_err(|err| {
@@ -1920,7 +3065,7 @@ impl Core {
             None,
             None,
         );
-        let url = format!("https://github.com/{}.git", record.repo_full_name);
+        let url = self.remote_url(&record.repo_full_name);
         let repo = WorldGit::clone(self.inner.git.clone(), &url, &dir, Some(auth)).await?;
         self.emit_progress(
             Some(&record.repo_name),
@@ -1933,8 +3078,79 @@ impl Core {
 
     fn world_git(&self, record: &WorldRecord, auth: Option<GitAuth>) -> WorldGit {
         let dir = self.inner.paths.world_dir(&record.repo_name);
-        let url = format!("https://github.com/{}.git", record.repo_full_name);
+        let url = self.remote_url(&record.repo_full_name);
         WorldGit::open(self.inner.git.clone(), &dir, &url, auth)
+    }
+
+    /// The HTTPS remote for a GitHub repository. `git_remote_base` lets the offline test suite
+    /// point at local bare repositories.
+    fn remote_url(&self, full_name: &str) -> String {
+        match &self.inner.options.git_remote_base {
+            Some(base) if !base.trim().is_empty() => {
+                format!("{}/{}.git", base.trim_end_matches('/'), full_name)
+            }
+            _ => format!("https://github.com/{full_name}.git"),
+        }
+    }
+
+    /// Refuse a name that is already registered, or a repository that is already linked.
+    async fn ensure_new_world_name_available(
+        &self,
+        repo_name: &str,
+        full_name: &str,
+    ) -> Result<()> {
+        let index = self.inner.index.read().await;
+        if let Some(existing) = index
+            .worlds
+            .iter()
+            .find(|world| world.repo_name.eq_ignore_ascii_case(repo_name))
+        {
+            return Err(Error::conflict(format!(
+                "You already have a world called “{}”.",
+                existing.name
+            )));
+        }
+        if !full_name.is_empty()
+            && let Some(existing) = index
+                .worlds
+                .iter()
+                .find(|world| world.repo_full_name.eq_ignore_ascii_case(full_name))
+        {
+            return Err(Error::conflict(format!(
+                "{} is already linked as “{}”.",
+                existing.repo_full_name, existing.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse to copy a folder into or out of Syncraft's own data tree.
+    fn ensure_import_source_allowed(&self, source: &Path, dest: &Path) -> Result<()> {
+        let data_root = absolute_path(self.inner.paths.root())?;
+        let dest = absolute_path(dest)?;
+        if source.starts_with(&data_root) || data_root.starts_with(source) {
+            return Err(
+                Error::invalid("Choose a folder outside Syncraft's data directory.")
+                    .with_action("Copy the world somewhere else first, then add that folder."),
+            );
+        }
+        if source.starts_with(&dest) || dest.starts_with(source) {
+            return Err(Error::invalid(
+                "The folder and the new Syncraft world copy cannot overlap.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persist this device's RAM choice for a world.
+    async fn set_world_ram(&self, repo_name: &str, ram_mb: u32) -> Result<()> {
+        let mut device_config = self.inner.config.read().await.clone();
+        let mut prefs = device_config.prefs(repo_name);
+        prefs.ram_mb = ram_mb;
+        device_config.set_prefs(repo_name, prefs);
+        device_config.save(&self.inner.paths)?;
+        *self.inner.config.write().await = device_config;
+        Ok(())
     }
 
     async fn clone_dir(&self, world: &str) -> Result<PathBuf> {
@@ -2012,6 +3228,37 @@ impl Core {
             pct,
             detail,
         });
+    }
+
+    /// One weighted bar across world creation: runtime download, repository setup, file uploads,
+    /// and final settings. Sub-task rows still carry their own live progress.
+    fn emit_create_progress(&self, world: &str, pct: f32, stage: &str) {
+        self.emit_progress(
+            Some(world),
+            "Creating world",
+            Some(pct.clamp(0.0, 1.0)),
+            Some(stage.to_string()),
+        );
+    }
+
+    /// The same weighted bar for adding an existing repository or folder.
+    fn emit_add_progress(&self, world: &str, pct: f32, stage: &str) {
+        self.emit_progress(
+            Some(world),
+            "Adding world",
+            Some(pct.clamp(0.0, 1.0)),
+            Some(stage.to_string()),
+        );
+    }
+
+    /// The weighted bar for renaming a server, shown inline in Settings.
+    fn emit_rename_progress(&self, world: &str, pct: f32, stage: &str) {
+        self.emit_progress(
+            Some(world),
+            "Renaming server",
+            Some(pct.clamp(0.0, 1.0)),
+            Some(stage.to_string()),
+        );
     }
 
     fn progress_callback(
@@ -2305,6 +3552,26 @@ fn split_full_name(record: &WorldRecord) -> Result<(&str, &str)> {
     })
 }
 
+/// Keep the local save visible when the follow-up GitHub push fails.
+fn saved_properties_error(context: &str, err: Error) -> Error {
+    let action = err.action.unwrap_or_else(|| {
+        "Retry Save server properties, or publish the change with Sync under Settings → Local changes."
+            .to_string()
+    });
+    let mut wrapped = Error::new(
+        err.kind,
+        format!(
+            "Server properties saved on this device, but {context}: {}",
+            err.message
+        ),
+    )
+    .with_action(action);
+    if let Some(status) = err.status {
+        wrapped = wrapped.with_status(status);
+    }
+    wrapped
+}
+
 fn read_outgoing_tickets(paths: &DataPaths) -> HashMap<String, IncomingInvite> {
     let Ok(bytes) = std::fs::read(paths.outgoing_invites_file()) else {
         return HashMap::new();
@@ -2363,6 +3630,361 @@ fn write_incoming_invites(paths: &DataPaths, invites: &[IncomingInvite]) -> Resu
     crate::fsutil::write_private(&paths.incoming_invites_file(), &bytes)
 }
 
+/// Accept the URL shapes GitHub shows: `https://github.com/owner/repo`, `owner/repo`,
+/// `git@github.com:owner/repo.git`, and a trailing `/` or `.git`.
+fn parse_github_repo_input(input: &str) -> Result<(String, String)> {
+    let trimmed = input.trim().trim_end_matches('/');
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let path = if let Some(rest) = without_scheme.strip_prefix("github.com/") {
+        rest
+    } else if let Some(rest) = without_scheme.strip_prefix("www.github.com/") {
+        rest
+    } else if let Some(rest) = without_scheme.strip_prefix("git@github.com:") {
+        rest
+    } else {
+        without_scheme
+    };
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let owner = parts.next().unwrap_or_default().trim();
+    let repo = parts.next().unwrap_or_default().trim();
+    if owner.is_empty() || repo.is_empty() {
+        return Err(Error::invalid(
+            "Paste a GitHub repository URL or owner/repo.",
+        ));
+    }
+    validate_github(owner)?;
+    if repo.len() > 100
+        || repo == "."
+        || repo == ".."
+        || !repo
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(Error::invalid(
+            "That does not look like a GitHub repository name.",
+        ));
+    }
+    Ok((owner.to_string(), repo.to_string()))
+}
+
+/// The requested display name, or a readable name derived from a repository/folder name. World
+/// names are capped at the same 64 characters `syncraft.toml` validates.
+fn world_name_or_default(requested: &str, fallback: &str) -> String {
+    let requested = requested.trim();
+    let fallback = fallback
+        .trim()
+        .strip_prefix("syncraft-")
+        .unwrap_or(fallback.trim());
+    let name = if requested.is_empty() {
+        humanize_world_name(fallback)
+    } else {
+        requested.to_string()
+    };
+    let name = name.chars().take(64).collect::<String>().trim().to_string();
+    if name.is_empty() {
+        "Imported world".to_string()
+    } else {
+        name
+    }
+}
+
+/// `friends-smp` -> `Friends Smp`; an already human name is only trimmed.
+fn humanize_world_name(value: &str) -> String {
+    let mut out = String::new();
+    let mut capitalise = true;
+    for ch in value.replace(['-', '_'], " ").chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            capitalise = true;
+        } else if capitalise {
+            out.extend(ch.to_uppercase());
+            capitalise = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
+/// Fail early when the destination world folder exists and has anything in it.
+fn ensure_empty_destination(dest: &Path) -> Result<()> {
+    if !dest.exists() {
+        return Ok(());
+    }
+    let empty = std::fs::read_dir(dest)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false);
+    if !empty {
+        return Err(Error::conflict(format!(
+            "{} already exists and is not empty. Choose a different world name or remove the old folder.",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+async fn remove_local_copy(dir: &Path) {
+    let _ = tokio::fs::remove_dir_all(dir).await;
+}
+
+/// Canonicalise a path that may not exist yet by canonicalising its parent.
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(path) = path.canonicalize() {
+        return Ok(path);
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    Ok(parent.join(path.file_name().unwrap_or_default()))
+}
+
+fn properties_text(settings: &NewWorldSettings) -> String {
+    let mut text = settings
+        .server_properties()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    text
+}
+
+/// Write the files every Syncraft world needs. An imported `server.properties` is preserved: the
+/// new-world switches only fill in a missing file. The line-ending and ignore files are
+/// canonical because a fresh clone has no untracked files to reveal.
+fn write_world_metadata(
+    dir: &Path,
+    config: &WorldConfig,
+    settings: &NewWorldSettings,
+) -> Result<()> {
+    config.save(&dir.join("syncraft.toml"))?;
+    std::fs::write(
+        dir.join(".gitattributes"),
+        crate::models::GITATTRIBUTES.as_bytes(),
+    )?;
+    std::fs::write(dir.join(".gitignore"), crate::models::GITIGNORE.as_bytes())?;
+    if !dir.join("server.properties").exists() {
+        crate::server::props::merge(dir, &settings.server_properties())?;
+    }
+    Ok(())
+}
+
+/// Copy a save folder (into `world/`) or a server folder (as-is) into the world clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderCopy {
+    /// Copy every non-generated file from a folder the user chose.
+    WholeServer,
+    /// Copy only world directories and small server configuration files from a public server
+    /// repository. Launchers, tunnels, jars, crash logs and other runtime baggage are left behind.
+    WorldDataOnly,
+}
+
+fn copy_world_tree(
+    source: &Path,
+    dest: &Path,
+    into_world: bool,
+    copy: FolderCopy,
+) -> Result<(u64, u64)> {
+    let target_root = if into_world {
+        dest.join("world")
+    } else {
+        dest.to_path_buf()
+    };
+    std::fs::create_dir_all(&target_root)?;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let walker = walkdir::WalkDir::new(source)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
+            if relative.as_os_str().is_empty() {
+                return true;
+            }
+            if relative
+                .components()
+                .any(|component| component.as_os_str() == ".git")
+            {
+                return false;
+            }
+            if relative.file_name().and_then(|name| name.to_str()) == Some("host.lock.json") {
+                return false;
+            }
+            if crate::sync::lock::should_skip_world_path(relative) {
+                return false;
+            }
+            if copy == FolderCopy::WorldDataOnly {
+                let name = relative.file_name().and_then(|name| name.to_str());
+                if matches!(
+                    name,
+                    Some("syncraft.toml" | ".gitattributes" | ".gitignore")
+                ) {
+                    return false;
+                }
+            }
+            if copy == FolderCopy::WorldDataOnly && !into_world {
+                if relative.components().count() > 1 {
+                    return true;
+                }
+                if entry.file_type().is_dir() {
+                    let name = relative.to_string_lossy();
+                    return name.starts_with("world")
+                        || source.join(relative).join("level.dat").is_file();
+                }
+                let name = relative.to_string_lossy();
+                return matches!(
+                    name.as_ref(),
+                    "server.properties"
+                        | "eula.txt"
+                        | "ops.json"
+                        | "whitelist.json"
+                        | "banned-ips.json"
+                        | "banned-players.json"
+                        | "server-icon.png"
+                        | "level.dat"
+                        | "level.dat_old"
+                );
+            }
+            true
+        });
+    for entry in walker {
+        let entry =
+            entry.map_err(|err| Error::storage(format!("Could not read the folder: {err}")))?;
+        let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let target = target_root.join(relative);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(|err| {
+                Error::storage(format!("Could not copy {}: {err}", entry.path().display()))
+            })?;
+            files += 1;
+            bytes += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Refuse a source folder that contains a file GitHub will reject before Syncraft copies anything.
+fn ensure_source_pushable(source: &Path) -> Result<()> {
+    let check = crate::sync::lock::scan_large_files(source)?;
+    if check.blocked.is_empty() {
+        return Ok(());
+    }
+    let names = check
+        .blocked
+        .iter()
+        .take(3)
+        .map(|path| {
+            path.strip_prefix(source)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::conflict(format!(
+        "The folder contains a file larger than GitHub's 100 MB limit: {names}. Syncraft did not copy it."
+    ))
+    .with_action("Move the large files out of the folder, then add it again."))
+}
+
+fn is_world_save_folder(dir: &Path) -> bool {
+    dir.join("level.dat").is_file() || dir.join("level.dat_old").is_file()
+}
+
+/// A copied world belongs to the account that publishes it: keep every existing member but put
+/// the signed-in user first, which is the owner slot in `syncraft.toml`.
+fn make_config_owner(config: &mut WorldConfig, login: &str, iroh_id: Option<String>) {
+    if let Some(position) = config
+        .members
+        .iter()
+        .position(|member| member.github.eq_ignore_ascii_case(login))
+    {
+        let mut member = config.members.remove(position);
+        if member.iroh_id.trim().is_empty() {
+            member.iroh_id = iroh_id.unwrap_or_default();
+        }
+        config.members.insert(0, member);
+    } else {
+        config.members.insert(
+            0,
+            Member {
+                github: login.to_string(),
+                iroh_id: iroh_id.unwrap_or_default(),
+            },
+        );
+    }
+}
+
+/// A saves directory contains several worlds; importing it would silently mix them. Resolve what
+/// to copy: a save folder's contents go into `world/`, a server folder is copied as-is, and a
+/// `saves` parent with a single world imports that world.
+fn resolve_import_source(source: &Path) -> Result<(PathBuf, bool)> {
+    if is_world_save_folder(source) {
+        return Ok((source.to_path_buf(), true));
+    }
+    let mut nested = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "world" || name.starts_with("world_") {
+            continue;
+        }
+        if entry.path().join("level.dat").is_file() {
+            nested.push(entry.path());
+        }
+    }
+    if nested.len() > 1 {
+        return Err(Error::invalid(
+            "That folder contains more than one Minecraft world. Choose a single world folder.",
+        )
+        .with_action("Open the folder and choose the save that contains level.dat."));
+    }
+    if nested.len() == 1 {
+        // A server root with a custom `level-name` has its save beside server.properties. A
+        // plain saves directory has no server files, so the single save is what the user meant.
+        let server_root = [
+            "server.properties",
+            "eula.txt",
+            "ops.json",
+            "whitelist.json",
+            "banned-ips.json",
+            "banned-players.json",
+            "usercache.json",
+        ]
+        .iter()
+        .any(|name| source.join(name).is_file());
+        if !server_root {
+            return Ok((nested.pop().unwrap_or_default(), true));
+        }
+    }
+    Ok((source.to_path_buf(), false))
+}
+
 #[allow(dead_code)]
 fn _keep_imports(_: BTreeMap<(), ()>) {}
 
@@ -2385,13 +4007,14 @@ async fn port_occupied(port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::auth::MemoryTokenStore;
+    use crate::github::auth::{MemoryTokenStore, NoopTokenStore};
 
     async fn test_core(dir: &Path) -> Core {
         Core::load(CoreOptions {
             data_dir: Some(dir.to_path_buf()),
             allow_browser_open: false,
             token_store: Some(Arc::new(MemoryTokenStore::default())),
+            invite_token_store: Some(Arc::new(NoopTokenStore)),
             ..CoreOptions::default()
         })
         .await
@@ -2524,6 +4147,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             client_id: Some("test-client".into()),
             token_store: Some(store),
+            invite_token_store: Some(Arc::new(NoopTokenStore)),
             api_base: Some(server.uri()),
             allow_browser_open: false,
             ..CoreOptions::default()
@@ -2712,6 +4336,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             client_id: Some("test-client".into()),
             token_store: Some(store),
+            invite_token_store: Some(Arc::new(NoopTokenStore)),
             api_base: Some(server.uri()),
             allow_browser_open: false,
             ..CoreOptions::default()
@@ -2797,6 +4422,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             client_id: Some("test-client".into()),
             token_store: Some(store),
+            invite_token_store: Some(Arc::new(NoopTokenStore)),
             api_base: Some(server.uri()),
             allow_browser_open: false,
             ..CoreOptions::default()

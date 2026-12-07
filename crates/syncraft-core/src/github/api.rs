@@ -207,6 +207,42 @@ impl GithubApi {
             .await
     }
 
+    /// Rename a repository and set its visibility. Syncraft uses this when it adopts an existing
+    /// repository as a world: Syncraft worlds are private and named `syncraft-<slug>`.
+    pub async fn update_repo(
+        &self,
+        full_name: &str,
+        name: &str,
+        private: bool,
+    ) -> Result<RepoInfo> {
+        let body = json!({ "name": name, "private": private });
+        self.http
+            .request_json(
+                Method::PATCH,
+                &self.url(&format!("/repos/{full_name}")),
+                self.token(),
+                Some(&body),
+                ACCEPT,
+            )
+            .await
+            .map_err(|err| {
+                if err.status == Some(422) {
+                    Error::conflict(format!(
+                        "GitHub could not rename the repository to {name}. A repository with that name may already exist."
+                    ))
+                } else if matches!(err.status, Some(403 | 404)) {
+                    Error::auth(format!(
+                        "Syncraft needs admin access to rename {full_name} and make it private."
+                    ))
+                    .with_action(
+                        "Link a repository you own, or ask its owner for admin access and include it in the Syncraft GitHub App installation.",
+                    )
+                } else {
+                    err
+                }
+            })
+    }
+
     /// List `syncraft-*` repositories the signed-in user owns or collaborates on.
     pub async fn list_syncraft_repos(&self) -> Result<Vec<RepoInfo>> {
         let mut out = Vec::new();
