@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    # `master` is the default branch; `main` is kept so a renamed branch does not silently
+    # stop running CI (the previous filter only listed `main`).
+    branches: ["master", "main"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -14,14 +16,23 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-test:
     name: ${{ matrix.os }}
+    # Pinned images, never *-latest. `macos-latest` now maps to the macOS 26 arm64 image,
+    # whose hosted pool is frequently starved: the job sits at "Job is about to start
+    # running on the hosted runner" and is cancelled with zero executed steps after the
+    # ~15 minute broker timeout. `macos-15` is the arm64 macOS 15 image.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +49,13 @@ jobs:
         with:
           components: rustfmt, clippy
           toolchain: 1.100.0
+
+      - name: Log runner image
+        shell: bash
+        run: |
+          uname -a
+          command -v sw_vers >/dev/null && sw_vers || true
+          rustc -V
 
       - uses: Swatinem/rust-cache@v2
         with:

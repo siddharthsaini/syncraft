@@ -41,8 +41,30 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
-hdiutil create -volname "Syncraft" -srcfolder "$APP" -ov -format UDZO \
-  "dist/Syncraft-${VERSION}-macos-${ARCH}.dmg" >/dev/null
+# macOS authorizes each keychain item per application identity. A stable Developer ID lets
+# "Always Allow" survive launches and updates; ad-hoc signing (`-`) can force the login-keychain
+# prompt whenever a new build first reads an item. Set:
+#   SYNCRAFT_CODESIGN_IDENTITY="Developer ID Application: ..."
+#   SYNCRAFT_NOTARY_PROFILE="syncraft-notary"   # from `xcrun notarytool store-credentials`
+SIGN_IDENTITY="${SYNCRAFT_CODESIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --sign - "$APP"
+else
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+fi
+codesign --verify --deep --strict "$APP"
+
+DMG="dist/Syncraft-${VERSION}-macos-${ARCH}.dmg"
+hdiutil create -volname "Syncraft" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
+
+if [[ -n "${SYNCRAFT_NOTARY_PROFILE:-}" ]]; then
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "package-macos.sh: SYNCRAFT_NOTARY_PROFILE needs SYNCRAFT_CODESIGN_IDENTITY" >&2
+    exit 1
+  fi
+  xcrun notarytool submit "$DMG" --keychain-profile "$SYNCRAFT_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+fi
+
 rm -rf "$APP"
-echo "dist/Syncraft-${VERSION}-macos-${ARCH}.dmg"
+echo "$DMG"

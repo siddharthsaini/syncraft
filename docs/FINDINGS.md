@@ -353,14 +353,24 @@ Verified against the actual crate source and by running in-process tests:
 - **No second machine was available** for the full manual two-instance test (create → host → join
   through iroh → stop → push → second host). The in-process iroh tests and local bare-repo tests
   cover the components, but the end-to-end two-user GitHub + iroh flow still needs a human spike.
-- **CI has not run on GitHub.** The workflow is present for Windows/macOS/Linux. Local verification
-  on macOS: fmt, clippy, tests, headless render, real server launch, and the ignored network test.
-- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, 40 MB binary
-  including embedded brand marks). `scripts/package-macos.sh` assembles and ad-hoc-signs a
-  `Syncraft.app` and DMG; `.github/workflows/release.yml` is manual-only and attaches DMG/ZIP/tar.gz
-  assets to a GitHub Release. The workflow cannot be exercised in the local sandbox because
-  `hdiutil` is denied there.
-  It is not code-signed/notarized; CI builds release artifacts but does not sign them.
+- **CI runner history.** The first manual Release dispatch (`master`, run 47874941810, 2026-12-07)
+  had `Build macos` cancelled with zero executed steps after 42m36s: 27m34s queued on
+  `macos-latest`, then a 15m02s acquisition window ending in `The job was not acquired by Runner of
+  type hosted even after multiple attempts` and GitHub's macOS arm64 capacity note. Linux (21m24s)
+  and Windows (6m4s) succeeded in the same run, so it was hosted macOS arm64 capacity — not billing,
+  not the workflow, not the build. `macos-latest` now resolves to the macOS 26 arm64 image; both
+  workflows pin `macos-15` (macOS 15.8.2, M2 Pro, arm64), which a one-step probe run acquired in 3s.
+  The build itself already passes in CI: the 2026-12-06 CI run on `main` completed all 14 macOS steps
+  in 6m55s. Local verification on macOS: fmt, clippy, tests, headless render, real server launch, the
+  ignored network test, and `cargo build -p syncraft-app --release`.
+- The app was release-built locally on macOS (`cargo build -p syncraft-app --release`, arm64).
+  `scripts/package-macos.sh` assembles and ad-hoc-signs a `Syncraft.app` and DMG;
+  `.github/workflows/release.yml` is manual-only and attaches DMG/ZIP/tar.gz assets to a GitHub
+  Release. Locally the bundle half of the script verifies (`plutil -lint`, `codesign --verify
+  --deep --strict`, arm64 Mach-O, icon present), but the DMG half cannot run in the agent sandbox:
+  `hdiutil create` dies in `newfs_apfs: /dev/rdiskNs1: Operation not permitted`, so
+  `hdiutil`/notarization are only exercised on a real macOS runner. The release is ad-hoc signed,
+  not Developer ID signed or notarized; Gatekeeper needs right-click → Open on first launch.
 
 ## Security invariants
 
