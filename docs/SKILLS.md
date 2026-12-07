@@ -1,8 +1,9 @@
 # Project skills
 
-The project installs seven external agent skills for Syncraft development. They are project-scoped,
-not global. The canonical copy lives in `.agents/skills/`; `skills-lock.json` pins each source and
-commit. Claude Code links the same skills from `.claude/skills/`.
+The project installs seven external agent skills for Syncraft development, plus one project-authored
+skill. They are project-scoped, not global. The canonical copy lives in `.agents/skills/`;
+`skills-lock.json` pins each external source and commit (the project-authored skill has no upstream
+source, so it is not locked). Claude Code links the same skills from `.claude/skills/`.
 
 | Skill | Source | Use for |
 |---|---|---|
@@ -13,6 +14,7 @@ commit. Claude Code links the same skills from `.claude/skills/`.
 | `gpui-kit` | `longbridge/gpui-kit` | GPUI composition, state ownership, events, async, testing |
 | `gpui-kit-design-guides` | `longbridge/gpui-kit` | Visual hierarchy, spacing, states, accessibility, copy |
 | `github-issues` | `github/awesome-copilot` | Creating and maintaining GitHub issues |
+| `create-readme` | project-authored (`.agents/skills/create-readme`) | Rewriting the README: structure, tone, GFM, admonitions |
 
 ## Restore / update
 
