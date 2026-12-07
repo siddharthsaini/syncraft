@@ -1,6 +1,9 @@
 //! GitHub App device-flow authentication, refresh, and secure token storage.
+//!
+//! Tokens are persisted through [`TokenStore`]; the production implementation is the single
+//! session item owned by [`crate::github::session::SessionVault`]. This module never touches the
+//! keychain directly, so tests and headless renders can stay entirely in memory.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,14 +12,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::error::{Error, Result};
-use crate::fsutil::{set_private_permissions, write_private};
+use crate::error::{Error, ErrorKind, Result};
+use crate::fsutil::set_private_permissions;
 use crate::http::HttpClient;
 use crate::secret::SecretString;
 
 pub const KEYRING_SERVICE: &str = "syncraft";
+/// Pre-envelope keychain account, migrated into the single `syncraft/session` item on first load.
 pub const KEYRING_ACCOUNT: &str = "github";
-/// Separate keychain entry for the classic OAuth token used only for repository invitations.
+/// Pre-envelope keychain account for the invitation token, migrated into `syncraft/session`.
 pub const INVITE_KEYRING_ACCOUNT: &str = "github-invites";
 pub const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 pub const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -70,7 +74,7 @@ pub enum LoginPoll {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredToken {
+pub(crate) struct StoredToken {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -89,9 +93,9 @@ impl StoredToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredSession {
-    token: StoredToken,
-    user: GithubUser,
+pub(crate) struct StoredSession {
+    pub(crate) token: StoredToken,
+    pub(crate) user: GithubUser,
 }
 
 #[async_trait]
@@ -103,102 +107,8 @@ pub trait TokenStore: Send + Sync {
     async fn clear(&self) -> Result<()>;
 }
 
-pub struct KeyringTokenStore {
-    fallback_path: PathBuf,
-    account: String,
-}
-
-impl KeyringTokenStore {
-    pub fn new(fallback_path: PathBuf) -> Self {
-        Self {
-            fallback_path,
-            account: KEYRING_ACCOUNT.to_string(),
-        }
-    }
-
-    /// A second, independent keychain item (for example the invitation OAuth token) so it never
-    /// overwrites the main GitHub App session.
-    pub fn with_account(account: impl Into<String>, fallback_path: PathBuf) -> Self {
-        Self {
-            fallback_path,
-            account: account.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl TokenStore for KeyringTokenStore {
-    async fn load(&self) -> Result<Option<(String, GithubUser)>> {
-        let fallback = self.fallback_path.clone();
-        let account = self.account.clone();
-        let from_keyring = tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)?;
-            entry.get_password()
-        })
-        .await
-        .map_err(|e| Error::storage(format!("Credential store task failed: {e}")))?;
-        let payload = match from_keyring {
-            Ok(payload) => Some(payload),
-            Err(_) => tokio::fs::read_to_string(&fallback).await.ok(),
-        };
-        let Some(payload) = payload else {
-            return Ok(None);
-        };
-        let session: StoredSession = serde_json::from_str(&payload)
-            .map_err(|_| Error::auth("The saved GitHub session is unreadable. Sign in again."))?;
-        Ok(Some((payload, session.user)))
-    }
-
-    async fn save(&self, payload: &str) -> Result<bool> {
-        let payload_owned = payload.to_string();
-        let account = self.account.clone();
-        let keyring_result = tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)?;
-            entry.set_password(&payload_owned)
-        })
-        .await
-        .map_err(|e| Error::storage(format!("Credential store task failed: {e}")))?;
-        if keyring_result.is_ok() {
-            let _ = tokio::fs::remove_file(&self.fallback_path).await;
-            return Ok(false);
-        }
-        tracing::warn!("OS keychain unavailable; using a private token file");
-        write_private(&self.fallback_path, payload.as_bytes())?;
-        Ok(true)
-    }
-
-    async fn clear(&self) -> Result<()> {
-        let account = self.account.clone();
-        let deletion = tokio::task::spawn_blocking(move || {
-            let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account) else {
-                // No OS store available means no keychain copy could exist.
-                return Ok::<(), String>(());
-            };
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(err) => Err(err.to_string()),
-            }
-        })
-        .await
-        .map_err(|e| Error::storage(format!("Credential store task failed: {e}")))?;
-        if let Err(err) = deletion {
-            return Err(Error::storage(format!(
-                "Syncraft could not remove the GitHub token from the OS keychain: {err}"
-            ))
-            .with_action(
-                "Remove the Syncraft entry in your OS keychain settings, then try again.",
-            ));
-        }
-        match tokio::fs::remove_file(&self.fallback_path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-/// A token store that never reads or writes the OS keychain. Used by headless UI tooling so a
-/// snapshot cannot block on a Keychain prompt.
+/// A token store that never reads or writes the session file. Used by headless UI tooling so a
+/// snapshot cannot depend on the local session state.
 #[derive(Default)]
 pub struct NoopTokenStore;
 
@@ -311,7 +221,8 @@ impl AuthManager {
         self
     }
 
-    #[cfg(test)]
+    /// Override the device-flow endpoints. Public so integration tests can point the flow at a
+    /// local server instead of GitHub; production always uses the constants above.
     pub fn with_endpoints(mut self, device_code_url: &str, token_url: &str) -> Self {
         self.device_code_url = device_code_url.to_string();
         self.token_url = token_url.to_string();
@@ -337,61 +248,70 @@ impl AuthManager {
         self.session.read().await.as_ref().map(|s| s.user.clone())
     }
 
+    /// Load a saved session from the credential store.
+    ///
+    /// This is deliberately offline: it never calls GitHub, refreshes nothing, and rewrites
+    /// nothing, so application startup is a single credential-store read and can never block on
+    /// the network. Call [`validate`](Self::validate) afterwards, off the startup path, to refresh
+    /// an expiring token and detect a revoked one.
     pub async fn restore(&self) -> Result<Option<GithubUser>> {
         let Some((payload, _user)) = self.store.load().await? else {
             return Ok(None);
         };
-        let mut session: StoredSession = serde_json::from_str(&payload)
+        let session: StoredSession = serde_json::from_str(&payload)
             .map_err(|_| Error::auth("The saved GitHub session is unreadable. Sign in again."))?;
         if session.token.access_token.is_empty() {
             return Ok(None);
         }
-        if session.token.is_expiring() {
-            if let Some(refresh_token) = session.token.refresh_token.clone() {
-                tracing::info!("refreshing an expiring GitHub user token");
-                let refreshed =
-                    tokio::time::timeout(Duration::from_secs(10), self.refresh(&refresh_token))
-                        .await
-                        .map_err(|_| {
-                            Error::network("GitHub did not respond while refreshing your session.")
-                        })??;
-                session.token = refreshed;
-                self.persist(&session).await?;
-            } else {
-                tracing::warn!("GitHub token is expiring and no refresh token is available");
-                return Ok(None);
-            }
+        let user = session.user.clone();
+        *self.session.write().await = Some(Session {
+            token: session.token,
+            user: user.clone(),
+        });
+        Ok(Some(user))
+    }
+
+    /// Refresh the cached GitHub profile and detect a revoked token. Runs after startup so a slow
+    /// or offline network never delays the window; the cached session stays usable meanwhile.
+    pub async fn validate(&self) -> Result<Option<GithubUser>> {
+        if self.session.read().await.is_none() {
+            return Ok(None);
         }
-        let fetched = tokio::time::timeout(
-            Duration::from_secs(8),
-            self.fetch_user(&session.token.access_token),
-        )
-        .await
-        .map_err(|_| {
-            Error::network("GitHub did not respond while checking your saved session.")
-                .with_action("Check your connection; Syncraft will keep working locally.")
-        })?;
+        let token = match self.token().await {
+            Ok(token) => token,
+            Err(err) if err.kind == ErrorKind::Auth => {
+                self.sign_out_locally().await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let fetched = tokio::time::timeout(Duration::from_secs(8), self.fetch_user(token.expose()))
+            .await
+            .map_err(|_| {
+                Error::network("GitHub did not respond while checking your saved session.")
+                    .with_action("Check your connection; Syncraft will keep working locally.")
+            })?;
         match fetched {
             Ok(user) => {
-                session.user = user.clone();
-                *self.session.write().await = Some(Session {
-                    token: session.token,
-                    user: user.clone(),
-                });
-                self.persist(
-                    &(StoredSession {
-                        token: self.session.read().await.as_ref().unwrap().token.clone(),
-                        user: user.clone(),
-                    }),
-                )
-                .await?;
+                let mut guard = self.session.write().await;
+                if let Some(session) = guard.as_mut() {
+                    session.user = user.clone();
+                }
                 Ok(Some(user))
             }
-            Err(err) if err.kind == crate::error::ErrorKind::Auth => {
-                let _ = self.store.clear().await;
+            Err(err) if err.kind == ErrorKind::Auth => {
+                self.sign_out_locally().await;
                 Err(err)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Drop the in-memory session and its stored copy after GitHub rejects the token.
+    async fn sign_out_locally(&self) {
+        *self.session.write().await = None;
+        if let Err(err) = self.store.clear().await {
+            tracing::warn!(error = %err, "could not clear a rejected GitHub session");
         }
     }
 

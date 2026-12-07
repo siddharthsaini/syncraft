@@ -13,10 +13,10 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::events::{CoreEvent, WorldCard};
 use crate::github::api::{GithubApi, RepoInfo};
 use crate::github::auth::{
-    AuthManager, DeviceCode, GithubUser, INVITE_KEYRING_ACCOUNT, KeyringTokenStore, LoginWait,
-    TokenStore,
+    AuthManager, DeviceCode, GithubUser, LoginWait, NoopTokenStore, TokenStore,
 };
 use crate::github::invites::AcceptOutcome;
+use crate::github::session::{KeyringSessionStore, SessionStore, SessionVault, Sessions, Slot};
 use crate::http::{HttpClient, ProgressCallback};
 use crate::jre::{JavaInstall, JreManager};
 use crate::members::{
@@ -68,9 +68,13 @@ pub struct CoreOptions {
     /// Classic OAuth app client ID used only for `repo:invite` (private invitation listing).
     pub invite_client_id: Option<String>,
     pub git: Option<Arc<dyn GitBackend>>,
+    /// Override the whole session store. Tests and headless renders inject an in-memory store so
+    /// they never touch the real session file. When set, the two slot overrides below are ignored.
+    pub session_store: Option<Arc<dyn SessionStore>>,
+    /// Override only the GitHub App session slot. Production uses the shared session vault.
     pub token_store: Option<Arc<dyn TokenStore>>,
-    /// Override the invitation-token store; headless renders and tests use a no-op so they never
-    /// touch the OS keychain.
+    /// Override only the invitation-token slot; headless renders and tests use a no-op so they
+    /// never touch the session file.
     pub invite_token_store: Option<Arc<dyn TokenStore>>,
     pub allow_browser_open: bool,
     pub api_base: Option<String>,
@@ -209,10 +213,42 @@ impl Core {
             .client_id
             .clone()
             .or_else(|| config::github_client_id(&paths));
-        let store: Arc<dyn TokenStore> = options
-            .token_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(KeyringTokenStore::new(paths.secrets_file())));
+        // Production keeps both sessions in one keychain item so startup performs one read and
+        // the OS authorizes one item. Tests and headless renders inject whole-store or per-slot
+        // stores.
+        let vault_store: Option<Arc<dyn SessionStore>> =
+            if let Some(store) = options.session_store.clone() {
+                Some(store)
+            } else if options.token_store.is_none() && options.invite_token_store.is_none() {
+                Some(Arc::new(KeyringSessionStore::new(
+                    paths.secrets_file(),
+                    paths.invite_secrets_file(),
+                )))
+            } else {
+                None
+            };
+        // A corrupt saved session must not stop the app from starting: surface it as an event and
+        // continue signed out. A missing session is normal.
+        let (vault, session_load_error) = match vault_store {
+            Some(store) => match store.load().await {
+                Ok(sessions) => (
+                    Some(SessionVault::new(store, sessions.unwrap_or_default())),
+                    None,
+                ),
+                Err(err) => (
+                    Some(SessionVault::new(store, Sessions::default())),
+                    Some(err),
+                ),
+            },
+            None => (None, None),
+        };
+        let store: Arc<dyn TokenStore> = match &vault {
+            Some(vault) => vault.token_store(Slot::App),
+            None => options
+                .token_store
+                .clone()
+                .unwrap_or_else(|| Arc::new(NoopTokenStore)),
+        };
         let mut auth_manager = AuthManager::new(http.clone(), client_id, store);
         if let Some(base) = &options.api_base {
             auth_manager = auth_manager.with_api_base(base);
@@ -222,13 +258,13 @@ impl Core {
             .invite_client_id
             .clone()
             .or_else(|| config::github_invite_client_id(&paths));
-        let invite_store: Arc<dyn TokenStore> =
-            options.invite_token_store.clone().unwrap_or_else(|| {
-                Arc::new(KeyringTokenStore::with_account(
-                    INVITE_KEYRING_ACCOUNT,
-                    paths.invite_secrets_file(),
-                ))
-            });
+        let invite_store: Arc<dyn TokenStore> = match &vault {
+            Some(vault) => vault.token_store(Slot::Invite),
+            None => options
+                .invite_token_store
+                .clone()
+                .unwrap_or_else(|| Arc::new(NoopTokenStore)),
+        };
         let mut invite_auth_manager =
             AuthManager::new(http.clone(), invite_client_id, invite_store)
                 .with_scope("repo:invite");
@@ -315,7 +351,70 @@ impl Core {
                 }
             }
         }
+        if let Some(err) = session_load_error {
+            core.emit(CoreEvent::Error {
+                world: None,
+                error: err,
+            });
+        }
+        core.start_session_validation();
         Ok(core)
+    }
+
+    /// Validate saved sessions with GitHub after the window exists, so startup never waits on the
+    /// network and an offline launch keeps working from the cached session.
+    fn start_session_validation(&self) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.validate_sessions().await;
+        });
+    }
+
+    async fn validate_sessions(&self) {
+        if self.inner.auth.user().await.is_some() {
+            match self.inner.auth.validate().await {
+                Ok(Some(user)) => {
+                    if let Some(invite_user) = self.inner.invite_auth.user().await
+                        && !invite_user.login.eq_ignore_ascii_case(&user.login)
+                    {
+                        let _ = self.inner.invite_auth.logout().await;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) if err.kind == ErrorKind::Auth => {
+                    // The token was revoked or expired beyond refresh; correct the optimistic
+                    // signed-in state from the cached session.
+                    self.emit(CoreEvent::LoggedOut);
+                    self.emit(CoreEvent::Error {
+                        world: None,
+                        error: err,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "could not validate the GitHub session; keeping the cached one"
+                    );
+                }
+            }
+        }
+        if self.inner.invite_auth.user().await.is_some() {
+            match self.inner.invite_auth.validate().await {
+                Ok(_) => {}
+                Err(err) if err.kind == ErrorKind::Auth => {
+                    tracing::warn!(
+                        error = %err,
+                        "the private invite session was rejected; it has been cleared"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "could not validate the private invite session; keeping the cached one"
+                    );
+                }
+            }
+        }
     }
 
     pub fn events(&self) -> broadcast::Receiver<CoreEvent> {
@@ -405,9 +504,12 @@ impl Core {
         let device_for_task = device.clone();
         tokio::spawn(async move {
             match core.wait_login(&device_for_task).await {
-                Ok(LoginWait::Authorized { user, .. }) => {
+                Ok(LoginWait::Authorized {
+                    user,
+                    used_fallback_store,
+                }) => {
                     core.emit(CoreEvent::LoggedIn { login: user });
-                    if core.inner.paths.secrets_file().exists() {
+                    if used_fallback_store {
                         core.emit(CoreEvent::Error {
                             world: None,
                             error: Error::config(
@@ -558,9 +660,13 @@ impl Core {
                 return Ok(LoginWait::Denied);
             }
         }
-        if matches!(outcome, LoginWait::Authorized { .. })
-            && self.inner.paths.invite_secrets_file().exists()
-        {
+        if matches!(
+            outcome,
+            LoginWait::Authorized {
+                used_fallback_store: true,
+                ..
+            }
+        ) {
             self.emit(CoreEvent::Error {
                 world: None,
                 error: Error::config(
@@ -568,7 +674,7 @@ impl Core {
                 )
                 .with_action(format!(
                     "Keep {} safe, or install a Secret Service/keychain and reconnect private invites.",
-                    self.inner.paths.invite_secrets_file().display()
+                    self.inner.paths.secrets_file().display()
                 )),
             });
         }

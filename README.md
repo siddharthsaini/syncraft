@@ -152,8 +152,9 @@ To list those requests automatically, register a second, **classic OAuth app** u
 
    or set `SYNCRAFT_INVITE_CLIENT_ID` for development. Never put the client secret anywhere.
 5. In Syncraft open **Requests** and press **Turn on private invites**; enter the shown code at
-   `https://github.com/login/device`. The token is stored in a separate keychain item
-   (`syncraft/github-invites`) and used only for invitations.
+   `https://github.com/login/device`. The token is kept in the same Syncraft keychain item as the
+   GitHub App token (the `invite` slot) and used only for invitations, so the OS only ever
+   authorizes one Syncraft item.
 
 The GitHub App token still handles repositories, contents, collaborators and git. Without this
 optional app, private pending requests are still joinable through the browser fallback and the
@@ -178,13 +179,28 @@ SYNCRAFT_DATA_DIR=/tmp/syncraft-data cargo run -p syncraft-app
 
 ## Tests and acceptance checks
 
-No network and no OS keychain are required for the default suite; the tests use in-memory token
-stores, so running them never prompts for keychain access:
+No network and no OS keychain are required for the default suite; the tests inject in-memory
+session stores, so running them never prompts for keychain access:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+The session-storage E2E writes a repeatable operation-count artifact to
+`target/test-artifacts/session-vault.json` (one read and no writes at startup; one write per login
+or refresh; one delete at logout):
+
+```sh
+cargo test -p syncraft-core --test session_vault -- --nocapture
+```
+
+The keychain backend per OS (macOS Keychain, Linux Secret Service, Windows Credential Manager) and
+the resolved store crate can be re-verified with:
+
+```sh
+scripts/verify-keychain-targets.sh
 ```
 
 Network-only tests are explicitly ignored:
@@ -305,7 +321,7 @@ syncraft/
   logs/<world>.log         # Minecraft server output
   logs/syncraft.log        # app log (no tokens, no telemetry)
   iroh.key                 # 0600 device identity
-  secrets.json             # 0600 token fallback only if keychain unavailable
+  secrets.json             # 0600 fallback for both sessions if keychain unavailable
 ```
 
 A world repo contains `.gitattributes`, `.gitignore`, `syncraft.toml`, `host.lock.json` only while
@@ -323,7 +339,9 @@ so every device shares the acceptance; jars, logs, caches and `session.lock` are
 - GitHub controls collaborator acceptance. Syncraft requests collaboration and tries in-app
   acceptance and import; if GitHub rejects the user-token path, the Requests tab shows the single
   required browser approval.
-- GitHub tokens stay in the OS keychain. The fallback is a `0600` file with a visible warning.
+- GitHub tokens stay in one OS keychain item (`syncraft/session`); sign-in and token refresh are
+  the only writes, and a normal launch is a single read. The fallback is a `0600` file with a
+  visible warning.
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 - Git authentication is an ephemeral `http.extraheader` environment entry for one command.
 - No telemetry, no hosted backend, no webview, no client secret. App logs contain operational

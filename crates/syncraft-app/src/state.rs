@@ -1893,13 +1893,22 @@ impl SyncraftApp {
                     self.invite_auth.device_code = None;
                     self.invite_auth.expires_at = None;
                     match result {
-                        Ok(LoginWait::Authorized { user, .. }) => {
+                        Ok(LoginWait::Authorized {
+                            user,
+                            used_fallback_store,
+                        }) => {
                             self.invite_auth.connected = Some(user.clone());
                             self.invite_auth.attempts = 0;
                             self.set_notice(format!(
                                 "Private invite sync is on for @{}.",
                                 user.login
                             ));
+                            if used_fallback_store {
+                                self.set_notice(format!(
+                                    "Your OS keychain was unavailable, so the invitation token was saved in {} with owner-only permissions.",
+                                    self.core.paths().secrets_file().display()
+                                ));
+                            }
                             self.refresh_invites();
                             self.refresh_health();
                         }
@@ -1981,10 +1990,19 @@ impl SyncraftApp {
                     self.login.waiting = false;
                     self.login.expires_at = None;
                     match result {
-                        Ok(LoginWait::Authorized { user, .. }) => {
+                        Ok(LoginWait::Authorized {
+                            user,
+                            used_fallback_store,
+                        }) => {
                             self.login.device_code = None;
                             self.login.attempts = 0;
                             self.apply_event(CoreEvent::LoggedIn { login: user }, cx);
+                            if used_fallback_store {
+                                self.set_notice(format!(
+                                    "Your OS keychain was unavailable, so the GitHub token was saved in {} with owner-only permissions.",
+                                    self.core.paths().secrets_file().display()
+                                ));
+                            }
                         }
                         Ok(LoginWait::Denied) => {
                             self.login.device_code = None;

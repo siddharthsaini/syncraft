@@ -126,9 +126,10 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   side of the user/app intersection, not an app permission: granting every app permission does not
   fix it. The documented remedy is a classic OAuth token with `repo:invite` (a plain user token),
   used only for the invitation endpoints. Syncraft implements this as an optional second device
-  flow (`SYNCRAFT_INVITE_CLIENT_ID` / `[github] invite_client_id`), stored under a separate keychain
-  item (`syncraft/github-invites`). Without it, private pending requests are handled by the
-  `syncraft:invite` link or the browser accept fallback.
+  flow (`SYNCRAFT_INVITE_CLIENT_ID` / `[github] invite_client_id`), stored in the `invite` slot of
+  the single `syncraft/session` keychain item so the OS authorizes one item instead of two. Without
+  it, private pending requests are handled by the `syncraft:invite` link or the browser accept
+  fallback.
 - **Authorization is not installation.** A friend authorizing the app does not install it on their
   own account, and does not grant access to other repos.
 
@@ -389,4 +390,9 @@ Verified against the actual crate source and by running in-process tests:
   is user-initiated and the UI says what it changes.
 - `server-ip=127.0.0.1` and `online-mode=true` force all remote play through the iroh bridge.
 - `eula.txt` is force-added on first host start; logs, caches and jars are gitignored.
-- Tokens fall back to a `0600` file only when the OS keychain is unavailable, with a visible warning.
+- Both sessions live in one `syncraft/session` keychain item, so a fresh install authorizes at
+  most one item. If no keychain is available, the same envelope is written to `secrets.json` with
+  `0600` permissions and a visible warning.
+- The pre-v2 items (`syncraft/github`, `syncraft/github-invites`) and the pre-envelope fallback
+  files are read and merged once during the first launch after upgrading, which is the only time
+  the old items can prompt.

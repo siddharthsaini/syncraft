@@ -90,11 +90,13 @@ impl DataPaths {
         self.root.join("logs")
     }
 
+    /// Owner-only fallback for the session envelope when the OS keychain is unavailable.
     pub fn secrets_file(&self) -> PathBuf {
         self.root.join("secrets.json")
     }
 
-    /// Fallback file for the invitation OAuth token when the OS keychain is unavailable.
+    /// Pre-v2 fallback for the invitation OAuth token. Read once during migration into
+    /// [`secrets_file`](Self::secrets_file), then removed.
     pub fn invite_secrets_file(&self) -> PathBuf {
         self.root.join("invite_secrets.json")
     }
