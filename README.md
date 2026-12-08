@@ -109,7 +109,8 @@ Everyone installs Syncraft. One person **hosts** the world; everyone else joins 
 3. Make sure the **Syncraft GitHub App** is installed on the account that will own your worlds. Open
    the account menu (your avatar at the top right) → **Manage installation**. If Syncraft is listed,
    choose **All repositories** — or add each `syncraft-*` repository you want to use. If it is not
-   listed, install it from its GitHub App page first.
+   listed, install it from the
+   [Syncraft GitHub App page](https://github.com/apps/syncraft-app/installations/new) first.
 4. Return to Syncraft. It picks up the sign-in automatically; if the browser took a while, press
    **I approved**.
 
@@ -128,8 +129,9 @@ Syncraft never asks for a Minecraft password.
    use.
 3. Syncraft downloads the official server and a matching Java runtime, creates the private GitHub
    repository, and commits the world settings.
-4. Already have a world? Choose **Link existing GitHub world** to adopt a repository you own, or
-   **Copy a world folder** to publish a local save. The original folder is never moved or changed.
+4. Already have a world? Choose **Add existing** → **Link GitHub repository** to adopt a repository
+   you own, or **Select a folder** to publish a local save. The original folder is never moved or
+   changed.
 
 ### 4. Host a world
 
@@ -385,7 +387,8 @@ To build the macOS app bundle locally:
 ./scripts/package-macos.sh v1.0.0
 ```
 
-The macOS artifact targets Apple Silicon (`macos-arm64`); Intel Macs run it through Rosetta 2.
+The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its own x86_64 build
+(change the runner in `release.yml` to `macos-15-intel`).
 
 > [!WARNING]
 > Release builds are ad-hoc signed, not Developer ID signed or notarized, so macOS Gatekeeper asks
