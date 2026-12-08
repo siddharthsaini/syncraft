@@ -5,10 +5,12 @@
 #![deny(unsafe_code)]
 
 mod assets;
+mod chrome;
 mod frame;
 mod glass;
 mod input;
 mod ports;
+mod quit;
 mod state;
 mod theme;
 mod ui;
@@ -166,6 +168,9 @@ fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 
 fn main() {
     init_logging();
+    // The Linux frame is drawn by the app, which a Mac cannot reach; this draws it anyway so the
+    // chrome can be rendered and reviewed anywhere (`docs/UI-REFERENCE.md`, "Window chrome").
+    chrome::set_preview(std::env::var_os("SYNCRAFT_CLIENT_CHROME").is_some());
     let (scene, snap) = snake_args();
     let headless = scene.is_some();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -267,28 +272,35 @@ fn main() {
         if !app.read(cx).demo {
             app.update(cx, |app, _| app.bootstrap());
         }
+        // macOS needs its own Quit item and ⌘Q; every platform needs the close button routed
+        // through the same confirmation.
+        quit::install(cx, &app);
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.0), px(600.0))),
-                app_id: Some("syncraft".into()),
-                icon: app_icon(),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Syncraft".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: true,
-                ..Default::default()
-            },
-            |_window, cx| {
-                let _ = cx;
-                app
-            },
-        )
-        .expect("open Syncraft window");
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(960.0), px(600.0))),
+                    app_id: Some("syncraft".into()),
+                    icon: app_icon(),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("Syncraft".into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    focus: true,
+                    show: true,
+                    ..Default::default()
+                },
+                |_window, cx| {
+                    let _ = cx;
+                    app
+                },
+            )
+            .expect("open Syncraft window");
+        window
+            .update(cx, |app, window, cx| app.install_close_hook(window, cx))
+            .ok();
         cx.activate(true);
     });
 }

@@ -212,6 +212,13 @@ a human to enter that code in the browser; automated tests cannot authorize a Gi
   release without the explicit discard or force-push action.
 - Member edits during hosting are blocked; the iroh allowed-id set is therefore consistent for the
   session. Changing membership requires stopping and starting the host.
+- Removing a member drops the world from the removed member's app automatically. The remote refresh
+  reconciles `/user/repos` in both directions: a missing repository is confirmed with a direct read
+  and only a 404 removes the listing, while a readable `syncraft.toml` that no longer names the
+  signed-in account removes it even if repository access lagged. The member's local copy is kept,
+  and `worlds.json` remembers the repository so a restart cannot resurrect the card; a fresh invite
+  clears that marker. E2E: `tests/members.rs` writes
+  `target/test-artifacts/member-removal.json` and `member-removal-membership.json`.
 - Invitations are GitHub-gated: the owner enters a GitHub username, which creates a push
   collaborator invitation and a member entry with an empty iroh id. The invitee's Requests tab polls
   the authenticated user's GitHub invitations every 8 s, shows a notice for new requests, and tries

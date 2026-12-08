@@ -3,7 +3,7 @@
 //! open. Sizes and motion are the design's: a 248 px sidebar 14 px from the window's edges, a
 //! top bar padded 32 px across and 14 px down, a 4 px glass strip around 36 px tabs.
 
-use gpui::{Context, Div, FontWeight, ObjectFit, Transformation, div, img, prelude::*, px};
+use gpui::{Context, Div, FontWeight, ObjectFit, Transformation, Window, div, img, prelude::*, px};
 use syncraft_core::models::ServerPhase;
 
 use crate::assets::LOGO_MAIN;
@@ -366,7 +366,7 @@ impl SyncraftApp {
 
     /// The menu under the player's chip (`Switch player` in the reference): the account, its
     /// settings and Sign out.
-    pub fn glass_account_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn glass_account_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         if !self.account_menu_open {
             return None;
         }
@@ -460,6 +460,12 @@ impl SyncraftApp {
                 },
             )),
         ));
-        Some(div().absolute().top(px(64.)).right(px(78.)).child(menu))
+        Some(
+            div()
+                .absolute()
+                .top(px(64. + crate::chrome::height(window)))
+                .right(px(78.))
+                .child(menu),
+        )
     }
 }

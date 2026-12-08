@@ -62,6 +62,42 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
   the menu is open) and the 40 px Settings icon button.
 - The page scrolls under the bar with 32 px gutters; page heads hold 40 px above their title.
 
+## World console
+
+- The console is a terminal, not a page: the log takes the height the world head and the tabs
+  leave, the command line stays visible at the bottom, and only the log scrolls. It follows its
+  newest line while it is at the bottom and stops following as soon as the reader scrolls back,
+  so reading history is never interrupted by the next line. Opening the Console tab shows the
+  newest line. The last 600 lines are kept.
+
+## Window chrome
+
+- macOS and Windows keep their native window frame, title bar and controls; the app draws none.
+- Linux hands the frame to the app when the compositor has no server-side decorations to give and
+  GPUI reports client-side decorations instead. Syncraft then draws the design's title bar
+  (`launcher/src/titlebar.rs`, implemented in `crates/syncraft-app/src/chrome.rs`): 32 px tall, the
+  16 px mark and "Syncraft" on the left, and three 46 px controls on the right — minimize,
+  maximize/restore (a square that doubles when the window is zoomed) and close, which turns red
+  under the pointer and is the app's own on Wayland. The bar is the window's drag region: a left
+  press moves the window, a double click zooms it and a right press opens the window menu. A 5 px
+  border of resize handles gives back the edges of a client-decorated frame, minus the edges the
+  compositor has tiled. Where a compositor does draw the frame (KDE's server-side title bar, say),
+  the app keeps it and draws none of this.
+- `SYNCRAFT_CLIENT_CHROME=1` draws the bar anyway, on macOS and in headless renders: that is how
+  `docs/screens/window-chrome.png` is made and how the Linux chrome is reviewed on a Mac.
+
+## Quitting
+
+- Quit is ⌘Q on macOS and the window's close button on every platform. When a server is still
+  hosting, either one asks first: a scrim over the window and the only modal in the look, "Quit
+  Syncraft?", naming the world, saying the world is saved and pushed to GitHub and players are
+  disconnected, with **Back** and **Quit** (`crates/syncraft-app/src/quit.rs`).
+- **Quit** stops the servers and the client bridges (`Core::shutdown`, the core's quit
+  hook) and waits up to 90 s for the save and push; the dialog says it is stopping. With nothing
+  hosted there is nothing to ask, and the app leaves at once.
+- macOS had no app menu, so ⌘Q did nothing at all; quitting installs the app menu's
+  "Quit Syncraft" (⌘Q) and binds the same action.
+
 ## Motion
 
 Exactly the design's, from its `motion.rs` and the design's CSS:
@@ -84,6 +120,7 @@ setting, which is how the design's `motion::still` behaves.
 | `glass_ui.rs` (text, icons, buttons, tabs, rows, menus, fields, toggles, segments, page head, settings rows) | `crates/syncraft-app/src/glass.rs` |
 | `motion.rs`, hover fades | `crates/syncraft-app/src/glass.rs` |
 | `frame.rs` | `crates/syncraft-app/src/frame.rs` |
+| `titlebar.rs` (the Linux frame the app draws) | `crates/syncraft-app/src/chrome.rs` |
 | `glass_home.rs`, `glass_home_tabs.rs`, `glass_settings.rs` | `crates/syncraft-app/src/ui.rs` |
 | Geist and Bricolage display/heading cuts | `crates/syncraft-app/fonts/` |
 | Hugeicons glass set (`crates/horizon-theme/icons/glass/`) | `crates/syncraft-app/icons/glass/` |
@@ -114,4 +151,6 @@ bash scripts/render-screens.sh
 ```
 
 Each scene is deterministic (the demo data is in `SyncraftApp::demo`), so a diff in a screenshot is
-a real visual change. `home` and `home-light` show both appearances; `busy` shows the toast.
+a real visual change. `home` and `home-light` show both appearances; `busy` shows the toast;
+`quit` shows the confirmation. The script also renders `window-chrome`, the Linux title bar drawn
+on a Mac with `SYNCRAFT_CLIENT_CHROME=1`.

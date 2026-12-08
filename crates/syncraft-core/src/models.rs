@@ -275,6 +275,10 @@ pub struct WorldIndex {
     pub schema: u32,
     #[serde(default)]
     pub worlds: Vec<WorldRecord>,
+    /// Repository ids this account lost access to. Their local folders may still exist, so the
+    /// startup scan must not put them back into the list.
+    #[serde(default)]
+    pub removed: Vec<String>,
 }
 
 fn index_schema() -> u32 {
@@ -286,6 +290,7 @@ impl Default for WorldIndex {
         Self {
             schema: INDEX_SCHEMA,
             worlds: Vec::new(),
+            removed: Vec::new(),
         }
     }
 }
@@ -317,7 +322,23 @@ impl WorldIndex {
         self.worlds.iter().find(|w| w.repo_name == repo_name)
     }
 
+    /// Whether this repository was removed because the account lost access to it.
+    pub fn is_removed(&self, repo_name: &str) -> bool {
+        self.removed.iter().any(|name| name == repo_name)
+    }
+
+    /// Forget a world and remember the repository so a local clone cannot re-add it at startup.
+    pub fn mark_removed(&mut self, repo_name: &str) {
+        self.worlds.retain(|w| w.repo_name != repo_name);
+        if !self.is_removed(repo_name) {
+            self.removed.push(repo_name.to_string());
+        }
+    }
+
     pub fn upsert(&mut self, record: WorldRecord) {
+        // Gaining access again (a fresh invite, an accepted request, or rediscovery) overrides an
+        // earlier removal.
+        self.removed.retain(|name| name != &record.repo_name);
         if let Some(existing) = self
             .worlds
             .iter_mut()

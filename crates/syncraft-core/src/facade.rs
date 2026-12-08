@@ -2786,19 +2786,98 @@ impl Core {
             let refreshes = records
                 .iter()
                 .map(|record| self.remote_join_state(record, false));
-            let _ = futures_util::future::join_all(refreshes).await;
+            let states = futures_util::future::join_all(refreshes).await;
+            // The repository can still be readable after the owner removes the member entry from
+            // `syncraft.toml` (for example when collaborator removal lagged), or the user may
+            // reach it through another GitHub permission. Membership, not file access, decides
+            // whether the world belongs in this account's list.
+            if let Some(user) = self.user().await {
+                for (record, state) in records.iter().zip(states) {
+                    let Ok(state) = state else { continue };
+                    let Some(config) = state.config.as_ref() else {
+                        continue;
+                    };
+                    if record.owner.eq_ignore_ascii_case(&user.login) {
+                        continue;
+                    }
+                    if !config.is_member(&user.login) {
+                        self.forget_world(record, "this account is no longer a member")
+                            .await;
+                    }
+                }
+            }
         }
         self.list_worlds().await
     }
 
+    /// Drop a world this account can no longer use. The local folder is deliberately kept: it may
+    /// hold the only copy of unsynced work. `WorldIndex::removed` stops the startup index rebuild
+    /// from resurrecting the card, and an explicit re-invite clears that marker.
+    async fn forget_world(&self, record: &WorldRecord, reason: &str) {
+        if self
+            .inner
+            .servers
+            .lock()
+            .await
+            .contains_key(&record.repo_name)
+        {
+            tracing::warn!(
+                world = %record.repo_name,
+                "not removing a world listing while this device is hosting it"
+            );
+            return;
+        }
+        let bridge = self.inner.clients.lock().await.remove(&record.repo_name);
+        if let Some(bridge) = bridge {
+            bridge.stop().await;
+        }
+        self.inner
+            .last_server
+            .write()
+            .await
+            .remove(&record.repo_name);
+        self.inner
+            .console_history
+            .lock()
+            .await
+            .remove(&record.repo_name);
+        self.inner.join_cache.lock().await.remove(&record.repo_name);
+
+        {
+            let mut index = self.inner.index.write().await;
+            index.mark_removed(&record.repo_name);
+            if let Err(err) = index.save(&self.inner.paths.index_file()) {
+                tracing::warn!(error = %err, "could not persist a removed world");
+            }
+        }
+        tracing::info!(repo = %record.repo_full_name, reason, "removed an inaccessible world");
+        self.emit(CoreEvent::Warning {
+            world: None,
+            message: format!(
+                "Removed “{}” from your worlds because {reason}. Its local copy was kept on this device.",
+                record.name
+            ),
+        });
+        self.emit(CoreEvent::WorldsChanged);
+    }
+
     /// Discover `syncraft-*` repositories the signed-in user owns or collaborates on via
-    /// `GET /user/repos` and add any missing Syncraft worlds to the local index.
+    /// `GET /user/repos`, add missing worlds, and forget worlds this account can no longer reach.
     pub async fn discover_worlds(&self) -> Result<Vec<WorldRecord>> {
         let Some(user) = self.user().await else {
             return Ok(Vec::new());
         };
         let api = self.api().await?;
         let repos = api.list_syncraft_repos().await?;
+        self.reconcile_worlds(&api, &user, &repos).await
+    }
+
+    async fn reconcile_worlds(
+        &self,
+        api: &GithubApi,
+        user: &GithubUser,
+        repos: &[RepoInfo],
+    ) -> Result<Vec<WorldRecord>> {
         let mut added = Vec::new();
         for repo in repos {
             if self.inner.index.read().await.get(&repo.name).is_some() {
@@ -2842,6 +2921,39 @@ impl Core {
             self.index_upsert(record.clone()).await?;
             tracing::info!(repo = %record.repo_full_name, "discovered shared world");
             added.push(record);
+        }
+        // `/user/repos` is the authoritative list of repositories this account can still reach.
+        // A world that disappeared from it was unshared, deleted or renamed. Confirm with a direct
+        // read first: the affiliation filter is not exhaustive (organization membership can grant
+        // access) and only a 404 means the account truly cannot see the repository any more.
+        // A transient error leaves the world in the list for the next poll.
+        let known = self.inner.index.read().await.worlds.clone();
+        for record in known {
+            if record.owner.eq_ignore_ascii_case(&user.login) {
+                // Losing the GitHub App installation for your own repository is a permission
+                // problem, not a membership change. Keep the world and let the error surface.
+                continue;
+            }
+            if repos
+                .iter()
+                .any(|repo| repo.full_name.eq_ignore_ascii_case(&record.repo_full_name))
+            {
+                continue;
+            }
+            match api.repo(&record.repo_full_name).await {
+                Ok(_) => {}
+                Err(err) if err.status == Some(404) => {
+                    self.forget_world(&record, "GitHub no longer grants access")
+                        .await;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        repo = %record.repo_full_name,
+                        error = %err,
+                        "could not verify world access; keeping the world"
+                    );
+                }
+            }
         }
         if !added.is_empty() {
             self.emit(CoreEvent::WorldsChanged);
@@ -3619,7 +3731,7 @@ fn refresh_index_from_disk(paths: &DataPaths, index: &mut WorldIndex) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if !repo_name_is_syncraft(&name) || index.get(&name).is_some() {
+        if !repo_name_is_syncraft(&name) || index.get(&name).is_some() || index.is_removed(&name) {
             continue;
         }
         let Ok(config) = WorldConfig::load(&entry.path().join("syncraft.toml")) else {

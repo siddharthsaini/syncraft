@@ -405,6 +405,9 @@ impl SyncraftApp {
         let inline_progress = (self.screen == Screen::NewWorld && self.creating)
             || (self.screen == Screen::World && self.tab == WorldTab::Settings && self.renaming);
         let has_progress = !self.progress.is_empty() && !inline_progress;
+        // The console is a terminal: it fills the page and only its log scrolls, instead of
+        // pushing the command line below the window and scrolling the whole page.
+        let console = self.screen == Screen::World && self.tab == WorldTab::Console;
         div()
             .id("main-scroll")
             .flex()
@@ -413,7 +416,9 @@ impl SyncraftApp {
             .min_h_0()
             .w_full()
             .mt(px(CONTENT_INSET))
-            .overflow_y_scroll()
+            // The console fills the page instead of scrolling it: without a scroll container the
+            // height is definite, so the log can take the room the header leaves.
+            .when(!console, |d| d.overflow_y_scroll())
             .child(
                 div()
                     .flex()
@@ -421,8 +426,9 @@ impl SyncraftApp {
                     .w_full()
                     .min_w_0()
                     .px(px(32.))
-                    .pb(px(48.))
+                    .pb(px(if console { 24. } else { 48. }))
                     .gap(px(18.))
+                    .when(console, |d| d.flex_1().min_h_0())
                     .when(has_progress, |d| d.child(progress))
                     .child(content.with_animation(
                         ElementId::Name(page_key.into()),
@@ -1381,6 +1387,10 @@ impl SyncraftApp {
                     if tab == WorldTab::Performance {
                         this.refresh_performance();
                     }
+                    if tab == WorldTab::Console {
+                        // Opening the log shows its newest line, as a terminal does.
+                        this.console_scroll.scroll_to_bottom();
+                    }
                     if changed && matches!(tab, WorldTab::Play | WorldTab::Settings) {
                         this.refresh_world();
                     }
@@ -1395,9 +1405,13 @@ impl SyncraftApp {
             WorldTab::Members => self.members_tab(cx),
             WorldTab::Settings => self.world_settings_tab(cx),
         };
+        let console = self.tab == WorldTab::Console;
         let panel = g::plate(radius::PANEL)
             .flex()
             .flex_col()
+            // `flex_1` alone leaves this plate at its content height inside the stretched wrapper;
+            // an explicit 100 % height is what makes the console's panel fill the page.
+            .when(console, |d| d.h_full().min_h_0())
             .child(strip)
             .child(
                 div()
@@ -1407,6 +1421,7 @@ impl SyncraftApp {
                     .px(px(4.))
                     .pt(px(8.))
                     .pb(px(4.))
+                    .when(console, |d| d.flex_1().min_h_0())
                     .child(content),
             );
         let actions = self.host_actions(cx);
@@ -1415,6 +1430,7 @@ impl SyncraftApp {
             .flex_col()
             .w_full()
             .gap(px(0.))
+            .when(console, |d| d.flex_1().min_h_0())
             .child(
                 div()
                     .flex()
@@ -1505,7 +1521,12 @@ impl SyncraftApp {
                             .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Home, cx))),
                     ),
             )
-            .child(div().mt(px(20.)).child(panel))
+            .child(
+                div()
+                    .mt(px(20.))
+                    .when(console, |d| d.flex_1().min_h_0())
+                    .child(panel),
+            )
     }
 
     /// Home's action row (the design's Play group and folder): the one main action, then the
@@ -1836,19 +1857,26 @@ impl SyncraftApp {
 
     fn console_tab(&mut self, cx: &mut Context<Self>) -> Div {
         let hosting = self.is_hosting();
+        // While the log is at its bottom, keep it there as lines arrive: a terminal follows its
+        // newest line and stops following as soon as the reader scrolls back.
+        if self.console_follows() {
+            self.console_scroll.scroll_to_bottom();
+        }
         let lines = self.console.clone();
         let mut terminal = div()
             .id("console-log")
             .flex()
             .flex_col()
             .w_full()
-            .min_h(px(320.))
-            .max_h(px(420.))
+            .flex_1()
+            .min_h(px(96.))
             .p(px(16.))
             .gap(px(2.))
             .rounded(px(radius::ROW))
             .bg(gpui::black().opacity(0.25))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            // New lines follow the bottom while the log is there; see `console_follows`.
+            .track_scroll(&self.console_scroll);
         for line in lines.iter().rev().take(400).rev() {
             terminal = terminal.child(
                 g::text(
@@ -1870,6 +1898,8 @@ impl SyncraftApp {
             .flex()
             .flex_col()
             .w_full()
+            .flex_1()
+            .min_h_0()
             .gap(px(12.))
             .child(
                 div()
@@ -3740,11 +3770,17 @@ impl Render for SyncraftApp {
             .text_color(g::white(ink::FULL))
             .bg(root_background)
             .child(g::app_background());
+        // On a Wayland compositor that leaves the frame to the client, the title bar and the
+        // resize handles are the app's to draw.
+        if let Some(bar) = crate::chrome::render(window) {
+            root = root.child(bar);
+        }
         if self.screen == Screen::Login {
             root = root.child(
                 div()
                     .flex()
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -3759,22 +3795,35 @@ impl Render for SyncraftApp {
             let topbar = self.glass_topbar(cx, wide);
             let page = self.page(cx);
             root = root.child(
-                div().relative().flex().size_full().child(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(topbar)
-                        .child(page),
-                ),
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(topbar)
+                            .child(page),
+                    ),
             );
+        }
+        if let Some(handles) = crate::chrome::resize_handles(window) {
+            root = root.child(handles);
         }
         if let Some(overlay) = self.status_overlay(cx, wide) {
             root = root.child(overlay);
         }
-        if let Some(menu) = self.glass_account_menu(cx) {
+        if let Some(menu) = self.glass_account_menu(window, cx) {
             root = root.child(menu);
+        }
+        if let Some(dialog) = self.quit_dialog(cx) {
+            root = root.child(dialog);
         }
         root.into_any_element()
     }

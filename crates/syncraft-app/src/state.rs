@@ -195,6 +195,10 @@ pub enum Msg {
     Ports(std::result::Result<Vec<PortOwner>, String>),
     PortFreed(std::result::Result<Vec<PortOwner>, String>),
     Logout(Result<()>),
+    /// The core's answer to a quit request: the worlds whose server it is hosting.
+    QuitHosted(Vec<String>),
+    /// The graceful shutdown is done; the app leaves.
+    QuitReady,
 }
 
 pub struct SyncraftApp {
@@ -237,6 +241,9 @@ pub struct SyncraftApp {
     pub in_flight: usize,
     pub progress: Vec<ProgressItem>,
     pub console: Vec<String>,
+    /// The console log's scroll position. New lines follow the bottom only while the log is
+    /// there, the way a terminal follows unless you scroll back.
+    pub console_scroll: gpui::ScrollHandle,
     pub performance: Option<PerformanceSnapshot>,
     pub perf_history: Vec<PerformanceSnapshot>,
     pub confirm_delete: bool,
@@ -248,6 +255,12 @@ pub struct SyncraftApp {
     pub busy: Option<String>,
     pub busy_hidden: bool,
     pub host_action: Option<HostAction>,
+    /// Quitting (`crate::quit`): the confirmation is up, the worlds whose server it would end,
+    /// whether the core is being asked, and whether the shutdown has started.
+    pub quit_open: bool,
+    pub quit_worlds: Vec<String>,
+    pub quit_checking: bool,
+    pub quitting: bool,
     /// True while the New world form is creating its repository and runtime.
     pub creating: bool,
     /// True while the Settings rename action is checking and publishing.
@@ -359,6 +372,7 @@ impl SyncraftApp {
             in_flight: 0,
             progress: Vec::new(),
             console: Vec::new(),
+            console_scroll: gpui::ScrollHandle::new(),
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
@@ -370,6 +384,10 @@ impl SyncraftApp {
             busy: None,
             busy_hidden: false,
             host_action: None,
+            quit_open: false,
+            quit_worlds: Vec::new(),
+            quit_checking: false,
+            quitting: false,
             creating: false,
             renaming: false,
             new_world_mode: NewWorldMode::Create,
@@ -1727,6 +1745,8 @@ impl SyncraftApp {
                 | Msg::Performance(_)
                 | Msg::Ports(_)
                 | Msg::PortFreed(_)
+                | Msg::QuitHosted(_)
+                | Msg::QuitReady
         );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),
@@ -2485,12 +2505,42 @@ impl SyncraftApp {
                     Err(err) => self.port_error = Some(err),
                 }
             }
+            Msg::QuitHosted(hosted) => {
+                self.quit_checking = false;
+                if hosted.is_empty() {
+                    self.begin_quit(cx);
+                } else {
+                    self.quit_worlds = hosted
+                        .into_iter()
+                        .map(|id| {
+                            self.worlds
+                                .iter()
+                                .find(|card| card.record.repo_name == id)
+                                .map(|card| card.record.name.clone())
+                                .unwrap_or(id)
+                        })
+                        .collect();
+                    self.quit_open = true;
+                    self.account_menu_open = false;
+                    cx.notify();
+                }
+            }
+            Msg::QuitReady => cx.quit(),
         }
         if clear_busy {
             self.busy = None;
             self.busy_hidden = false;
         }
         cx.notify();
+    }
+
+    /// Whether the console log is showing its newest line. New lines follow the bottom only
+    /// then: scrolling back to read history is not undone by the next line.
+    pub fn console_follows(&self) -> bool {
+        let max = self.console_scroll.max_offset().y;
+        let offset = self.console_scroll.offset().y;
+        let gap = f32::from(-max - offset);
+        gap > -4. && gap < 4.
     }
 
     fn apply_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
@@ -2735,6 +2785,7 @@ impl SyncraftApp {
                 "[12:00:18] [Server thread/INFO]: Alice joined the game".into(),
                 "[12:01:02] [Server thread/INFO]: Bob joined the game".into(),
             ],
+            console_scroll: gpui::ScrollHandle::new(),
             performance: None,
             perf_history: Vec::new(),
             confirm_delete: false,
@@ -2746,6 +2797,10 @@ impl SyncraftApp {
             busy: None,
             busy_hidden: false,
             host_action: None,
+            quit_open: false,
+            quit_worlds: Vec::new(),
+            quit_checking: false,
+            quitting: false,
             creating: false,
             renaming: false,
             new_world_mode: NewWorldMode::Create,
@@ -2886,6 +2941,10 @@ impl SyncraftApp {
                 app.tab = WorldTab::Play;
                 app.host_action = Some(HostAction::Stopping);
             }
+            "quit" => {
+                app.quit_open = true;
+                app.quit_worlds = vec!["Friends SMP".into()];
+            }
             "busy-toast" => {
                 app.busy = Some("Signing out…".into());
             }
@@ -2917,6 +2976,40 @@ impl SyncraftApp {
             "world-console" => {
                 app.screen = Screen::World;
                 app.tab = WorldTab::Console;
+                // A session's worth of lines, so the shot shows the log following its newest line
+                // instead of a box with room to spare.
+                for i in 0..40 {
+                    let at = format!("[12:{:02}:{:02}]", 1 + i / 20, (i * 3) % 60);
+                    let line = match i % 5 {
+                        0 => format!("{at} [Server thread/INFO]: <alice> mining trip sounds good"),
+                        1 => {
+                            format!("{at} [Server thread/INFO]: <bob> on my way, meet at the base")
+                        }
+                        2 => format!(
+                            "{at} [Server thread/INFO]: Saving the game (this may take a moment!)"
+                        ),
+                        3 => format!("{at} [Server thread/INFO]: Saved the game"),
+                        _ => format!(
+                            "{at} [Server thread/INFO]: alice has made the advancement [Diamonds!]"
+                        ),
+                    };
+                    app.apply_event(
+                        CoreEvent::ConsoleLine {
+                            world: "syncraft-friends-smp".into(),
+                            line,
+                        },
+                        cx,
+                    );
+                }
+                app.apply_event(
+                    CoreEvent::ConsoleLine {
+                        world: "syncraft-friends-smp".into(),
+                        line:
+                            "[MC!] Can't keep up! Is the server overloaded? Running 2063ms behind"
+                                .into(),
+                    },
+                    cx,
+                );
             }
             "world-performance" => {
                 app.screen = Screen::World;

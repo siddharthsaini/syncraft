@@ -380,6 +380,7 @@ async fn renames_a_join_mode_world_and_its_github_repository() {
             minecraft_version: "1.21.4".into(),
             added_at: Utc::now(),
         }],
+        removed: Vec::new(),
     }
     .save(&data.join("worlds.json"))
     .unwrap();
@@ -481,6 +482,7 @@ async fn a_stale_index_does_not_hide_a_renamed_config() {
             minecraft_version: "1.21.4".into(),
             added_at: Utc::now(),
         }],
+        removed: Vec::new(),
     }
     .save(&data.join("worlds.json"))
     .unwrap();

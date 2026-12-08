@@ -81,7 +81,11 @@ jobs:
         if: runner.os == 'Linux'
         env:
           SYNCRAFT_DATA_DIR: ${{ runner.temp }}/syncraft-data
-        run: cargo run -p syncraft-app -- --snap "${{ runner.temp }}/home.png" --scene home
+        run: |
+          cargo run -p syncraft-app -- --snap "${{ runner.temp }}/home.png" --scene home
+          # The window frame the app draws for client-side decorations, rendered headlessly:
+          # a Wayland session cannot be driven in CI, so this exercises the bar and its layout.
+          SYNCRAFT_CLIENT_CHROME=1 cargo run -p syncraft-app -- --snap "${{ runner.temp }}/window-chrome.png" --scene home
 
       - name: Upload release binary
         uses: actions/upload-artifact@v4
