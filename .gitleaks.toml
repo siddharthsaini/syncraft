@@ -1,0 +1,25 @@
+# Gitleaks configuration for Syncraft.
+#
+# The full default ruleset is used unchanged. The only allowlist entries are values that are
+# deliberately public (GitHub App / OAuth Client IDs, which are configuration, not credentials)
+# and vendored binary assets that cannot contain source secrets.
+#
+# Run the full-history scan locally with `scripts/secret-scan.sh`; CI runs the same command.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public Client IDs documented in README/FINDINGS and vendored binary assets"
+regexTarget = "match"
+paths = [
+  '''^crates/syncraft-app/fonts/''',
+  '''^crates/syncraft-app/icons/''',
+  '''^crates/syncraft-app/logo/''',
+  '''^docs/screens/''',
+]
+regexes = [
+  '''Iv23li5LAvR6NvPq92G3''',
+  '''Iv1\.example000000000''',
+  '''Ov23li\.example000000000''',
+]

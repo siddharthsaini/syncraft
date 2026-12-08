@@ -236,6 +236,9 @@ Data lives in the platform data directory (`~/Library/Application Support/syncra
 git clone https://github.com/siddharthsaini/syncraft
 cd syncraft
 
+# enable the tracked pre-commit secret scan (installs gitleaks into .git/hooks-bin if absent)
+scripts/install-git-hooks.sh
+
 # run a release build
 cargo run -p syncraft-app --release
 
@@ -347,6 +350,12 @@ cargo test -p syncraft-core --test server_properties -- --nocapture
 Other checks:
 
 ```sh
+# full-history secret scan with the tracked gitleaks ruleset (same command as CI)
+scripts/secret-scan.sh
+
+# end-to-end proof that the pre-commit hook blocks a staged credential
+scripts/verify-secret-guard.sh
+
 # keychain backend per OS and the resolved store crate
 scripts/verify-keychain-targets.sh
 
@@ -366,8 +375,8 @@ cargo run -p syncraft-core --example join_latency --release
 
 Local Git/lock tests use bare repositories, and iroh tests use two in-process endpoints with explicit
 direct addresses, so neither needs a GitHub account, relay or DNS. CI runs fmt, clippy, tests and a
-release build on Ubuntu, macOS and Windows, renders headless screens on Linux, and uploads the
-release binaries as artifacts.
+release build on Ubuntu, macOS and Windows, renders headless screens on Linux, uploads the
+release binaries as artifacts, and runs a full-history `gitleaks` secret scan.
 
 ## Releases
 
@@ -405,6 +414,9 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages. Git
   authentication is an ephemeral `http.extraheader` for a single command.
 - No telemetry, no hosted backend, no webview and no client secret in the binary.
+- Secret scanning and push protection are enabled on the GitHub repository. The tracked
+  `.githooks/pre-commit` hook blocks staged credentials, CI scans every commit with `gitleaks`, and
+  `scripts/secret-scan.sh` reproduces that full-history scan locally.
 
 ## Status
 

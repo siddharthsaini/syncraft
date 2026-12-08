@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Pre-commit secret scan.
+#
+# Scans only the staged diff, so a credential is stopped before it ever enters history. The same
+# ruleset is enforced across the whole history in CI (`.github/workflows/secret-scan.yml`), and
+# GitHub push protection is enabled on the public repository as a final backstop.
+#
+# Enable with `scripts/install-git-hooks.sh`; it installs gitleaks into `.git/hooks-bin/` when the
+# tool is not already on PATH.
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+gitleaks_bin="${GITLEAKS_BIN:-}"
+if [[ -z "$gitleaks_bin" ]] && command -v gitleaks >/dev/null 2>&1; then
+  gitleaks_bin="$(command -v gitleaks)"
+fi
+if [[ -z "$gitleaks_bin" ]]; then
+  git_dir="$(git rev-parse --absolute-git-dir)"
+  if [[ -x "$git_dir/hooks-bin/gitleaks" ]]; then
+    gitleaks_bin="$git_dir/hooks-bin/gitleaks"
+  fi
+fi
+
+if [[ -z "$gitleaks_bin" ]]; then
+  echo "pre-commit: gitleaks is not installed; skipping the local secret scan." >&2
+  echo "            run scripts/install-git-hooks.sh, or 'brew install gitleaks'." >&2
+  echo "            (GitHub push protection and the secret-scan CI job still run)." >&2
+  exit 0
+fi
+
+# Nothing added or modified is staged (for example an empty commit), so there is nothing to scan.
+if git diff --cached --quiet --diff-filter=ACMR; then
+  exit 0
+fi
+
+config_args=()
+if [[ -f "$root/.gitleaks.toml" ]]; then
+  config_args=(--config "$root/.gitleaks.toml")
+fi
+
+# gitleaks >= 8.19 exposes `git --pre-commit --staged`; older builds only have `protect --staged`.
+if "$gitleaks_bin" git --help >/dev/null 2>&1; then
+  exec "$gitleaks_bin" git "${config_args[@]}" --pre-commit --staged --redact --no-banner
+else
+  exec "$gitleaks_bin" protect "${config_args[@]}" --staged --redact --no-banner
+fi
