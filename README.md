@@ -12,7 +12,7 @@
   <a href="https://github.com/siddharthsaini/syncraft/releases"><img src="https://img.shields.io/github/v/release/siddharthsaini/syncraft?color=7c3aed&amp;label=release" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/rust-1.91%2B-orange.svg?logo=rust" alt="Rust 1.91+" />
   <img src="https://img.shields.io/badge/UI-GPUI_Fast-blue.svg" alt="GPUI Fast UI" />
-  <img src="https://img.shields.io/github/license/siddharthsaini/syncraft?color=informational" alt="GPL-3.0 license" />
+  <img src="https://img.shields.io/github/license/siddharthsaini/syncraft?color=blue" alt="GPL-3.0 license" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Windows, macOS and Linux" />
 </p>
 
