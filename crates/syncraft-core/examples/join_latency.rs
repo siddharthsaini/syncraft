@@ -44,7 +44,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await?;
-    report.insert("host_bind_ms".into(), json!(began.elapsed().as_millis() as u64));
+    report.insert(
+        "host_bind_ms".into(),
+        json!(began.elapsed().as_millis() as u64),
+    );
     let host_online = wait_online(&host).await;
     report.insert(
         "host_online".into(),
@@ -105,7 +108,10 @@ async fn scenario(
 
     let mut stream = connection.open_bi().await?;
     stream.0.write_all(&[CMD_BULK]).await?;
-    stream.0.write_all(&(BULK_BYTES as u32).to_le_bytes()).await?;
+    stream
+        .0
+        .write_all(&(BULK_BYTES as u32).to_le_bytes())
+        .await?;
     let mut buf = vec![0u8; 32 * 1024];
     let began = Instant::now();
     let mut received = 0usize;
@@ -252,10 +258,7 @@ fn paths(connection: &iroh::endpoint::Connection) -> Value {
     )
 }
 
-fn finish(
-    report: Map<String, Value>,
-    started: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn finish(report: Map<String, Value>, started: u64) -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact = report.clone();
     artifact.insert("sampled_at_unix".into(), json!(started));
     let value = Value::Object(artifact);

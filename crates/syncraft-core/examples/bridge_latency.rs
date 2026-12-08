@@ -42,7 +42,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host_online = tokio::time::timeout(Duration::from_secs(25), host_ep.online())
         .await
         .is_ok();
-    report.insert("host_bind_ms".into(), json!(host_begin.elapsed().as_millis() as u64));
+    report.insert(
+        "host_bind_ms".into(),
+        json!(host_begin.elapsed().as_millis() as u64),
+    );
     report.insert("host_online".into(), json!(host_online));
 
     let guest_key = SecretKey::generate();
@@ -50,7 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host_id = host_ep.id();
 
     let allowed: BTreeSet<String> = [guest_id.clone()].into_iter().collect();
-    let quiet: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|line: String| eprintln!("[bridge] {line}"));
+    let quiet: Arc<dyn Fn(String) + Send + Sync> =
+        Arc::new(|line: String| eprintln!("[bridge] {line}"));
     let host = HostBridge::start_with_endpoint(
         host_ep.clone(),
         allowed,
@@ -70,7 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let guest_online = tokio::time::timeout(Duration::from_secs(25), guest_ep.online())
         .await
         .is_ok();
-    report.insert("guest_bind_ms".into(), json!(guest_begin.elapsed().as_millis() as u64));
+    report.insert(
+        "guest_bind_ms".into(),
+        json!(guest_begin.elapsed().as_millis() as u64),
+    );
     report.insert("guest_online".into(), json!(guest_online));
 
     let target: TargetProvider = {
@@ -105,9 +112,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact = report;
     artifact.insert(
         "sampled_at_unix".into(),
-        json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()),
+        json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+        ),
     );
-    std::fs::write(path, serde_json::to_string_pretty(&Value::Object(artifact))?)?;
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&Value::Object(artifact))?,
+    )?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     println!("\nartifact: {}", path.display());
     Ok(())

@@ -162,7 +162,14 @@ impl WorldGit {
             std::fs::create_dir_all(parent)?;
         }
         let env = auth.as_ref().map(GitAuth::env).unwrap_or_default();
+        // The checkout happens during `clone`, before `configure` can persist these settings.
+        // Without them a Windows machine with the default `core.autocrlf=true` checks out CRLF and
+        // an imported save would silently commit different bytes from the source repository.
         let args: Vec<String> = vec![
+            "-c".into(),
+            "core.autocrlf=false".into(),
+            "-c".into(),
+            "core.eol=lf".into(),
             "clone".into(),
             "--depth".into(),
             "1".into(),

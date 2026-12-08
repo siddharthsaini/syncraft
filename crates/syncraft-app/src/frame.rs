@@ -194,7 +194,7 @@ impl SyncraftApp {
         footer_right = footer_right.child(
             g::text(14., FontWeight::NORMAL, ink::DIM)
                 .id("launcher-version")
-                .child(format!("Syncraft {}", env!("CARGO_PKG_VERSION"))),
+                .child(format!("Syncraft (beta) {}", env!("CARGO_PKG_VERSION"))),
         );
         foot = foot.child(
             div()

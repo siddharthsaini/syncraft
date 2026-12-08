@@ -7239,7 +7239,7 @@ dependencies = [
 
 [[package]]
 name = "syncraft-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7257,7 +7257,7 @@ dependencies = [
 
 [[package]]
 name = "syncraft-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
