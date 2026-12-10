@@ -14,6 +14,7 @@ mod quit;
 mod state;
 mod theme;
 mod ui;
+mod version_picker;
 mod window_blur;
 
 use std::io::Write;
@@ -303,4 +304,48 @@ fn main() {
             .ok();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// The demo pages render with the shared version section: New world shows the seed field and
+    /// the picker, and world Settings shows the same picker under the world's current version.
+    #[gpui::test]
+    async fn demo_pages_render_with_the_shared_version_section(cx: &mut TestAppContext) {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let core = runtime
+            .block_on(Core::load(CoreOptions {
+                data_dir: Some(data.path().to_path_buf()),
+                token_store: Some(Arc::new(NoopTokenStore)),
+                invite_token_store: Some(Arc::new(NoopTokenStore)),
+                allow_browser_open: false,
+                ..CoreOptions::default()
+            }))
+            .unwrap();
+
+        for scene in ["new-world", "world-settings"] {
+            let (tx, rx) = unbounded_channel();
+            let core = core.clone();
+            let runtime = runtime.clone();
+            let (view, cx) = cx.add_window_view(move |_window, cx| {
+                install_fonts(cx);
+                SyncraftApp::demo(scene, core, runtime, tx, rx, cx)
+            });
+            // Painting the page exercised every element; the state confirms the right page.
+            let screen = cx.update(|_, app| view.read(app).screen);
+            match scene {
+                "new-world" => assert_eq!(screen, crate::state::Screen::NewWorld),
+                _ => assert_eq!(screen, crate::state::Screen::World),
+            }
+        }
+    }
 }

@@ -403,7 +403,9 @@ impl SyncraftApp {
         // Creation and rename show their progress inline next to the action, where the user is
         // already looking.
         let inline_progress = (self.screen == Screen::NewWorld && self.creating)
-            || (self.screen == Screen::World && self.tab == WorldTab::Settings && self.renaming);
+            || (self.screen == Screen::World
+                && self.tab == WorldTab::Settings
+                && (self.renaming || self.changing_version));
         let has_progress = !self.progress.is_empty() && !inline_progress;
         // The console is a terminal: it fills the page and only its log scrolls, instead of
         // pushing the command line below the window and scrolling the whole page.
@@ -1032,7 +1034,16 @@ impl SyncraftApp {
                         .child("Official Mojang Java Edition releases. Snapshots can break worlds.")
                         .into_any_element(),
                 ),
-                self.version_controls(cx).into_any_element(),
+                self.new_version.clone().into_any_element(),
+            ))
+            .child(g::setting_row_stacked(
+                "World seed",
+                Some(
+                    div()
+                        .child("Optional. A number or words; the same seed generates the same terrain. Leave empty for a random world.")
+                        .into_any_element(),
+                ),
+                field_width(self.new_seed.clone(), 560.).into_any_element(),
             ))
             .child(self.ram_row("4096 is a good start for a few friends."))
             .child(self.new_world_switches(cx));
@@ -1073,7 +1084,7 @@ impl SyncraftApp {
                         .child("A repository with syncraft.toml keeps its version. Otherwise pick a release or type the exact version the server last ran.")
                         .into_any_element(),
                 ),
-                self.version_controls(cx).into_any_element(),
+                self.new_version.clone().into_any_element(),
             ))
             .child(self.ram_row("4096 is a good start for a few friends."))
             .child(
@@ -1131,7 +1142,7 @@ impl SyncraftApp {
                         .child("Pick a release or type the exact version the world last ran. Snapshots can break worlds.")
                         .into_any_element(),
                 ),
-                self.version_controls(cx).into_any_element(),
+                self.new_version.clone().into_any_element(),
             ))
             .child(self.ram_row("4096 is a good start for a few friends."))
             .child(
@@ -1199,92 +1210,52 @@ impl SyncraftApp {
         )
     }
 
-    fn version_controls(&mut self, cx: &mut Context<Self>) -> Div {
-        let selected = self.selected_version.clone().unwrap_or_default();
-        let versions = if self.versions.is_empty() {
-            vec![
-                "1.21.4".to_string(),
-                "1.21.1".to_string(),
-                "1.20.6".to_string(),
-                "1.20.1".to_string(),
-            ]
+    /// The member-only Settings card that moves an existing world to another Minecraft version.
+    /// It embeds the same version section New world uses; the save is upgraded when the next
+    /// server starts, and Git keeps the state before the change.
+    fn server_version_card(&mut self, cx: &mut Context<Self>, world: &WorldState) -> Div {
+        let current = world.config.minecraft_version.clone();
+        let action = if self.changing_version {
+            loading_button("change-version", "Changing version…")
+                .h(px(40.))
+                .into_any_element()
         } else {
-            self.versions
-                .iter()
-                .take(12)
-                .map(|version| version.id.clone())
-                .collect()
+            g::button("change-version", "Change version", g::Kind::Primary)
+                .h(px(40.))
+                .on_click(cx.listener(|this, _, _, cx| this.change_world_version(cx)))
+                .into_any_element()
         };
-        let mut version_row = div().flex().flex_wrap().gap(px(8.));
-        for (index, version) in versions.into_iter().enumerate() {
-            let active = version == selected;
-            let pick = version.clone();
-            version_row = version_row.child(
-                div()
-                    .id(("version", index))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .h(px(32.))
-                    .px(px(12.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .font_family(g::FONT)
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .when(active, |d| {
-                        d.bg(g::white(fill::BUTTON_HOVER))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(g::white(ink::FULL))
-                    })
-                    .when(!active, |d| {
-                        d.text_color(g::white(ink::MUTED))
-                            .hover(|s| s.bg(g::white(0.08)).text_color(g::white(ink::FULL)))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_version = Some(pick.clone());
-                        this.version_input.update(cx, |input, cx| {
-                            input.set_value("");
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }))
-                    .child(version),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+        panel_card()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        g::switch("toggle-snapshots", self.include_snapshots).on_click(
-                            cx.listener(|this, _, _, _| {
-                                let include = !this.include_snapshots;
-                                this.set_snapshots(include);
-                            }),
-                        ),
-                    )
-                    .child(g::text(14., FontWeight::NORMAL, ink::BODY).child("Include snapshots")),
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .child(g::card_heading("Minecraft version"))
+                    .child(g::card_note(format!(
+                        "This world runs Minecraft {current}. Any member can change it: the version is written to syncraft.toml, so every device hosts the same version and the next host downloads the matching server and Java runtime. Minecraft can upgrade a save when it opens, but an older version can damage it; GitHub keeps the previous state. Stop hosting before changing."
+                    ))),
             )
-            .child(version_row)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .child(self.server_version.clone()),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().w(px(180.)).child(self.version_input.clone()))
-                    .child(
-                        g::text(13., FontWeight::NORMAL, ink::QUIET)
-                            .child("Or type an exact version."),
-                    ),
+                    .justify_end()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .child(action),
             )
+            .when(self.changing_version && !self.progress.is_empty(), |d| {
+                d.child(div().px(px(16.)).pb(px(12.)).child(self.progress_rows()))
+            })
     }
 
     fn new_world_switches(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2340,6 +2311,8 @@ impl SyncraftApp {
             .map(|u| u.login.clone())
             .unwrap_or_default();
         let is_owner = user.eq_ignore_ascii_case(&world.record.owner);
+        // Every member can host, so every member can move the world to another server version.
+        let can_change_version = is_owner || world.config.is_member(&user);
         let local_changes = self.local_changes_need_resolution();
         let github_url = format!("https://github.com/{}", world.record.repo_full_name);
         let changes = local_changes.then(|| {
@@ -2831,12 +2804,18 @@ impl SyncraftApp {
             ));
         }
 
+        let version = if can_change_version {
+            Some(self.server_version_card(cx, &world))
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_col()
             .w_full()
             .gap(px(12.))
             .when(is_owner, |d| d.child(identity))
+            .children(version)
             .child(properties)
             .child(runtime)
             .child(files)
@@ -3771,8 +3750,12 @@ impl Render for SyncraftApp {
             .bg(root_background)
             .child(g::app_background());
         // On a Wayland compositor that leaves the frame to the client, the title bar and the
-        // resize handles are the app's to draw.
-        if let Some(bar) = crate::chrome::render(window) {
+        // resize handles are the app's to draw. Close runs the quit flow directly (see
+        // `crate::chrome::render`), while the same flow is also reachable from ⌘Q and the native
+        // window button.
+        if let Some(bar) =
+            crate::chrome::render(window, cx.listener(|this, _, _, _| this.request_quit()))
+        {
             root = root.child(bar);
         }
         if self.screen == Screen::Login {

@@ -60,12 +60,15 @@ no Electron, no webview, no telemetry.
 - **Invite friends by GitHub username.** Adding a member grants them push access to the private
   world repo and writes them into the world. Their request shows up in the Requests tab, or they can
   paste a `syncraft:invite/...` link when GitHub hides a private invitation.
-- **The real vanilla Minecraft server.** Pick any Mojang release (snapshots are optional).
-  Syncraft downloads the official server jar and a matching Temurin Java runtime, verifies both
-  checksums, installs them atomically and enforces `127.0.0.1` plus online mode on every start.
+- **The real vanilla Minecraft server.** Pick any Mojang release (snapshots are optional) and, for
+  a new world, a seed. Syncraft downloads the official server jar and a matching Temurin Java
+  runtime, verifies both checksums, installs them atomically and enforces `127.0.0.1` plus online
+  mode on every start. An existing world can move to a newer server version from Settings, and any
+  member of the world can make that change.
 - **Everything you need while you play.** A live console with command input and follow-scroll, a
-  performance monitor for RAM, CPU, uptime and world size, member management, server rename, game
-  mode, difficulty, rules, limits, port, RAM and MOTD — all in one window.
+  performance monitor for RAM, CPU, uptime and world size, member management, server rename,
+  switching an existing world's Minecraft version, game mode, difficulty, rules, limits, port, RAM
+  and MOTD — all in one window.
 - **Safe syncing, with no surprises.** Normal pushes fast-forward or rebase. A rejected push is kept
   locally and never forced. Force push exists only as an explicit recovery action and saves a
   rescue tag of GitHub first. Large files warn at 50 MB and block at 100 MB, line endings are
@@ -125,8 +128,8 @@ Syncraft never asks for a Minecraft password.
 ### 3. Create your first world
 
 1. Click **New world**.
-2. Choose **Create new world**, then pick a name, a Minecraft version and how much RAM the server may
-   use.
+2. Choose **Create new world**, then pick a name, a Minecraft version, an optional world seed and
+   how much RAM the server may use. Leave the seed empty for a random world.
 3. Syncraft downloads the official server and a matching Java runtime, creates the private GitHub
    repository, and commits the world settings.
 4. Already have a world? Choose **Add existing** → **Link GitHub repository** to adopt a repository
@@ -197,9 +200,10 @@ Minecraft client ──► Syncraft (guest) ══ iroh QUIC ══► Syncraft 
                                save · syncraft.toml · host.lock.json
 ```
 
-1. **Create** — pick a name, Minecraft version and RAM. Syncraft downloads the server jar and JRE,
-   creates the private repo, and commits `syncraft.toml`, `.gitattributes` and `.gitignore`. Saves,
-   server folders and existing GitHub repositories can be added instead.
+1. **Create** — pick a name, Minecraft version, an optional seed and RAM. Syncraft downloads the
+   server jar and JRE, creates the private repo, and commits `syncraft.toml`, `server.properties`
+   (including `level-seed` when you chose one), `.gitattributes` and `.gitignore`. Saves, server
+   folders and existing GitHub repositories can be added instead.
 2. **Invite** — enter the friend's GitHub username. Syncraft adds them as a collaborator and writes
    the member entry; the invite link covers the case where GitHub's invitation does not show up in
    the app.
@@ -311,10 +315,11 @@ syncraft/
   crates/syncraft-core/   # all logic; no UI dependency
     src/mojang.rs jre.rs server/ github/ sync/ net/ members.rs
     examples/             # run_server, bridge_latency, join_latency
-    tests/                # E2E: members, rename, add-existing, local-changes,
+    tests/                # E2E: members, rename, world version, new-world seed,
+                          # Java archive extraction, add-existing, local-changes,
                           # server-properties, session vault
   crates/syncraft-app/    # primary GPUI Fast client
-    src/main.rs frame.rs chrome.rs quit.rs state.rs ui.rs input.rs theme.rs
+    src/main.rs frame.rs chrome.rs quit.rs state.rs ui.rs version_picker.rs input.rs theme.rs
   crates/syncraft-rune/   # experimental Rune frontend, separate workspace
   docs/FINDINGS.md        # verified API facts, deviations, acceptance evidence
   docs/screens/           # deterministic headless renders
@@ -335,16 +340,27 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The session-vault and member-removal E2E tests write repeatable artifacts under
-`target/test-artifacts/`. Run the full E2E set with:
+The session-vault, member-removal, new-world seed, world-version and Java-archive E2E tests write
+repeatable artifacts under `target/test-artifacts/`. Run the E2E set with:
 
 ```sh
 cargo test -p syncraft-core --test session_vault -- --nocapture   # session-vault.json
 cargo test -p syncraft-core --test members -- --nocapture         # member-removal*.json
 cargo test -p syncraft-core --test rename_world -- --nocapture
+cargo test -p syncraft-core --test world_version -- --nocapture
+cargo test -p syncraft-core --test new_world_seed -- --nocapture
+cargo test -p syncraft-core --test jre_archive -- --nocapture
 cargo test -p syncraft-core --test add_existing -- --nocapture
 cargo test -p syncraft-core --test local_changes -- --nocapture
 cargo test -p syncraft-core --test server_properties -- --nocapture
+```
+
+The Java-archive test can also run against the real Adoptium archive (145 relative symlinks in
+Temurin 21.0.13); only extraction is checked because the archive is for the host's platform:
+
+```sh
+SYNCRAFT_TEMURIN_ARCHIVE=/path/to/OpenJDK21U-jre_x64_linux_hotspot_*.tar.gz \
+  cargo test -p syncraft-core --test jre_archive -- --ignored --nocapture
 ```
 
 Other checks:

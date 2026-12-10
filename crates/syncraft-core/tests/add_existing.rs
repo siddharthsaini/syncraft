@@ -773,6 +773,7 @@ async fn imports_a_local_world_save() {
         online_mode: false,
         pvp: true,
         allow_flight: false,
+        seed: String::new(),
     };
     let record = core
         .add_world_from_directory("Weekend Save", "1.21.4", 4096, settings, &source)

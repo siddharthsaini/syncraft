@@ -40,9 +40,10 @@ pub fn install(cx: &mut App, app: &Entity<SyncraftApp>) {
 }
 
 impl SyncraftApp {
-    /// Own the window's close button: refuse it, and let the quit flow decide between the
-    /// confirmation and leaving. Every platform calls this for the title bar's close button and
-    /// for the window manager's own close (⌘W, Alt+F4, the red traffic light).
+    /// Own the platform's window close: refuse it, and let the quit flow decide between the
+    /// confirmation and leaving. Every platform calls this for the window manager's own close
+    /// (⌘W, Alt+F4, the red traffic light). The app-drawn Linux title bar calls `request_quit`
+    /// directly from its close button instead.
     pub fn install_close_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {

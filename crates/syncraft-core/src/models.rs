@@ -56,6 +56,8 @@ pub struct NewWorldSettings {
     pub online_mode: bool,
     pub pvp: bool,
     pub allow_flight: bool,
+    /// `level-seed` for a world generated from scratch. Empty means a random seed.
+    pub seed: String,
 }
 
 impl Default for NewWorldSettings {
@@ -65,6 +67,7 @@ impl Default for NewWorldSettings {
             online_mode: true,
             pvp: true,
             allow_flight: false,
+            seed: String::new(),
         }
     }
 }
@@ -73,7 +76,7 @@ impl NewWorldSettings {
     /// The `server.properties` values Syncraft writes for a world that has none. A world imported
     /// with its own `server.properties` keeps that file untouched.
     pub fn server_properties(&self) -> BTreeMap<String, String> {
-        [
+        let mut values: BTreeMap<String, String> = [
             ("hardcore", self.hardcore),
             ("online-mode", self.online_mode),
             ("pvp", self.pvp),
@@ -81,8 +84,55 @@ impl NewWorldSettings {
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
+        .collect();
+        let seed = self.seed.trim();
+        if !seed.is_empty() {
+            values.insert("level-seed".to_string(), seed.to_string());
+        }
+        values
     }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_seed(&self.seed)
+    }
+}
+
+/// Seeds may be numbers or text. `server.properties` cannot carry a newline or the `=` that
+/// starts the value, and a seed has no reason to be longer than a Minecraft version string.
+pub fn validate_seed(seed: &str) -> Result<()> {
+    let seed = seed.trim();
+    if seed.is_empty() {
+        return Ok(());
+    }
+    if seed.chars().count() > 64 {
+        return Err(Error::invalid("World seed must be 64 characters or fewer."));
+    }
+    if seed.chars().any(|c| c == '=' || c.is_control()) {
+        return Err(Error::invalid(
+            "World seed cannot contain '=' or control characters.",
+        ));
+    }
+    Ok(())
+}
+
+/// Mojang's version ids are short ASCII tokens (`1.21.4`, `26.4-rc-2`, `1.14 Pre-Release 1`).
+/// The app also uses them as file names (`<version>.jar`), so path separators, control
+/// characters and the characters Windows reserves are rejected.
+pub fn validate_minecraft_version(version: &str) -> Result<()> {
+    let version = version.trim();
+    if version.is_empty() {
+        return Err(Error::invalid("World is missing a Minecraft version."));
+    }
+    if version.len() > 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+'))
+    {
+        return Err(Error::invalid(format!(
+            "“{version}” is not a valid Minecraft version id."
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,9 +196,7 @@ impl WorldConfig {
         if self.name.chars().count() > 64 {
             return Err(Error::invalid("World name must be 64 characters or fewer."));
         }
-        if self.minecraft_version.trim().is_empty() {
-            return Err(Error::invalid("World is missing a Minecraft version."));
-        }
+        validate_minecraft_version(&self.minecraft_version)?;
         if self.members.is_empty() {
             return Err(Error::invalid(
                 "A world needs at least one member (the owner).",
@@ -624,5 +672,20 @@ mod tests {
             ..back
         };
         assert!(old.is_stale(12));
+    }
+
+    #[test]
+    fn version_ids_cover_official_names_but_not_paths() {
+        // Mojang's manifest really contains these two, spaces included.
+        assert!(validate_minecraft_version("1.14 Pre-Release 1").is_ok());
+        assert!(validate_minecraft_version("3D Shareware v1.34").is_ok());
+        assert!(validate_minecraft_version("26.4-rc-2").is_ok());
+        assert!(validate_minecraft_version("").is_err());
+        for unsafe_id in ["../evil", "1.21.4/evil", "1.21.4\\evil", "a:b", "a\u{0}b"] {
+            assert!(
+                validate_minecraft_version(unsafe_id).is_err(),
+                "{unsafe_id:?}"
+            );
+        }
     }
 }

@@ -290,7 +290,12 @@ fn find_java(root: &Path) -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
     for entry in walkdir::WalkDir::new(root).max_depth(8).follow_links(false) {
         let Ok(entry) = entry else { continue };
-        if entry.file_type().is_file() && entry.file_name() == exe {
+        // A runtime may point `bin/java` at a versioned binary. Walk does not follow the link, but
+        // the link itself still names the executable.
+        let is_file = entry.file_type().is_file()
+            || (entry.file_type().is_symlink()
+                && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()));
+        if is_file && entry.file_name() == exe {
             let path = entry.into_path();
             let better = best
                 .as_ref()
@@ -352,22 +357,126 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
         let out = contained_join(dest, &path)?;
         let kind = entry.header().entry_type();
         if kind.is_dir() {
+            ensure_extraction_target(dest, &out)?;
             std::fs::create_dir_all(&out)?;
         } else if kind.is_file() {
+            ensure_extraction_target(dest, &out)?;
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             entry.unpack(&out)?;
         } else if kind.is_symlink() {
-            // Temurin's JRE archives contain no symlinks. Rejecting them removes a class of
-            // symlink-chain escapes instead of trying to resolve arbitrary targets.
-            return Err(Error::storage(
-                "The Java archive contains a symbolic link, which Syncraft does not accept.",
-            ));
+            // Temurin's Linux JRE ships the duplicated `legal/` licence files as relative
+            // symbolic links. They are part of the runtime, so accept links that stay inside the
+            // extraction folder, and refuse absolute or escaping targets.
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| {
+                    Error::storage("The Java archive contains a symbolic link without a target.")
+                })?
+                .into_owned();
+            create_archive_symlink(dest, &out, &target)?;
         } else {
             // Devices, FIFOs and hard links have no place in a Java runtime.
             tracing::debug!("skipping unusual tar entry {}", out.display());
         }
+    }
+    Ok(())
+}
+
+/// Reject an entry that would be written through a symbolic link created by an earlier entry, or
+/// over a link itself. With this in place, accepting contained links cannot redirect a write
+/// outside the extraction folder.
+fn ensure_extraction_target(dest: &Path, out: &Path) -> Result<()> {
+    let relative = out
+        .strip_prefix(dest)
+        .map_err(|_| Error::storage("Archive contains a path that escapes the destination."))?;
+    let mut current = dest.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        if components.peek().is_none() {
+            break;
+        }
+        if std::fs::symlink_metadata(&current)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::storage(
+                "The Java archive writes through a symbolic link, which Syncraft does not accept.",
+            ));
+        }
+    }
+    if std::fs::symlink_metadata(out)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(Error::storage(
+            "The Java archive contains two entries for the same path, one a symbolic link.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `target`, read relative to the link's folder, resolves to a path inside `dest`.
+/// The link itself keeps the archive's relative target so moving the staged runtime into place
+/// does not break it.
+fn symlink_stays_inside(dest: &Path, out: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    if target.is_absolute() || target.as_os_str().is_empty() {
+        return false;
+    }
+    let Some(parent) = out.parent() else {
+        return false;
+    };
+    let mut current = parent.to_path_buf();
+    for component in target.components() {
+        match component {
+            Component::Normal(part) => current.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !current.pop() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+        if !current.starts_with(dest) {
+            return false;
+        }
+    }
+    current.starts_with(dest)
+}
+
+fn create_archive_symlink(dest: &Path, out: &Path, target: &Path) -> Result<()> {
+    ensure_extraction_target(dest, out)?;
+    if !symlink_stays_inside(dest, out, target) {
+        return Err(Error::storage(
+            "The Java archive contains a symbolic link that points outside its folder.",
+        ));
+    }
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        if std::fs::symlink_metadata(out).is_ok() {
+            return Err(Error::storage(
+                "The Java archive contains two entries for the same path.",
+            ));
+        }
+        std::os::unix::fs::symlink(target, out).map_err(|e| {
+            Error::storage(format!(
+                "Could not create the symbolic link {}: {e}",
+                out.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows archives are zips, which carry no links; a tar with links cannot be used there.
+        let _ = (target, out);
+        tracing::debug!("skipping a symbolic link in a tar archive on this platform");
     }
     Ok(())
 }
@@ -518,9 +627,73 @@ mod tests {
     }
 
     #[test]
-    fn tar_symlinks_are_rejected() {
+    fn tar_internal_symlinks_are_created() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("link.tar.gz");
+        let archive = dir.path().join("links.tar.gz");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_path("legal/java.base/LICENSE").unwrap();
+            header.set_size(7);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"licence"[..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("legal/java.xml/LICENSE").unwrap();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_link_name("../java.base/LICENSE").unwrap();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_tar_gz(&archive, &out).unwrap();
+        let link = out.join("legal/java.xml/LICENSE");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(link).unwrap(), b"licence");
+    }
+
+    #[test]
+    fn tar_symlinks_outside_the_folder_are_rejected() {
+        for (name, target) in [
+            ("escape.tar.gz", "../../escape"),
+            ("absolute.tar.gz", "/etc/passwd"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join(name);
+            {
+                let file = std::fs::File::create(&archive).unwrap();
+                let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+                let mut builder = tar::Builder::new(enc);
+                let mut header = tar::Header::new_gnu();
+                header.set_path("link").unwrap();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_cksum();
+                builder.append(&header, &[][..]).unwrap();
+                builder.finish().unwrap();
+            }
+            let out = dir.path().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let err = extract_tar_gz(&archive, &out).unwrap_err();
+            assert!(
+                err.message.contains("symbolic link"),
+                "unexpected error for {target}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tar_writes_through_a_symlink_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("through.tar.gz");
         {
             let file = std::fs::File::create(&archive).unwrap();
             let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
@@ -533,12 +706,19 @@ mod tests {
             header.set_mode(0o777);
             header.set_cksum();
             builder.append(&header, &[][..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("link/escaped.txt").unwrap();
+            header.set_size(5);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"pwned"[..]).unwrap();
             builder.finish().unwrap();
         }
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         let err = extract_tar_gz(&archive, &out).unwrap_err();
-        assert!(err.message.contains("symbolic link"));
+        assert!(err.message.contains("symbolic link"), "{err:?}");
+        assert!(!out.join("escaped.txt").exists());
     }
 
     #[test]

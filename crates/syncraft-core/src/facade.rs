@@ -26,6 +26,7 @@ use crate::models::{
     IncomingInvite, JoinState, LockFile, Member, NewWorldSettings, PendingInvite,
     PerformanceSnapshot, ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig,
     WorldIndex, WorldRecord, WorldState, repo_name_for, repo_name_is_syncraft, validate_github,
+    validate_minecraft_version,
 };
 use crate::mojang::MojangClient;
 use crate::net::client::ClientBridge;
@@ -81,7 +82,10 @@ pub struct CoreOptions {
     /// The base URL for Git remotes. Defaults to `https://github.com`; tests point this at local
     /// bare repositories so cloning and pushing stay offline.
     pub git_remote_base: Option<String>,
-    /// Test/offline seam: skip the eager Minecraft runtime download when adding an existing
+    /// Test/offline seam: use this Mojang version manifest instead of the official one. Version
+    /// metadata and server downloads still come from the URLs inside that manifest.
+    pub mojang_manifest_url: Option<String>,
+    /// Test/offline seam: skip the eager Minecraft runtime download when creating or adding a
     /// world. Hosting still ensures the runtime before it starts the server.
     pub skip_runtime_download: bool,
 }
@@ -147,6 +151,16 @@ pub struct ServerPropertiesSaved {
 #[derive(Debug, Clone)]
 pub struct RenameResult {
     pub record: WorldRecord,
+    pub pushed: bool,
+    pub detail: Option<String>,
+}
+
+/// The result of changing an existing world's Minecraft version. `pushed` is false when this
+/// device's `syncraft.toml` changed but publishing it to GitHub failed; `detail` explains why.
+#[derive(Debug, Clone)]
+pub struct VersionChangeResult {
+    pub record: WorldRecord,
+    pub java_major: u32,
     pub pushed: bool,
     pub detail: Option<String>,
 }
@@ -274,12 +288,16 @@ impl Core {
         let invite_auth = Arc::new(invite_auth_manager);
         let git: Arc<dyn GitBackend> = options.git.clone().unwrap_or_else(|| Arc::new(SystemGit));
         let events = broadcast::channel(1024).0;
+        let mojang = match options.mojang_manifest_url.clone() {
+            Some(url) => MojangClient::new(http.clone(), paths.clone()).with_manifest_url(url),
+            None => MojangClient::new(http.clone(), paths.clone()),
+        };
         let core = Self {
             inner: Arc::new(CoreInner {
                 options,
                 paths: paths.clone(),
                 http: http.clone(),
-                mojang: MojangClient::new(http.clone(), paths.clone()),
+                mojang,
                 jre: JreManager::new(http, paths.clone()),
                 git,
                 auth: auth.clone(),
@@ -964,10 +982,18 @@ impl Core {
         if ram_mb < 512 {
             return Err(Error::invalid("Give the server at least 512 MB of RAM."));
         }
+        validate_minecraft_version(version)?;
+        settings.validate()?;
+        let settings = NewWorldSettings {
+            seed: settings.seed.trim().to_string(),
+            ..settings
+        };
         let repo_name = repo_name_for(name)?;
         self.emit_create_progress(&repo_name, 0.02, "Preparing the server runtime");
-        self.emit_create_progress(&repo_name, 0.05, "Downloading the server runtime");
-        let _ = self.ensure_runtime(version, Some(&repo_name)).await?;
+        if !self.inner.options.skip_runtime_download {
+            self.emit_create_progress(&repo_name, 0.05, "Downloading the server runtime");
+            let _ = self.ensure_runtime(version, Some(&repo_name)).await?;
+        }
         self.emit_create_progress(
             &repo_name,
             0.50,
@@ -1004,6 +1030,12 @@ impl Core {
         if ram_mb < 512 {
             return Err(Error::invalid("Give the server at least 512 MB of RAM."));
         }
+        validate_minecraft_version(version)?;
+        settings.validate()?;
+        let settings = NewWorldSettings {
+            seed: settings.seed.trim().to_string(),
+            ..settings
+        };
         let repo_name = repo_name_for(name)?;
         if self.inner.index.read().await.get(&repo_name).is_some() {
             return Err(Error::conflict(format!(
@@ -1105,6 +1137,7 @@ impl Core {
         if ram_mb < 512 {
             return Err(Error::invalid("Give the server at least 512 MB of RAM."));
         }
+        settings.validate()?;
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let (owner, source_name) = parse_github_repo_input(repo_input)?;
         let source_full_name = format!("{owner}/{source_name}");
@@ -1431,6 +1464,8 @@ impl Core {
                 "Choose a Minecraft version for this folder.",
             ));
         }
+        validate_minecraft_version(version)?;
+        settings.validate()?;
         let user = self.user().await.ok_or_else(Error::not_signed_in)?;
         let source = source_dir.canonicalize().map_err(|err| {
             Error::storage(format!("Could not open {}: {err}", source_dir.display()))
@@ -2029,6 +2064,174 @@ impl Core {
         self.emit_rename_progress(&updated.repo_name, 1.0, "Server renamed");
         Ok(RenameResult {
             record: updated,
+            pushed,
+            detail,
+        })
+    }
+
+    /// Change the Minecraft version an existing world runs. The version lives in
+    /// `syncraft.toml`, so every device receives it on its next fetch and the next host downloads
+    /// the matching vanilla server jar and Java runtime. Any member (the owner or an invited host)
+    /// may change it, only while nothing is hosting, and only when this device has no work that is
+    /// not on GitHub yet.
+    pub async fn change_world_version(
+        &self,
+        world: &str,
+        version: &str,
+    ) -> Result<VersionChangeResult> {
+        let version = version.trim();
+        validate_minecraft_version(version)?;
+        let user = self.user().await.ok_or_else(Error::not_signed_in)?;
+        let record = self.record(world).await?;
+        if self.inner.servers.lock().await.contains_key(world) {
+            return Err(
+                Error::conflict("Stop hosting before changing the Minecraft version.")
+                    .with_action("Use Stop hosting on the Play tab, then change the version."),
+            );
+        }
+
+        let dir = self.world_dir(&record)?;
+        let local_clone = dir.join(".git").exists();
+        let api = if local_clone {
+            None
+        } else {
+            Some(self.api().await?)
+        };
+        // Membership, not ownership, is the permission to host and therefore to move the world to
+        // another server version. Read that membership from the copy this change will edit, after
+        // the local clone is known to match GitHub, so a stale clone cannot reject an invited host.
+        let mut repo = None;
+        let mut remote_file = None;
+        let mut config = if local_clone {
+            let auth = self.git_auth().await.ok();
+            let clone = self.world_git(&record, auth);
+            clone.fetch().await?;
+            let branch = clone.current_branch().await?;
+            self.ensure_no_host_lock(&clone, &branch, "Changing the Minecraft version")
+                .await?;
+            let clean = clone.is_clean().await?;
+            let (ahead, behind) = clone.ahead_behind().await?;
+            if !clean || ahead > 0 || behind > 0 {
+                return Err(Error::conflict(
+                    "Resolve this device's local changes before changing the Minecraft version.",
+                )
+                .with_action(
+                    "Use Sync (rebase + push) or Discard changes under Local changes, then retry.",
+                ));
+            }
+            let config = WorldConfig::load(&dir.join("syncraft.toml"))?;
+            repo = Some(clone);
+            config
+        } else {
+            let api = api.as_ref().expect("join mode has a GitHub API");
+            if api
+                .get_file(&record.repo_full_name, "host.lock.json", None)
+                .await?
+                .is_some()
+            {
+                return Err(Error::conflict(
+                    "Someone is hosting this world. Stop hosting before changing the Minecraft version.",
+                )
+                .with_action("Ask the host to stop, then retry."));
+            }
+            let file = api
+                .get_file(&record.repo_full_name, "syncraft.toml", None)
+                .await?
+                .ok_or_else(|| Error::not_ready("This world's repository has no syncraft.toml."))?;
+            let text = String::from_utf8(file.decode()?)
+                .map_err(|_| Error::github("syncraft.toml is not valid UTF-8."))?;
+            let config = WorldConfig::parse(&text)?;
+            remote_file = Some(file);
+            config
+        };
+        if !config.is_member(&user.login) {
+            return Err(Error::auth(
+                "Only members of this world can change the Minecraft version.",
+            )
+            .with_action("Ask the world owner for an invitation, then try again."));
+        }
+
+        self.emit_version_progress(&record.repo_name, 0.05, "Checking the Minecraft version");
+        let details = self.inner.mojang.version_details(version).await?;
+        self.emit_version_progress(
+            &record.repo_name,
+            0.20,
+            "Minecraft {version} has a vanilla server",
+        );
+        if record.minecraft_version == version {
+            self.emit_version_progress(&record.repo_name, 1.0, "Minecraft version unchanged");
+            return Ok(VersionChangeResult {
+                record,
+                java_major: details.java_major,
+                pushed: true,
+                detail: None,
+            });
+        }
+
+        let mut pushed = true;
+        let mut detail = None;
+        config.minecraft_version = version.to_string();
+        if let Some(repo) = repo {
+            let config_path = dir.join("syncraft.toml");
+            config.save(&config_path)?;
+            self.emit_version_progress(&record.repo_name, 0.50, "Saving syncraft.toml");
+            let publish = async {
+                repo.add("syncraft.toml").await?;
+                if repo.has_staged_changes().await? {
+                    repo.commit("syncraft: change Minecraft version").await?;
+                    self.emit_version_progress(&record.repo_name, 0.80, "Pushing to GitHub");
+                    repo.push().await?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(err) = publish {
+                pushed = false;
+                detail = Some(err.message);
+            }
+        } else {
+            let api = api.as_ref().expect("join mode has a GitHub API");
+            let file = remote_file.as_ref().expect("join mode read syncraft.toml");
+            self.emit_version_progress(&record.repo_name, 0.55, "Updating syncraft.toml");
+            api.put_file(
+                &record.repo_full_name,
+                "syncraft.toml",
+                "syncraft: change Minecraft version",
+                config.to_toml()?.as_bytes(),
+                Some(&file.sha),
+                None,
+            )
+            .await?;
+        }
+
+        let updated = WorldRecord {
+            minecraft_version: version.to_string(),
+            ..record.clone()
+        };
+        self.index_upsert(updated.clone()).await?;
+        if let Some(state) = self
+            .inner
+            .join_cache
+            .lock()
+            .await
+            .get_mut(&record.repo_name)
+            && let Some(config) = state.config.as_mut()
+        {
+            config.minecraft_version = version.to_string();
+        }
+        self.emit(CoreEvent::WorldsChanged);
+        self.emit_version_progress(
+            &updated.repo_name,
+            1.0,
+            if pushed {
+                "Minecraft version changed"
+            } else {
+                "Version saved on this device"
+            },
+        );
+        Ok(VersionChangeResult {
+            record: updated,
+            java_major: details.java_major,
             pushed,
             detail,
         })
@@ -3479,6 +3682,16 @@ impl Core {
         );
     }
 
+    /// The weighted bar for changing a world's Minecraft version, shown inline in Settings.
+    fn emit_version_progress(&self, world: &str, pct: f32, stage: &str) {
+        self.emit_progress(
+            Some(world),
+            "Changing Minecraft version",
+            Some(pct.clamp(0.0, 1.0)),
+            Some(stage.to_string()),
+        );
+    }
+
     fn progress_callback(
         &self,
         world: Option<&str>,
@@ -4653,6 +4866,7 @@ mod tests {
             online_mode: false,
             pvp: false,
             allow_flight: true,
+            seed: String::new(),
         };
         core.create_world_repository_with_settings("Hardcore Realm", "1.21.4", 4096, settings)
             .await

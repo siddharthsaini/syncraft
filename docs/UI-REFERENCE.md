@@ -78,11 +78,13 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
   (`launcher/src/titlebar.rs`, implemented in `crates/syncraft-app/src/chrome.rs`): 32 px tall, the
   16 px mark and "Syncraft" on the left, and three 46 px controls on the right — minimize,
   maximize/restore (a square that doubles when the window is zoomed) and close, which turns red
-  under the pointer and is the app's own on Wayland. The bar is the window's drag region: a left
-  press moves the window, a double click zooms it and a right press opens the window menu. A 5 px
-  border of resize handles gives back the edges of a client-decorated frame, minus the edges the
-  compositor has tiled. Where a compositor does draw the frame (KDE's server-side title bar, say),
-  the app keeps it and draws none of this.
+  under the pointer and is the app's own on Wayland. Close calls the quit flow directly
+  (`quit::request_quit`) instead of dispatching an action: Linux can deliver the click before it
+  reports the window as keyboard-focused, and an app action with no active window is dropped. The
+  bar is the window's drag region: a left press moves the window, a double click zooms it and a
+  right press opens the window menu. A 5 px border of resize handles gives back the edges of a
+  client-decorated frame, minus the edges the compositor has tiled. Where a compositor does draw
+  the frame (KDE's server-side title bar, say), the app keeps it and draws none of this.
 - `SYNCRAFT_CLIENT_CHROME=1` draws the bar anyway, on macOS and in headless renders: that is how
   `docs/screens/window-chrome.png` is made and how the Linux chrome is reviewed on a Mac.
 

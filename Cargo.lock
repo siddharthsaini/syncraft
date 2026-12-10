@@ -7250,6 +7250,7 @@ dependencies = [
  "open",
  "raw-window-handle",
  "syncraft-core",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

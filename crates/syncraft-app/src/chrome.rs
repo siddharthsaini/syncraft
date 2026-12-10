@@ -50,8 +50,13 @@ pub fn height(window: &Window) -> f32 {
 
 /// The title bar: the mark and the name in a drag region, then the window's controls. The whole
 /// bar is the drag region of a native title bar, so it starts a window move on a left press (a
-/// double click zooms) and shows the window menu on a right press.
-pub fn render(window: &Window) -> Option<Div> {
+/// double click zooms) and shows the window menu on a right press. `on_close` is the app's quit
+/// flow: it runs directly instead of through an action dispatch, so the button works whichever
+/// window the platform considers active.
+pub fn render(
+    window: &Window,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Option<Div> {
     if !drawn(window) {
         return None;
     }
@@ -164,8 +169,8 @@ pub fn render(window: &Window) -> Option<Div> {
     }
 
     // Close is the app's own on Wayland: the compositor leaves it to the buffer, so the button
-    // runs the app's Quit command (the confirmation when a server still hosts) rather than
-    // dropping the window.
+    // runs the app's quit flow (the confirmation when a server still hosts) rather than dropping
+    // the window.
     Some(
         bar.child(
             div()
@@ -184,7 +189,7 @@ pub fn render(window: &Window) -> Option<Div> {
                     g::icon("cancel-01", 14., glyph)
                         .group_hover("window-close", |s| s.text_color(g::page())),
                 )
-                .on_click(|_, _, cx| cx.dispatch_action(&crate::quit::Quit)),
+                .on_click(on_close),
         ),
     )
 }
@@ -292,4 +297,62 @@ pub fn resize_handles(window: &Window) -> Option<Div> {
         );
     }
     Some(layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Modifiers, Render, TestAppContext, div, point, px};
+
+    use super::*;
+
+    struct Harness {
+        closed: Rc<Cell<u32>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                render(
+                    window,
+                    cx.listener(|this, _, _, _| {
+                        this.closed.set(this.closed.get() + 1);
+                    }),
+                )
+                .expect("preview chrome is drawn"),
+            )
+        }
+    }
+
+    /// Regression: on Linux the app-drawn close button dispatched the `Quit` action through
+    /// `App::dispatch_action`, which needs an active window. A click that arrives before the
+    /// compositor reports keyboard focus therefore did nothing. The button now invokes the quit
+    /// flow directly; this test window is deliberately left inactive, like that click.
+    #[gpui::test]
+    async fn the_close_button_runs_the_quit_flow_without_an_active_window(cx: &mut TestAppContext) {
+        set_preview(true);
+        let closed = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let closed = closed.clone();
+            move |_, _| Harness { closed }
+        });
+        let size = cx.update(|window, _| window.viewport_size());
+        let no_active_window = cx.update(|_, app| app.active_window().is_none());
+        assert!(
+            no_active_window,
+            "the test window must stay inactive to reproduce the Linux click"
+        );
+
+        cx.simulate_click(
+            point(px(f32::from(size.width) - 23.), px(16.)),
+            Modifiers::none(),
+        );
+        assert_eq!(
+            closed.get(),
+            1,
+            "the drawn close button must run the quit flow"
+        );
+    }
 }

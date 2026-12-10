@@ -102,7 +102,8 @@ impl MojangClient {
         }
     }
 
-    #[cfg(test)]
+    /// Point the client at a different manifest. Production leaves this at Mojang's official
+    /// URL; tests and offline mirrors use it.
     pub fn with_manifest_url(mut self, url: impl Into<String>) -> Self {
         self.manifest_url = url.into();
         self

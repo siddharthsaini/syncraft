@@ -12,7 +12,7 @@ use syncraft_core::events::WorldCard;
 use syncraft_core::github::auth::LoginWait;
 use syncraft_core::models::{
     IncomingInvite, LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot,
-    ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState,
+    ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState, validate_seed,
 };
 use syncraft_core::{
     AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, RenameResult, Result,
@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::input::TextInput;
 use crate::ports::PortOwner;
 use crate::theme::Theme;
+use crate::version_picker::VersionPicker;
 
 /// How many times an expired code is regenerated before asking the user to retry.
 const MAX_CODE_REGENERATIONS: u32 = 5;
@@ -167,6 +168,8 @@ pub enum Msg {
     Created(Result<WorldRecord>),
     AddedExisting(Result<WorldRecord>),
     Renamed(Result<RenameResult>),
+    /// Changing the Minecraft version of an existing world from its Settings tab.
+    VersionChanged(Result<syncraft_core::VersionChangeResult>),
     Hosted(Result<WorldState>),
     Stopped(Result<WorldState>),
     Bridge(Result<u16>),
@@ -230,7 +233,8 @@ pub struct SyncraftApp {
     pub versions: Vec<syncraft_core::models::VersionEntry>,
     pub versions_loading: bool,
     pub include_snapshots: bool,
-    pub selected_version: Option<String>,
+    /// New world's version section: snapshot switch, release chips and exact-version field.
+    pub new_version: Entity<VersionPicker>,
     pub new_settings: NewWorldSettings,
     pub login: LoginUi,
     pub invite_auth: InviteAuthUi,
@@ -265,6 +269,8 @@ pub struct SyncraftApp {
     pub creating: bool,
     /// True while the Settings rename action is checking and publishing.
     pub renaming: bool,
+    /// True while the Settings version action is checking and publishing.
+    pub changing_version: bool,
     /// The New World page's chosen flow: a fresh world, a linked repository, or a copied folder.
     pub new_world_mode: NewWorldMode,
     pub theme_mode: ThemeMode,
@@ -292,7 +298,9 @@ pub struct SyncraftApp {
     pub link_repo_input: Entity<TextInput>,
     pub import_dir_input: Entity<TextInput>,
     pub new_ram: Entity<TextInput>,
-    pub version_input: Entity<TextInput>,
+    pub new_seed: Entity<TextInput>,
+    /// The open world's version section, used by Settings to switch it.
+    pub server_version: Entity<VersionPicker>,
     pub console_input: Entity<TextInput>,
     pub invite_github: Entity<TextInput>,
     pub server_port: Entity<TextInput>,
@@ -307,6 +315,35 @@ pub struct SyncraftApp {
 }
 
 impl SyncraftApp {
+    /// Build one version section. Its snapshot switch asks this app to reload the release list;
+    /// the component itself only owns the picked value and the exact-version field.
+    fn create_version_picker(
+        cx: &mut Context<Self>,
+        id: &'static str,
+        placeholder: &'static str,
+    ) -> Entity<VersionPicker> {
+        let app = cx.weak_entity();
+        cx.new(|cx| {
+            VersionPicker::new(
+                cx,
+                id,
+                placeholder,
+                false,
+                Rc::new(move |include, _window, cx| {
+                    // The switch lives inside this picker, so updating both pickers synchronously
+                    // would re-enter the one whose click is being handled. Defer to the next
+                    // effect turn, after that update has finished.
+                    let app = app.clone();
+                    cx.defer(move |cx| {
+                        if let Some(app) = app.upgrade() {
+                            app.update(cx, |app, cx| app.set_snapshots(include, cx));
+                        }
+                    });
+                }),
+            )
+        })
+    }
+
     pub fn new(
         core: Core,
         rt: Arc<Runtime>,
@@ -335,7 +372,7 @@ impl SyncraftApp {
         let world_ram = config.default_ram_mb.to_string();
         let device_name = config.device_name.clone();
         let force_hours = config.force_takeover_hours.to_string();
-        let mut app = Self {
+        let app = Self {
             core,
             rt,
             tx,
@@ -361,7 +398,7 @@ impl SyncraftApp {
             versions: Vec::new(),
             versions_loading: false,
             include_snapshots: false,
-            selected_version: Some("1.21.4".into()),
+            new_version: Self::create_version_picker(cx, "new-version", "e.g. 1.16.5"),
             new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
             invite_auth: InviteAuthUi::default(),
@@ -390,6 +427,7 @@ impl SyncraftApp {
             quitting: false,
             creating: false,
             renaming: false,
+            changing_version: false,
             new_world_mode: NewWorldMode::Create,
             theme_mode,
             theme,
@@ -412,7 +450,8 @@ impl SyncraftApp {
             link_repo_input: cx.new(|cx| TextInput::new(cx, "https://github.com/owner/repo", "")),
             import_dir_input: cx.new(|cx| TextInput::new(cx, "Choose a world folder…", "")),
             new_ram: cx.new(|cx| TextInput::new(cx, "4096", new_ram)),
-            version_input: cx.new(|cx| TextInput::new(cx, "e.g. 1.16.5", "")),
+            new_seed: cx.new(|cx| TextInput::new(cx, "Leave empty for a random world", "")),
+            server_version: Self::create_version_picker(cx, "server-version", "e.g. 1.21.4"),
             console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
             invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "")),
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
@@ -425,12 +464,6 @@ impl SyncraftApp {
             device_name: cx.new(|cx| TextInput::new(cx, "This device", device_name)),
             force_hours: cx.new(|cx| TextInput::new(cx, "12", force_hours)),
         };
-        app.selected_version = app
-            .versions
-            .iter()
-            .find(|v| !v.is_snapshot())
-            .map(|v| v.id.clone())
-            .or_else(|| Some("1.21.4".into()));
         cx.spawn(async move |this, cx| {
             let mut rx = rx;
             while let Some(msg) = rx.recv().await {
@@ -741,11 +774,28 @@ impl SyncraftApp {
         });
     }
 
-    pub fn set_snapshots(&mut self, include: bool) {
+    pub fn set_snapshots(&mut self, include: bool, cx: &mut Context<Self>) {
         self.include_snapshots = include;
         self.versions.clear();
         self.versions_loading = false;
+        // Both forms share the release list, so both switch immediately and show no stale chips
+        // while the reload is in flight.
+        for picker in [self.new_version.clone(), self.server_version.clone()] {
+            picker.update(cx, |picker, cx| picker.set_options(Vec::new(), include, cx));
+        }
         self.refresh_versions();
+    }
+
+    /// Push the current release list into both version sections.
+    fn sync_version_pickers(&mut self, cx: &mut Context<Self>) {
+        let versions = self.versions.clone();
+        let include_snapshots = self.include_snapshots;
+        self.new_version.update(cx, |picker, cx| {
+            picker.set_options(versions.clone(), include_snapshots, cx)
+        });
+        self.server_version.update(cx, |picker, cx| {
+            picker.set_options(versions, include_snapshots, cx)
+        });
     }
 
     pub fn refresh_versions(&mut self) {
@@ -782,8 +832,12 @@ impl SyncraftApp {
         self.confirm_force_push = false;
         self.confirm_repo_delete = false;
         self.confirm_force = false;
+        self.renaming = false;
+        self.changing_version = false;
         self.confirm_remove = None;
         self.last_invite_link = None;
+        // The Settings tab offers the same release list as New world, so both share one cache.
+        self.refresh_versions();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let core = self.core.clone();
@@ -823,11 +877,9 @@ impl SyncraftApp {
         }
         if screen == Screen::NewWorld {
             self.refresh_versions();
-            self.selected_version = Some("1.21.4".into());
-            self.version_input.update(cx, |input, cx| {
-                input.set_value("");
-                cx.notify();
-            });
+            // Keep the chosen chip, but clear a typed exact version so the form starts clean.
+            self.new_version
+                .update(cx, |picker, cx| picker.clear_typed(cx));
             self.new_world_mode = NewWorldMode::Create;
         }
         if screen == Screen::Requests {
@@ -917,15 +969,25 @@ impl SyncraftApp {
             self.set_error(Error::invalid("Pick a Minecraft version."));
             return;
         }
+        if let Err(err) = syncraft_core::models::validate_minecraft_version(&version) {
+            self.set_error(err);
+            return;
+        }
         let Some(ram) = self.new_world_ram(cx) else {
             return;
         };
+        let seed = self.new_seed.read(cx).value().trim().to_string();
+        if let Err(err) = validate_seed(&seed) {
+            self.set_error(err);
+            return;
+        }
         self.clear_error();
         self.clear_progress();
         self.creating = true;
         let core = self.core.clone();
         let tx = self.tx.clone();
-        let settings = self.new_settings.clone();
+        let mut settings = self.new_settings.clone();
+        settings.seed = seed;
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Created(
                 core.create_world_with_settings(&name, &version, ram, settings)
@@ -1023,7 +1085,10 @@ impl SyncraftApp {
         self.creating = true;
         let core = self.core.clone();
         let tx = self.tx.clone();
-        let settings = self.new_settings.clone();
+        let mut settings = self.new_settings.clone();
+        // The seed field belongs to a world generated from scratch; an imported world already
+        // has its own save.
+        settings.seed.clear();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::AddedExisting(
                 core.add_world_from_github_repo(&name, &version, ram, settings, &repo)
@@ -1058,7 +1123,8 @@ impl SyncraftApp {
         self.creating = true;
         let core = self.core.clone();
         let tx = self.tx.clone();
-        let settings = self.new_settings.clone();
+        let mut settings = self.new_settings.clone();
+        settings.seed.clear();
         let source = PathBuf::from(dir);
         self.rt.spawn(async move {
             let _ = tx.send(Msg::AddedExisting(
@@ -1070,12 +1136,7 @@ impl SyncraftApp {
     }
 
     fn new_world_version(&self, cx: &Context<Self>) -> String {
-        let typed = self.version_input.read(cx).value().trim().to_string();
-        if typed.is_empty() {
-            self.selected_version.clone().unwrap_or_default()
-        } else {
-            typed
-        }
+        self.new_version.read(cx).value(cx)
     }
 
     fn new_world_ram(&mut self, cx: &Context<Self>) -> Option<u32> {
@@ -1286,6 +1347,43 @@ impl SyncraftApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Renamed(core.rename_world(&id, &name).await));
+        });
+        cx.notify();
+    }
+
+    /// Change the open world's Minecraft version from the Settings tab. The core checks that the
+    /// version exists, refuses while a server or host lock is active, and publishes the new
+    /// `syncraft.toml` so every device hosts the same version.
+    pub fn change_world_version(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let version = self.server_version.read(cx).value(cx);
+        if let Err(err) = syncraft_core::models::validate_minecraft_version(&version) {
+            self.set_error(err);
+            return;
+        }
+        if self
+            .world
+            .as_ref()
+            .map(|world| world.record.minecraft_version.as_str())
+            == Some(version.as_str())
+        {
+            self.set_notice("Minecraft version unchanged.");
+            return;
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        self.clear_error();
+        self.changing_version = true;
+        self.begin_action("Changing Minecraft version…");
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::VersionChanged(
+                core.change_world_version(&id, &version).await,
+            ));
         });
         cx.notify();
     }
@@ -1769,7 +1867,13 @@ impl SyncraftApp {
                 // world so Members updates without leaving and reopening the tab.
                 let previous_name = self.world.as_ref().map(|world| world.config.name.clone());
                 let typed_name = self.server_name.read(cx).value().to_string();
+                let previous_version = self
+                    .world
+                    .as_ref()
+                    .map(|world| world.config.minecraft_version.clone());
+                let typed_version = self.server_version.read(cx).value(cx);
                 let mut renamed_to = None;
+                let mut version_changed_to = None;
                 if let Some(selected) = self.selected.clone()
                     && let Some(open) = self.world.as_mut()
                     && let Some(card) = worlds.iter().find(|card| card.record.repo_name == selected)
@@ -1779,6 +1883,11 @@ impl SyncraftApp {
                             && config.name != typed_name
                         {
                             renamed_to = Some(config.name.clone());
+                        }
+                        if previous_version.as_deref() == Some(typed_version.as_str())
+                            && config.minecraft_version != typed_version
+                        {
+                            version_changed_to = Some(config.minecraft_version.clone());
                         }
                         open.record.name = config.name.clone();
                         open.record.minecraft_version = config.minecraft_version.clone();
@@ -1791,6 +1900,10 @@ impl SyncraftApp {
                         input.set_value(name);
                         cx.notify();
                     });
+                }
+                if let Some(version) = version_changed_to {
+                    self.server_version
+                        .update(cx, |picker, cx| picker.select(version, cx));
                 }
                 self.worlds = worlds;
             }
@@ -2073,6 +2186,13 @@ impl SyncraftApp {
                             input.set_value(loaded_name.clone());
                             cx.notify();
                         });
+                        let loaded_version = self
+                            .world
+                            .as_ref()
+                            .map(|world| world.config.minecraft_version.clone())
+                            .unwrap_or_default();
+                        self.server_version
+                            .update(cx, |picker, cx| picker.select(loaded_version, cx));
                         self.motd.update(cx, |input, cx| {
                             input.set_value(loaded.prefs.motd.unwrap_or_default());
                             cx.notify();
@@ -2109,6 +2229,10 @@ impl SyncraftApp {
                     self.set_notice("World created. Invite friends by GitHub username.");
                     self.new_name.update(cx, |i, cx| {
                         i.set_value("");
+                        cx.notify();
+                    });
+                    self.new_seed.update(cx, |input, cx| {
+                        input.set_value("");
                         cx.notify();
                     });
                     self.refresh_worlds();
@@ -2175,6 +2299,36 @@ impl SyncraftApp {
                         self.set_notice(notice);
                     }
                     Err(err) => self.set_error(err),
+                }
+            }
+            Msg::VersionChanged(result) => {
+                self.changing_version = false;
+                self.clear_progress();
+                match result {
+                    Ok(outcome) => {
+                        let version = outcome.record.minecraft_version.clone();
+                        self.server_version
+                            .update(cx, |picker, cx| picker.select(version.clone(), cx));
+                        self.refresh_worlds();
+                        self.refresh_world();
+                        self.tab = WorldTab::Settings;
+                        self.set_notice(if let Some(detail) = outcome.detail {
+                            format!(
+                                "Minecraft version changed to {version} on this device, but the new version was not published to GitHub: {detail} Use Sync under Local changes to publish it."
+                            )
+                        } else {
+                            format!(
+                                "Minecraft version changed to {version}. The next host downloads the matching server and Java {}.",
+                                outcome.java_major
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        if err.kind == syncraft_core::ErrorKind::Conflict {
+                            self.refresh_world();
+                        }
+                        self.set_error(err);
+                    }
                 }
             }
             Msg::Hosted(result) => {
@@ -2325,13 +2479,7 @@ impl SyncraftApp {
                 match result {
                     Ok(versions) => {
                         self.versions = versions;
-                        if self.selected_version.is_none() {
-                            self.selected_version = self
-                                .versions
-                                .iter()
-                                .find(|v| !v.is_snapshot())
-                                .map(|v| v.id.clone());
-                        }
+                        self.sync_version_pickers(cx);
                     }
                     Err(err) => self.set_error(err),
                 }
@@ -2764,7 +2912,7 @@ impl SyncraftApp {
             versions: Vec::new(),
             versions_loading: false,
             include_snapshots: false,
-            selected_version: Some("1.21.4".into()),
+            new_version: Self::create_version_picker(cx, "new-version", "e.g. 1.16.5"),
             new_settings: NewWorldSettings::default(),
             login: LoginUi::default(),
             invite_auth: InviteAuthUi {
@@ -2803,6 +2951,7 @@ impl SyncraftApp {
             quitting: false,
             creating: false,
             renaming: false,
+            changing_version: false,
             new_world_mode: NewWorldMode::Create,
             theme_mode: ThemeMode::Dark,
             theme: Theme::dark(),
@@ -2837,7 +2986,8 @@ impl SyncraftApp {
                 )
             }),
             new_ram: cx.new(|cx| TextInput::new(cx, "4096", "4096")),
-            version_input: cx.new(|cx| TextInput::new(cx, "e.g. 1.16.5", "")),
+            new_seed: cx.new(|cx| TextInput::new(cx, "Leave empty for a random world", "")),
+            server_version: Self::create_version_picker(cx, "server-version", "e.g. 1.21.4"),
             console_input: cx.new(|cx| TextInput::new(cx, "say hello, list, stop…", "")),
             invite_github: cx.new(|cx| TextInput::new(cx, "GitHub username", "charlie")),
             server_port: cx.new(|cx| TextInput::new(cx, "25565", "25565")),
@@ -2900,6 +3050,28 @@ impl SyncraftApp {
             })
             .collect();
         app.performance = Some(snapshot);
+        // The demo has no live Mojang manifest; seed the release list the version sections show.
+        let versions: Vec<syncraft_core::models::VersionEntry> = [
+            "26.4", "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.9",
+            "1.21.8", "1.21.7", "1.21.6",
+        ]
+        .into_iter()
+        .map(|id| syncraft_core::models::VersionEntry {
+            id: id.into(),
+            kind: "release".into(),
+            release_time: String::new(),
+            url: String::new(),
+        })
+        .collect();
+        app.versions = versions.clone();
+        app.new_version.update(cx, |picker, cx| {
+            picker.set_options(versions.clone(), false, cx);
+            picker.select("26.4", cx);
+        });
+        app.server_version.update(cx, |picker, cx| {
+            picker.set_options(versions, false, cx);
+            picker.select("1.21.4", cx);
+        });
         match scene {
             "login" => {
                 app.user = None;
