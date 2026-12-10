@@ -626,6 +626,7 @@ mod tests {
         assert!(install.java.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn tar_internal_symlinks_are_created() {
         let dir = tempfile::tempdir().unwrap();
@@ -690,6 +691,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn tar_writes_through_a_symlink_are_rejected() {
         let dir = tempfile::tempdir().unwrap();

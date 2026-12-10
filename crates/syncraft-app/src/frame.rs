@@ -1,7 +1,7 @@
-//! The glass look's frame, from Horizon Offline Launcher's `frame.rs` (MIT): the sidebar plate
-//! with the worlds, the top bar's glass tab strip, the player's chip, Settings and the menus they
-//! open. Sizes and motion are the design's: a 248 px sidebar 14 px from the window's edges, a
-//! top bar padded 32 px across and 14 px down, a 4 px glass strip around 36 px tabs.
+//! The glass look's frame: the sidebar plate with the worlds, the top bar's glass tab strip, the
+//! player's chip, Settings and the menus they open. Sizes and motion follow the glass
+//! proportions: a 248 px sidebar 14 px from the window's edges, a top bar padded 32 px across and
+//! 14 px down, a 4 px glass strip around 36 px tabs.
 
 use gpui::{Context, Div, FontWeight, ObjectFit, Transformation, Window, div, img, prelude::*, px};
 use syncraft_core::models::ServerPhase;
@@ -364,7 +364,7 @@ impl SyncraftApp {
             )
     }
 
-    /// The menu under the player's chip (`Switch player` in the reference): the account, its
+    /// The menu under the player's chip (`Switch player` in the design): the account, its
     /// settings and Sign out.
     pub fn glass_account_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         if !self.account_menu_open {

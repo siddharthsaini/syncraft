@@ -1,15 +1,12 @@
-//! The glass look: Horizon Offline Launcher's current launcher design (`docs/design-system.md`,
-//! "Glass" in the original launcher repository, MIT). Frosted plates, white text at a few
-//! opacities, one accent, Geist for the interface and Bricolage Grotesque for the names, the
-//! design's sizes and its motion.
+//! The glass look is inspired by Horizon Offline Launcher's Glass design (MIT). Frosted plates,
+//! white text at a few opacities, one accent, Geist for the interface and Bricolage Grotesque for
+//! the names.
 //!
-//! The reference draws each plate from the pixel sunset behind it, blurred and tinted. Syncraft
-//! deliberately has no sunset scene: the page is the flat colour the reference paints before its
-//! scene, and a plate is the same tint mixed over it. Every size, colour, radius and animation is
-//! the design's.
+//! The design tints each plate from the pixel sunset behind it, blurred and mixed. Syncraft has no
+//! sunset scene: the page is the flat colour the design paints before its scene, and a plate is
+//! the same tint mixed over it. The sizes, colours, radii and animations follow the design.
 //!
-//! Also here: the hover fades and the switch's slide (the design's `transition-colors` and
-//! `duration-200`), inspired by the launcher's `glass_ui.rs` and `motion.rs`.
+//! Also here: the hover fades and the switch's slide, part of the same look.
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Div, ElementId, FontWeight, Hsla,
@@ -25,7 +22,7 @@ pub const TINT: f32 = 0.06;
 pub const BLUR: f32 = 24.;
 /// The page before the (absent) scene.
 pub const PAGE: u32 = 0x0a0919;
-/// The light look's page: the dawn the reference washes with white, without its scene.
+/// The light look's page: the dawn the design washes with white, without its scene.
 pub const LIGHT_PAGE: u32 = 0xf2f1f7;
 /// The dark text on a light accent, and on the white buttons.
 pub const ON_LIGHT: u32 = 0x100a1f;

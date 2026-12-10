@@ -4,8 +4,7 @@ use gpui::{App, AssetSource, Result, SharedString};
 
 pub const LOGO_MAIN: &str = "logos/logo-main.png";
 
-// Bundled under the SIL Open Font License; licences sit beside the files. Geist and Bricolage's
-// display and heading cuts come from Horizon Offline Launcher's `horizon-theme` crate (MIT).
+// Bundled under the SIL Open Font License; licences sit beside the files.
 pub const FONT_BRICOLAGE_REGULAR: &[u8] = include_bytes!("../fonts/BricolageGrotesque-Regular.ttf");
 pub const FONT_BRICOLAGE_MEDIUM: &[u8] = include_bytes!("../fonts/BricolageGrotesque-Medium.ttf");
 pub const FONT_BRICOLAGE_SEMIBOLD: &[u8] =
@@ -40,8 +39,7 @@ pub fn install_fonts(cx: &App) {
         .expect("bundled Syncraft fonts");
 }
 
-/// The glass look's Hugeicons (MIT, `icons/glass/LICENSE-hugeicons.txt`): the ones the design's
-/// mockup uses, stroked 1.6 in the text colour.
+/// The glass look's Hugeicons (MIT, `icons/glass/LICENSE-hugeicons.txt`): the ones the design uses, stroked 1.6 in the text colour.
 macro_rules! glass_icons {
     ($($name:literal),* $(,)?) => {
         pub const GLASS_ICON_NAMES: &[&str] = &[$($name),*];

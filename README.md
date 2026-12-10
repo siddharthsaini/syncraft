@@ -461,7 +461,7 @@ contributions are recorded in [`NOTICE`](NOTICE).
 ## Docs
 
 - [`docs/FINDINGS.md`](docs/FINDINGS.md) — verified API behavior, deviations and blockers
-- [`docs/UI-REFERENCE.md`](docs/UI-REFERENCE.md) — the Horizon Glass design reference
+- [`docs/UI-REFERENCE.md`](docs/UI-REFERENCE.md) — glass UI inspiration and implementation notes
 - [`docs/SKILLS.md`](docs/SKILLS.md) — project-scoped agent skills
 - [`docs/RELEASE-1.1.0.md`](docs/RELEASE-1.1.0.md) — the menu bar service release notes
 - [`crates/syncraft-rune/README.md`](crates/syncraft-rune/README.md) — the experimental Rune frontend

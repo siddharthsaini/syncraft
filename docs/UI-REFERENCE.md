@@ -1,26 +1,14 @@
 # UI reference
 
-Syncraft's GPUI shell is inspired by **Horizon Offline Launcher's Glass look**, the design the
-launcher has drawn since 1.4.x. The original launcher design is external and intentionally
-untracked:
-
-```text
-the original launcher repository
-```
-
-It is pinned at `280c0ed` from
-<https://github.com/the original launcher repository> (MIT). The design's own description lives
-in that repository at `docs/design-system.md` ("Glass"); the launcher design that inspired this UI
-is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (motion),
-`frame.rs` (sidebar, top bar, account menu), `glass_home.rs` (the Home head) and
-`glass_home_tabs.rs` (the tabbed panel).
-
-`reference/` is in `.gitignore`; it is not part of the Syncraft build.
+Syncraft's visual language is inspired by **Horizon Offline Launcher's Glass look** (MIT), the
+design the launcher has drawn since 1.4.x. The UI is adapted to Syncraft's own screens, data and
+motion; the launcher's pixel-sunset scene is deliberately not drawn. The glass implementation lives
+in `crates/syncraft-app/src`.
 
 ## The look
 
 - The page is the scene's base colour (`#0a0919` dark, a washed light page for the light
-  appearance). **The design's pixel-sunset scene is deliberately not drawn**, as requested.
+  appearance). **The design's pixel-sunset scene is deliberately not drawn.**
 - The frosted look is the default (Settings → Appearance → **Frosted glass** turns it off). The
   window itself becomes transparent and, when Blur is above 0, takes a native blurred backdrop;
   the page is a translucent accent tint and the plates take a 1 px light edge and a top sheen.
@@ -75,7 +63,7 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
 - macOS and Windows keep their native window frame, title bar and controls; the app draws none.
 - Linux hands the frame to the app when the compositor has no server-side decorations to give and
   GPUI reports client-side decorations instead. Syncraft then draws the design's title bar
-  (`launcher/src/titlebar.rs`, implemented in `crates/syncraft-app/src/chrome.rs`): 32 px tall, the
+  (implemented in `crates/syncraft-app/src/chrome.rs`): 32 px tall, the
   16 px mark and "Syncraft" on the left, and three 46 px controls on the right — minimize,
   maximize/restore (a square that doubles when the window is zoomed) and close, which turns red
   under the pointer and is the app's own on Wayland. Close calls the close-to-menu-bar path
@@ -162,8 +150,7 @@ for older installs but no longer change the look.
 - GitHub and Discord marks: Simple Icons (CC0 1.0,
   `crates/syncraft-app/icons/glass/LICENSE-simple-icons.md`); the marks remain
   trademarks of their owners.
-- Horizon Offline Launcher: MIT; the UI code is marked with its source module in each file's
-  doc comment.
+- The glass UI is inspired by Horizon Offline Launcher (MIT).
 
 ## Screenshots
 

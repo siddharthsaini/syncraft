@@ -1,7 +1,6 @@
-//! Syncraft's pages in Horizon Offline Launcher's glass look: the same plates, type, radii,
-//! spacing and motion as the reference (`docs/design-system.md`, "Glass"), over Syncraft's own
-//! worlds, servers and GitHub account. The sunset scene behind the reference is deliberately not
-//! drawn; the page is the colour the reference paints first.
+//! Syncraft's pages in the glass look, inspired by Horizon Offline Launcher (MIT): the same
+//! plates, type, radii, spacing and motion, over Syncraft's own worlds, servers and GitHub
+//! account. The sunset scene is deliberately not drawn; the page is the flat colour under it.
 
 use gpui::{
     AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla,

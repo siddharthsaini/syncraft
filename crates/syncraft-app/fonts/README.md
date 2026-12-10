@@ -1,6 +1,6 @@
 # Bundled fonts
 
-These files are bundled from Horizon Offline Launcher's `horizon-theme` bundle:
+These files are bundled under the SIL Open Font License:
 
 - Bricolage Grotesque (Regular, Medium, SemiBold, Bold)
 - Bricolage Grotesque Display (Bold, SemiBold)

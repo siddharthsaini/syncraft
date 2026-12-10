@@ -265,10 +265,8 @@ Verified against the actual crate source and by running in-process tests:
 ## GPUI Fast UI (primary) and Rune (experimental)
 
 - The primary client is `crates/syncraft-app`, built on **GPUI Fast** 0.1.20 (`gpui-fast` and
-  `gpui-fast-platform`). The reference implementations inspected for this pass are
-  `longbridge/gpui-fast` and `the original launcher repository`. The original launcher repository is at
-  `the original launcher repository`, is used only as design inspiration.
-  The visual language is inspired by Horizon's **Glass** look: a 248 px glass sidebar, a top bar
+  `gpui-fast-platform`). The primary implementation reference is `longbridge/gpui-fast`.
+  The visual language is inspired by Horizon Offline Launcher's **Glass** look: a 248 px glass sidebar, a top bar
   of glass page tabs and the account chip, frosted plates, Geist and Bricolage Grotesque, one accent
   and the design's 150/200 ms eased motion. The design's pixel-sunset scene is deliberately
   not drawn; the frosted look (translucent panels over a see-through, natively blurred window) is

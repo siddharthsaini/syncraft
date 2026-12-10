@@ -1,5 +1,5 @@
-//! Syncraft's view of Horizon Offline Launcher's glass look (`docs/design-system.md`, "Glass").
-//! The tokens and components live in [`crate::glass`]; this is the per-frame copy of the look the
+//! Syncraft's view of the glass look.
+//! The tokens and components live in [`crate::glass`]; this is the per-frame view of the look the
 //! text fields and the older helpers read.
 //!
 //! Syncraft draws the glass look in both appearances: dark over [`glass::PAGE`], light over its

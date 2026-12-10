@@ -39,8 +39,7 @@ permission notice for them is preserved here:
 
 Third-party components keep their own licenses:
 
-  - The glass UI is inspired by Horizon Offline Launcher (MIT); attribution
-    is kept in the source comments under crates/syncraft-app/src.
+  - The glass UI is inspired by Horizon Offline Launcher (MIT).
   - crates/syncraft-app/icons/glass: Hugeicons Free (MIT), see
     LICENSE-hugeicons.txt; the GitHub and Discord marks are from Simple Icons
     (CC0 1.0), see LICENSE-simple-icons.md.

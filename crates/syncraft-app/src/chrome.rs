@@ -1,8 +1,8 @@
 //! The window chrome the app draws when the platform hands the window's frame to it: Wayland
 //! compositors that leave the frame to the client instead of drawing server-side decorations. It
-//! is Horizon Offline Launcher's `titlebar.rs` (MIT), whose frame inspired Syncraft's `frame.rs`: a
-//! 32 px bar with the mark and the name, the window menu on a right click, minimize, maximize and
-//! close, and the edge handles without which a client-decorated window cannot be resized.
+//! is inspired by Horizon Offline Launcher's titlebar (MIT): a 32 px bar with the mark and the
+//! name, the window menu on a right click, minimize, maximize and close, and the edge handles
+//! without which a client-decorated window cannot be resized.
 //!
 //! macOS and Windows keep their native chrome, so nothing is drawn there. `SYNCRAFT_CLIENT_CHROME`
 //! draws the bar anyway, which is how the Linux chrome is rendered and reviewed on a Mac.
