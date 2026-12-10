@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! End-to-end coverage for the Java runtime archive extraction that hosting performs on Linux.
 //!
 //! Temurin's Linux JRE archives duplicate the `legal/` licence files as *relative symbolic links*
