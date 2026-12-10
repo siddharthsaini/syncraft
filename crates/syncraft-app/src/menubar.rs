@@ -282,6 +282,8 @@ impl MenubarController {
     /// the process reads as a menu bar utility; opening the window restores both.
     pub fn window_closed(&self, cx: &mut App) {
         self.refresh_menu_soon();
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
         #[cfg(target_os = "macos")]
         cx.defer(|cx| {
             if cx.windows().is_empty() {

@@ -10,13 +10,13 @@
 
 use std::time::Duration;
 
-use gpui::{App, Context, Div, FontWeight, Window, div, prelude::*, px};
+use gpui::{App, Context, Div, FontWeight, KeyBinding, Window, div, prelude::*, px};
 
 use crate::glass::{self as g, ink, radius};
 use crate::state::{Msg, SyncraftApp};
 
 #[cfg(target_os = "macos")]
-use gpui::{KeyBinding, Menu, MenuItem};
+use gpui::{Menu, MenuItem};
 
 /// The app's Quit command: the macOS menu's `Quit Syncraft` (⌘Q) and Ctrl+Q on the other
 /// platforms.
