@@ -44,3 +44,5 @@ Third-party components keep their own licenses:
   - crates/syncraft-app/icons/glass: Hugeicons Free (MIT), see
     LICENSE-hugeicons.txt; the GitHub and Discord marks are from Simple Icons
     (CC0 1.0), see LICENSE-simple-icons.md.
+  - The menu bar service uses tray-icon and muda (MIT OR Apache-2.0),
+    Copyright the Tauri Programme within The Commons Conservancy.

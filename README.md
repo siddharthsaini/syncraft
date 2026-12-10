@@ -77,6 +77,11 @@ no Electron, no webview, no telemetry.
   light or dark appearance, five accents, optional frosted glass with transparency and blur, and a
   Linux window frame drawn by the app. A single keychain entry stores the session, and quitting
   while hosting saves and pushes before the app closes.
+- **Keeps hosting from the menu bar.** Closing the window does not stop the world. Syncraft drops
+  the GPUI window, keeps the server and its iroh bridge running, and shows a menu bar icon with the
+  live status, Start/Stop/Restart, **Open servers**, **Open settings**, **Open data folder** and
+  **Quit Syncraft**. On macOS the Dock icon goes away while the window is closed; a real Quit
+  (⌘Q, Ctrl+Q, the tray item, or Force Quit) leaves no background process behind.
 - **Private by default.** No telemetry, no hosted backend, no webview and no client secret in the
   binary. Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 
@@ -149,8 +154,10 @@ Syncraft never asks for a Minecraft password.
    save and releases the lock by pushing to GitHub.
 
 > [!NOTE]
-> Quitting or closing the window while hosting asks first, then stops the server and waits up to
-> 90 seconds for the save and push to finish.
+> Closing the window keeps the server hosting in the menu bar; it does not stop anything. To stop
+> hosting and leave, choose **Quit Syncraft** (⌘Q on macOS, Ctrl+Q elsewhere, or Quit from the menu
+> bar). With the window open Syncraft asks first when a server is running; from the menu bar it saves
+> and pushes the world and waits up to 90 seconds before leaving.
 
 ### 5. Invite a friend
 
@@ -227,7 +234,9 @@ commits, so a failed release cannot lose the only copy of a save. Renaming a wor
 - **Linux** system packages: `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`,
   `libfontconfig1-dev`, `libx11-dev`, `libx11-xcb-dev`, `libxcursor-dev`, `libxi-dev`,
   `libxrandr-dev`, `libxinerama-dev`, `libvulkan1`, `libvulkan-dev`, `mesa-vulkan-drivers`,
-  `libasound2-dev`, `pkg-config`.
+  `libasound2-dev`, `pkg-config`. The menu bar icon uses StatusNotifierItem over D-Bus; GNOME needs
+  the AppIndicator extension (KDE, Xfce and most status bars support it out of the box). Without a
+  tray host, closing the window falls back to the old quit flow.
 - **macOS** and **Windows** need nothing beyond Syncraft, Git and Minecraft. macOS builds use
   precompiled shaders (`runtime_shaders`), so Xcode's Metal compiler is not required.
 
@@ -319,7 +328,7 @@ syncraft/
                           # Java archive extraction, add-existing, local-changes,
                           # server-properties, session vault
   crates/syncraft-app/    # primary GPUI Fast client
-    src/main.rs frame.rs chrome.rs quit.rs state.rs ui.rs version_picker.rs input.rs theme.rs
+    src/main.rs menubar.rs frame.rs chrome.rs quit.rs state.rs ui.rs version_picker.rs input.rs theme.rs
   crates/syncraft-rune/   # experimental Rune frontend, separate workspace
   docs/FINDINGS.md        # verified API facts, deviations, acceptance evidence
   docs/screens/           # deterministic headless renders
@@ -436,10 +445,11 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
 
 ## Status
 
-Version **1.0.0 (beta)** covers milestones M0–M8. The core is exercised end to end against local bare
-repositories, a headless scene suite and wiremock contract tests for the GitHub API. Live browser
-authorization, real collaborator invitations and the full two-machine host/join run still need a
-manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md) lists exactly what is unverified.
+Version **1.1.0 (beta)** adds the background menu bar service on top of milestones M0–M8. The core
+is exercised end to end against local bare repositories, a headless scene suite and wiremock
+contract tests for the GitHub API. Live browser authorization, real collaborator invitations and
+the full two-machine host/join run still need a manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md)
+lists exactly what is unverified.
 
 Out of scope for v1: Bedrock, Paper/Fabric/Forge, mods, installers, auto-update, a hosted backend,
 JRE sandboxing, telemetry, history squashing, heartbeat stale-lock detection, mid-session snapshots
@@ -453,4 +463,5 @@ contributions are recorded in [`NOTICE`](NOTICE).
 - [`docs/FINDINGS.md`](docs/FINDINGS.md) — verified API behavior, deviations and blockers
 - [`docs/UI-REFERENCE.md`](docs/UI-REFERENCE.md) — the Horizon Glass design reference
 - [`docs/SKILLS.md`](docs/SKILLS.md) — project-scoped agent skills
+- [`docs/RELEASE-1.1.0.md`](docs/RELEASE-1.1.0.md) — the menu bar service release notes
 - [`crates/syncraft-rune/README.md`](crates/syncraft-rune/README.md) — the experimental Rune frontend

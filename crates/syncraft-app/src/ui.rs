@@ -3750,12 +3750,17 @@ impl Render for SyncraftApp {
             .bg(root_background)
             .child(g::app_background());
         // On a Wayland compositor that leaves the frame to the client, the title bar and the
-        // resize handles are the app's to draw. Close runs the quit flow directly (see
-        // `crate::chrome::render`), while the same flow is also reachable from ⌘Q and the native
-        // window button.
-        if let Some(bar) =
-            crate::chrome::render(window, cx.listener(|this, _, _, _| this.request_quit()))
-        {
+        // resize handles are the app's to draw. Close runs the app's close-to-menu-bar path
+        // directly (see `crate::chrome::render`); ⌘Q/Ctrl+Q and the tray's Quit are the ways to
+        // end the process.
+        if let Some(bar) = crate::chrome::render(
+            window,
+            cx.listener(|this, _, window, cx| {
+                if !this.close_or_quit(window, cx) {
+                    this.request_quit();
+                }
+            }),
+        ) {
             root = root.child(bar);
         }
         if self.screen == Screen::Login {

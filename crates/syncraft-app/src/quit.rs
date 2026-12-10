@@ -1,12 +1,16 @@
-//! Quitting: Cmd+Q on macOS and the window's close button everywhere ask first when a server is
-//! still hosting, stop it gracefully, and only then leave. The confirmation is the only modal in
-//! the glass look: a scrim, the world the server serves, and Back or Quit. The module owns the
-//! quit command, the close hook every platform calls, and the shutdown that runs before
-//! `App::quit`.
+//! Quitting: Cmd+Q on macOS, Ctrl+Q on Windows and Linux, and the tray's Quit item ask first
+//! when a server is still hosting, stop it gracefully, and only then leave. Closing the window is
+//! not quitting any more: it drops the GPUI window and leaves the menu bar service
+//! ([`crate::menubar`]) hosting in the background. Force quitting the process ends both, because
+//! they are one process.
+//!
+//! The confirmation is the only modal in the glass look: a scrim, the world the server serves,
+//! and Back or Quit. The module owns the quit command, the close hook every platform calls, and
+//! the shutdown that runs before `App::quit`.
 
 use std::time::Duration;
 
-use gpui::{App, Context, Div, Entity, FontWeight, Window, div, prelude::*, px};
+use gpui::{App, Context, Div, FontWeight, Window, div, prelude::*, px};
 
 use crate::glass::{self as g, ink, radius};
 use crate::state::{Msg, SyncraftApp};
@@ -14,8 +18,8 @@ use crate::state::{Msg, SyncraftApp};
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, Menu, MenuItem};
 
-/// The app's Quit command: the macOS menu's `Quit Syncraft` (⌘Q), and what the window's own close
-/// button dispatches.
+/// The app's Quit command: the macOS menu's `Quit Syncraft` (⌘Q) and Ctrl+Q on the other
+/// platforms.
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = syncraft, no_json)]
 pub struct Quit;
@@ -23,38 +27,94 @@ pub struct Quit;
 /// How long quitting waits for the servers to save and stop before leaving anyway.
 const SHUTDOWN: Duration = Duration::from_secs(90);
 
-/// Install the app-level half of quitting: the macOS menu and ⌘Q, and the listener that runs the
-/// flow. The window's own close hook is [`SyncraftApp::install_close_hook`].
-pub fn install(cx: &mut App, app: &Entity<SyncraftApp>) {
+/// Install the app-level quit paths. The listeners are global, not attached to a window, because
+/// the window can be closed and reopened while the process keeps running.
+pub fn install(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
     #[cfg(target_os = "macos")]
     {
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus([Menu::new("Syncraft").items([MenuItem::action("Quit Syncraft", Quit)])]);
     }
-    let app = app.downgrade();
-    cx.on_action(move |_: &Quit, cx: &mut App| {
-        if let Some(app) = app.upgrade() {
-            app.update(cx, |app, _| app.request_quit());
+    cx.on_action(move |_: &Quit, cx: &mut App| request(cx));
+
+    // A platform-level quit that bypasses our action (for example macOS's own terminate path)
+    // still gets the graceful shutdown before the process ends. The explicit flows already stop
+    // the servers first, so this is a no-op there.
+    let subscription = cx.on_app_quit(|cx| {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if let Some(controller) = crate::menubar::controller(cx) {
+            let shared = controller.shared();
+            let core = shared.core().clone();
+            shared.runtime().spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(90), core.shutdown()).await;
+                let _ = done_tx.send(());
+            });
+        } else {
+            let _ = done_tx.send(());
+        }
+        async move {
+            let _ = done_rx.await;
         }
     });
+    subscription.detach();
+}
+
+/// The Quit action, the tray's Quit entry and any platform quit request all come here. With a
+/// window open the normal confirmation runs; with only the menu bar left, stop the servers and
+/// leave directly because there is no surface to ask on.
+pub fn request(cx: &mut App) {
+    if let Some(handle) = cx.windows().first().copied()
+        && let Some(handle) = handle.downcast::<SyncraftApp>()
+        && handle.update(cx, |app, _, _| app.request_quit()).is_ok()
+    {
+        return;
+    }
+    if let Some(controller) = crate::menubar::controller(cx) {
+        controller.quit_now(cx);
+    } else {
+        cx.quit();
+    }
 }
 
 impl SyncraftApp {
-    /// Own the platform's window close: refuse it, and let the quit flow decide between the
-    /// confirmation and leaving. Every platform calls this for the window manager's own close
-    /// (⌘W, Alt+F4, the red traffic light). The app-drawn Linux title bar calls `request_quit`
-    /// directly from its close button instead.
+    /// Own the platform's window close. With a menu bar service available the window is removed
+    /// and the process keeps hosting; without one (or while the tray is unavailable) the old quit
+    /// flow runs so closing never strands an invisible process. Every platform calls this for the
+    /// window manager's own close (⌘W, Alt+F4, the red traffic light); the app-drawn Linux title
+    /// bar calls [`Self::close_or_quit`] from its close button.
     pub fn install_close_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let Some(app) = app.upgrade() else {
                 return true;
             };
-            // Keep the window: the app leaves through the quit flow, not through this close, and
-            // once the shutdown has started the window stays up until it finishes.
+            if app.update(cx, |app, cx| app.close_or_quit(window, cx)) {
+                return true;
+            }
             app.update(cx, |app, _| app.request_quit());
             false
         });
+    }
+
+    /// The close-button path shared by the native close hook and the Linux title bar. Returns
+    /// `true` when the window should close into the menu bar.
+    pub fn close_or_quit(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        if self.quitting {
+            window.remove_window();
+            return true;
+        }
+        let Some(controller) = crate::menubar::controller(cx) else {
+            return false;
+        };
+        if !controller.available() {
+            return false;
+        }
+        controller.window_closed(cx);
+        window.remove_window();
+        true
     }
 
     /// Ask to quit: when a server is still hosting, this opens the confirmation instead of

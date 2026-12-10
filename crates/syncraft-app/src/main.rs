@@ -9,6 +9,7 @@ mod chrome;
 mod frame;
 mod glass;
 mod input;
+mod menubar;
 mod ports;
 mod quit;
 mod state;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, QuitMode};
 use gpui_platform::application;
 use syncraft_core::github::auth::NoopTokenStore;
 use syncraft_core::github::auth::TokenStore;
@@ -161,7 +162,7 @@ fn run_headless(
     Ok(())
 }
 
-fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+pub(crate) fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     let image =
         image::load_from_memory(include_bytes!("../logo/icon-dark/macos/AppIcon512.png")).ok()?;
     Some(std::sync::Arc::new(image.to_rgba8()))
@@ -201,8 +202,8 @@ fn main() {
         }
     };
     let runtime = Arc::new(runtime);
-    let (tx, rx) = unbounded_channel::<Msg>();
     if let (Some(scene), Some(snap)) = (scene.clone(), snap.clone()) {
+        let (tx, rx) = unbounded_channel::<Msg>();
         if let Err(err) = run_headless(scene, snap, core, runtime, tx, rx) {
             eprintln!("Syncraft snapshot failed: {err:#}");
             std::process::exit(1);
@@ -215,41 +216,16 @@ fn main() {
     let startup_preset = startup_config.theme_preset;
     let startup_font = startup_config.font;
 
-    let event_core = core.clone();
-    let event_tx = tx.clone();
-    runtime.spawn(async move {
-        use tokio::sync::broadcast::error::RecvError;
-        let mut events = event_core.events();
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    if event_tx.send(Msg::Event(event)).is_err() {
-                        break;
-                    }
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "UI event listener lagged; continuing");
-                }
-                Err(RecvError::Closed) => break,
-            }
-        }
-    });
-    let poll_core = core.clone();
-    let poll_tx = tx.clone();
-    runtime.spawn(async move {
-        loop {
-            let (_, worlds) = tokio::join!(
-                poll_core.refresh_invites(),
-                poll_core.refresh_all_remote_states()
-            );
-            if poll_tx.send(Msg::Worlds(worlds)).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(8)).await;
-        }
-    });
+    // The core, the hosting servers and the menu bar outlive every window. A window only
+    // subscribes to this shared background through its message sender.
+    let shared = menubar::Shared::new(core, runtime);
+    menubar::forward_events(shared.clone());
+    menubar::poll_worlds(shared.clone());
 
     application().with_assets(Assets).run(move |cx: &mut App| {
+        // Closing the last window is a request to live in the menu bar, not to quit. The platform
+        // quit paths (⌘Q, Ctrl+Q, the tray's Quit) call `App::quit` explicitly instead.
+        cx.set_quit_mode(QuitMode::Explicit);
         install_fonts(cx);
         let theme = Theme::for_prefs(
             startup_theme,
@@ -259,50 +235,11 @@ fn main() {
             startup_font,
         );
         cx.set_global(theme);
-        let app = if let Some(scene) = scene.clone() {
-            let core = core.clone();
-            let runtime = runtime.clone();
-            let tx = tx.clone();
-            cx.new(|cx| SyncraftApp::demo(&scene, core, runtime, tx, rx, cx))
-        } else {
-            let core = core.clone();
-            let runtime = runtime.clone();
-            let tx = tx.clone();
-            cx.new(|cx| SyncraftApp::new(core, runtime, tx, rx, cx))
-        };
-        if !app.read(cx).demo {
-            app.update(cx, |app, _| app.bootstrap());
-        }
-        // macOS needs its own Quit item and ⌘Q; every platform needs the close button routed
-        // through the same confirmation.
-        quit::install(cx, &app);
-        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.0), px(600.0))),
-                    app_id: Some("syncraft".into()),
-                    icon: app_icon(),
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Syncraft".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    focus: true,
-                    show: true,
-                    ..Default::default()
-                },
-                |_window, cx| {
-                    let _ = cx;
-                    app
-                },
-            )
-            .expect("open Syncraft window");
-        window
-            .update(cx, |app, window, cx| app.install_close_hook(window, cx))
-            .ok();
-        cx.activate(true);
+        let controller = menubar::install(cx, shared.clone());
+        // macOS needs its own Quit item and ⌘Q; Windows and Linux get Ctrl+Q. The listener is
+        // app-level so it also works after the window has been closed and reopened.
+        quit::install(cx);
+        controller.open_window(cx, Some(menubar::OpenScreen::Servers));
     });
 }
 

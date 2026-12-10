@@ -3234,6 +3234,20 @@ impl Core {
         self.inner.servers.lock().await.keys().cloned().collect()
     }
 
+    /// Every server this device currently supervises, with the last status emitted for it. A
+    /// menu bar (or any other view without a world screen) needs one small snapshot rather than a
+    /// full remote world read per hosted world.
+    pub async fn hosted_servers(&self) -> Vec<(String, ServerStatus)> {
+        let servers = self.inner.servers.lock().await;
+        let last = self.inner.last_server.read().await;
+        let mut hosted: Vec<(String, ServerStatus)> = servers
+            .keys()
+            .map(|world| (world.clone(), last.get(world).cloned().unwrap_or_default()))
+            .collect();
+        hosted.sort_by(|a, b| a.0.cmp(&b.0));
+        hosted
+    }
+
     pub async fn open_data_folder(&self) -> Result<()> {
         open::that(self.inner.paths.root()).map_err(|e| {
             Error::storage(format!(

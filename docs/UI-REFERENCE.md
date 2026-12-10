@@ -78,9 +78,10 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
   (`launcher/src/titlebar.rs`, implemented in `crates/syncraft-app/src/chrome.rs`): 32 px tall, the
   16 px mark and "Syncraft" on the left, and three 46 px controls on the right — minimize,
   maximize/restore (a square that doubles when the window is zoomed) and close, which turns red
-  under the pointer and is the app's own on Wayland. Close calls the quit flow directly
-  (`quit::request_quit`) instead of dispatching an action: Linux can deliver the click before it
-  reports the window as keyboard-focused, and an app action with no active window is dropped. The
+  under the pointer and is the app's own on Wayland. Close calls the close-to-menu-bar path
+  directly (`SyncraftApp::close_or_quit`) instead of dispatching an action: Linux can deliver the
+  click before it reports the window as keyboard-focused, and an app action with no active window
+  is dropped. Without a working tray icon the same path falls back to the quit flow. The
   bar is the window's drag region: a left press moves the window, a double click zooms it and a
   right press opens the window menu. A 5 px border of resize handles gives back the edges of a
   client-decorated frame, minus the edges the compositor has tiled. Where a compositor does draw
@@ -88,15 +89,35 @@ is `launcher/src/glass_ui.rs` (components), `glass.rs` (plates), `motion.rs` (mo
 - `SYNCRAFT_CLIENT_CHROME=1` draws the bar anyway, on macOS and in headless renders: that is how
   `docs/screens/window-chrome.png` is made and how the Linux chrome is reviewed on a Mac.
 
+## Closing and the menu bar
+
+- Closing the window is not quitting. The window, its view and its renderer are removed, while the
+  process keeps the core, the Minecraft server, the iroh bridges and the menu bar icon alive.
+  macOS also switches to an accessory app, so the Dock icon and app menu go away.
+- The menu bar dropdown shows the hosted worlds and their phase; Stop server and Restart server
+  (per-world submenus when several are hosted); Start hosting for local worlds; Copy join address
+  while a guest bridge runs; Open servers, Open settings and Open data folder; the signed-in
+  account; and Quit Syncraft. The service is `crates/syncraft-app/src/menubar.rs`.
+- The menu icon is a template Syncraft mark on macOS and the full app mark on Windows and Linux
+  (whose taskbars and panels do not template icons). Linux uses StatusNotifierItem over D-Bus;
+  GNOME needs the AppIndicator extension to show it.
+- Closing while no tray host exists falls back to the old quit flow, so the app never becomes an
+  invisible background process.
+
 ## Quitting
 
-- Quit is ⌘Q on macOS and the window's close button on every platform. When a server is still
-  hosting, either one asks first: a scrim over the window and the only modal in the look, "Quit
-  Syncraft?", naming the world, saying the world is saved and pushed to GitHub and players are
-  disconnected, with **Back** and **Quit** (`crates/syncraft-app/src/quit.rs`).
+- Quit is ⌘Q on macOS, Ctrl+Q on Windows and Linux, the app menu's "Quit Syncraft" on macOS, and
+  Quit Syncraft in the tray menu. Closing the window is not one of these. When a server is still
+  hosting, quitting with a window open asks first: a scrim over the window and the only modal in
+  the look, "Quit Syncraft?", naming the world, saying the world is saved and pushed to GitHub and
+  players are disconnected, with **Back** and **Quit** (`crates/syncraft-app/src/quit.rs`). The
+  tray's Quit with no window saves and leaves without a dialog because there is no surface to ask
+  on.
 - **Quit** stops the servers and the client bridges (`Core::shutdown`, the core's quit
   hook) and waits up to 90 s for the save and push; the dialog says it is stopping. With nothing
   hosted there is nothing to ask, and the app leaves at once.
+- The app and the menu bar are one process. ⌘Q/Ctrl+Q, the tray's Quit and an OS Force Quit all
+  remove both. Force Quit cannot run the graceful save.
 - macOS had no app menu, so ⌘Q did nothing at all; quitting installs the app menu's
   "Quit Syncraft" (⌘Q) and binds the same action.
 

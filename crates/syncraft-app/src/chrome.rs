@@ -50,8 +50,8 @@ pub fn height(window: &Window) -> f32 {
 
 /// The title bar: the mark and the name in a drag region, then the window's controls. The whole
 /// bar is the drag region of a native title bar, so it starts a window move on a left press (a
-/// double click zooms) and shows the window menu on a right press. `on_close` is the app's quit
-/// flow: it runs directly instead of through an action dispatch, so the button works whichever
+/// double click zooms) and shows the window menu on a right press. `on_close` is the app's close
+/// handler: it runs directly instead of through an action dispatch, so the button works whichever
 /// window the platform considers active.
 pub fn render(
     window: &Window,
@@ -168,9 +168,9 @@ pub fn render(
         );
     }
 
-    // Close is the app's own on Wayland: the compositor leaves it to the buffer, so the button
-    // runs the app's quit flow (the confirmation when a server still hosts) rather than dropping
-    // the window.
+    // Close is the app's own on Wayland: the compositor leaves it to the buffer. The button runs
+    // the app's close-to-menu-bar path, which falls back to the quit flow when no tray is
+    // available.
     Some(
         bar.child(
             div()
@@ -328,10 +328,10 @@ mod tests {
 
     /// Regression: on Linux the app-drawn close button dispatched the `Quit` action through
     /// `App::dispatch_action`, which needs an active window. A click that arrives before the
-    /// compositor reports keyboard focus therefore did nothing. The button now invokes the quit
-    /// flow directly; this test window is deliberately left inactive, like that click.
+    /// compositor reports keyboard focus therefore did nothing. The button now invokes the close
+    /// handler directly; this test window is deliberately left inactive, like that click.
     #[gpui::test]
-    async fn the_close_button_runs_the_quit_flow_without_an_active_window(cx: &mut TestAppContext) {
+    async fn the_close_button_runs_without_an_active_window(cx: &mut TestAppContext) {
         set_preview(true);
         let closed = Rc::new(Cell::new(0));
         let (_, cx) = cx.add_window_view({
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(
             closed.get(),
             1,
-            "the drawn close button must run the quit flow"
+            "the drawn close button must run the close handler"
         );
     }
 }

@@ -867,6 +867,17 @@ impl SyncraftApp {
         cx.notify();
     }
 
+    /// Open a page requested from outside the window, such as the menu bar's "Open servers" and
+    /// "Open settings". Signed-out users always land on the login page, which is the only screen
+    /// that can make the requested page reachable.
+    pub fn open_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if self.user.is_none() {
+            self.go(Screen::Login, cx);
+        } else {
+            self.go(screen, cx);
+        }
+    }
+
     pub fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
         self.error = None;
@@ -2673,7 +2684,14 @@ impl SyncraftApp {
                     cx.notify();
                 }
             }
-            Msg::QuitReady => cx.quit(),
+            Msg::QuitReady => {
+                // Remove the status item before the process leaves; Windows and macOS would
+                // otherwise keep a ghost icon until the cursor passed over the tray.
+                if let Some(controller) = crate::menubar::controller(cx) {
+                    controller.shutdown();
+                }
+                cx.quit()
+            }
         }
         if clear_busy {
             self.busy = None;
