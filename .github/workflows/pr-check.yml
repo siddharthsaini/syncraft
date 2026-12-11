@@ -1,0 +1,79 @@
+name: PR Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sc-convention:
+    name: SC-N check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate PR title, branch, and commit codes
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PR_TITLE" =~ ^SC-([1-9][0-9]*):[[:space:]].+ ]]; then
+            echo "::error::PR title must match 'SC-<N>: <summary>' (got '$PR_TITLE')."
+            exit 1
+          fi
+          code_num="${BASH_REMATCH[1]}"
+          code="SC-${code_num}"
+
+          if [[ ! "$HEAD_REF" =~ ^SC-([1-9][0-9]*)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            echo "::error::Branch name must match 'SC-<N>-<kebab-case-slug>' (got '$HEAD_REF')."
+            exit 1
+          fi
+          branch_num="${BASH_REMATCH[1]}"
+          if [[ "$branch_num" != "$code_num" ]]; then
+            echo "::error::Branch code 'SC-${branch_num}' does not match PR title code '${code}'."
+            exit 1
+          fi
+
+          git fetch --no-tags origin "$BASE_REF"
+
+          # Reject reusing an SC-<N> already present on the base branch.
+          if git log "origin/${BASE_REF}" --format='%s' | grep -qE "^${code}:[[:space:]]"; then
+            echo "::error::Code '${code}' is already used on '${BASE_REF}'. Pick the next unused number."
+            exit 1
+          fi
+
+          commit_count=0
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            commit_count=$((commit_count + 1))
+            sha="${line%% *}"
+            subject="${line#* }"
+            if [[ ! "$subject" =~ ^SC-([1-9][0-9]*):[[:space:]].+ ]]; then
+              echo "::error::Commit ${sha} subject must match '${code}: <summary>' (got '${subject}')."
+              exit 1
+            fi
+            if [[ "${BASH_REMATCH[1]}" != "$code_num" ]]; then
+              echo "::error::Commit ${sha} uses 'SC-${BASH_REMATCH[1]}', expected '${code}'."
+              exit 1
+            fi
+          done < <(git log --no-merges --format='%h %s' "origin/${BASE_REF}..HEAD")
+
+          if (( commit_count == 0 )); then
+            echo "::error::PR has no non-merge commits beyond '${BASE_REF}'."
+            exit 1
+          fi
+
+          echo "Verified ${code}: title, branch '${HEAD_REF}', and ${commit_count} commit(s)."
