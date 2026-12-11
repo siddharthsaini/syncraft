@@ -28,8 +28,7 @@ pub fn stage(
     let name = target
         .exe
         .file_name()
-        .map(str::to_string)
-        .unwrap_or_else(|| "Syncraft.exe".to_string());
+        .unwrap_or_else(|| std::ffi::OsStr::new("Syncraft.exe"));
     let payload = dir.join(name);
     std::fs::copy(archive, &payload)?;
     Ok(Staged {

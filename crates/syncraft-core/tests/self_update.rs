@@ -133,6 +133,7 @@ struct Asset {
     entry: Option<&'static str>,
 }
 
+#[cfg(unix)]
 fn tar_entry(
     builder: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>,
     name: &str,

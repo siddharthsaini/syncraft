@@ -167,7 +167,7 @@ fn is_package_managed(exe: &Path) -> bool {
             return true;
         }
         let path = exe.to_string_lossy();
-        return [
+        [
             "/usr/",
             "/opt/",
             "/snap/",
@@ -176,7 +176,7 @@ fn is_package_managed(exe: &Path) -> bool {
             "/app/",
         ]
         .iter()
-        .any(|prefix| path.starts_with(prefix));
+        .any(|prefix| path.starts_with(prefix))
     }
     #[cfg(target_os = "windows")]
     {
@@ -189,7 +189,7 @@ fn is_package_managed(exe: &Path) -> bool {
                 }
             }
         }
-        return false;
+        false
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
