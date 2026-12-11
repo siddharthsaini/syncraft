@@ -13,7 +13,26 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
 
-pub const USER_AGENT_VALUE: &str = "Syncraft/0.1 (+https://github.com/syncraft/syncraft)";
+pub const USER_AGENT_VALUE: &str = "siddharthsaini/syncraft";
+
+/// The only hosts the self-updater talks to. GitHub serves release assets directly from
+/// `github.com` and redirects them to one of the two asset hosts.
+pub const UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// A restrictive transport for the updater: HTTPS only, at most five redirects, every hop on the
+/// allowlist, and a read timeout instead of a whole-request timeout (assets can be large but a
+/// stalled socket must not hang for minutes).
+#[derive(Debug, Clone)]
+struct UpdateTransport {
+    hosts: Vec<String>,
+    /// Only the test seam (`CoreOptions::update_manifest_url` pointing at a local wiremock
+    /// server) turns this on. Production always uses `for_updates`.
+    allow_http: bool,
+}
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
@@ -59,6 +78,7 @@ fn sha256_file(path: &Path, _expected: &str) -> Result<String> {
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
+    update: Option<UpdateTransport>,
 }
 
 impl HttpClient {
@@ -70,7 +90,66 @@ impl HttpClient {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            update: None,
+        })
+    }
+
+    /// The updater's transport: HTTPS only, five redirects at most, every redirect host checked,
+    /// a connect timeout and a per-read timeout instead of a 300 s whole-request deadline.
+    pub fn for_updates() -> Result<Self> {
+        let hosts = UPDATE_HOSTS.iter().map(|host| host.to_string()).collect();
+        Self::update_client(hosts, false)
+    }
+
+    /// Test seam used only when `CoreOptions::update_manifest_url` points at a local wiremock
+    /// server: the manifest URL's host is trusted and plain HTTP is allowed. Never reachable from
+    /// the production manifest URL.
+    pub fn for_update_tests(host: &str) -> Result<Self> {
+        Self::update_client(vec![host.to_string()], true)
+    }
+
+    fn update_client(hosts: Vec<String>, allow_http: bool) -> Result<Self> {
+        let policy_hosts = hosts.clone();
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !url_allowed(attempt.url(), &policy_hosts, allow_http) {
+                return attempt.error("redirect to a host Syncraft does not update from");
+            }
+            attempt.follow()
+        });
+        let client = Client::builder()
+            .user_agent(USER_AGENT_VALUE)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .https_only(!allow_http)
+            .redirect(policy)
+            .build()
+            .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
+        Ok(Self {
+            client,
+            update: Some(UpdateTransport { hosts, allow_http }),
+        })
+    }
+
+    /// Whether a URL may be fetched for an update. Scheme, credentials and host are all checked;
+    /// an update client with no policy never reaches this from production code.
+    pub fn allows_update_url(&self, raw: &str) -> bool {
+        let Some(update) = self.update.as_ref() else {
+            return false;
+        };
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            return false;
+        };
+        url_allowed(&url, &update.hosts, update.allow_http)
+    }
+
+    /// Whether this transport was built by the test seam (plain HTTP and a local host).
+    pub fn update_allows_http(&self) -> bool {
+        self.update.as_ref().is_some_and(|update| update.allow_http)
     }
 
     pub fn raw(&self) -> &Client {
@@ -252,6 +331,26 @@ impl HttpClient {
         }
         Ok((status, bytes.to_vec()))
     }
+}
+
+fn url_allowed(url: &reqwest::Url, hosts: &[String], allow_http: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+    if !scheme_ok {
+        return false;
+    }
+    if !allow_http && !matches!(url.port(), None | Some(443)) {
+        return false;
+    }
+    url.host_str()
+        .map(|host| {
+            hosts
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
+        .unwrap_or(false)
 }
 
 pub fn http_status_error(status: StatusCode, body: &str) -> Error {

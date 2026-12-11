@@ -86,6 +86,26 @@ impl DataPaths {
         self.root.join("worlds.json")
     }
 
+    /// Core-owned updater bookkeeping (`state.json`, staged downloads and the swap journal). It
+    /// is separate from `config.toml` because the UI may overwrite the config at any time.
+    pub fn update_dir(&self) -> PathBuf {
+        self.root.join("update")
+    }
+
+    pub fn update_state_file(&self) -> PathBuf {
+        self.update_dir().join("state.json")
+    }
+
+    pub fn update_downloads_dir(&self) -> PathBuf {
+        self.update_dir().join("downloads")
+    }
+
+    /// Written before a binary/bundle swap and read at the next start, so a crash between the
+    /// two renames restores the previous install.
+    pub fn update_swap_journal(&self) -> PathBuf {
+        self.update_dir().join("swap.json")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -135,6 +155,8 @@ impl DataPaths {
             self.versions_dir(),
             self.worlds_dir(),
             self.logs_dir(),
+            self.update_dir(),
+            self.update_downloads_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|e| {
                 Error::storage(format!("Could not create {}: {e}", dir.display()))
