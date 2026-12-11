@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui::{App, Context, Div, FontWeight, KeyBinding, Window, div, prelude::*, px};
 
 use crate::glass::{self as g, ink, radius};
-use crate::state::{Msg, SyncraftApp};
+use crate::state::{Msg, QuitIntent, SyncraftApp};
 
 #[cfg(target_os = "macos")]
 use gpui::{Menu, MenuItem};
@@ -124,6 +124,7 @@ impl SyncraftApp {
         if self.quitting || self.quit_open || self.quit_checking {
             return;
         }
+        self.quit_intent = QuitIntent::Quit;
         self.quit_checking = true;
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -154,6 +155,7 @@ impl SyncraftApp {
     pub fn cancel_quit(&mut self, cx: &mut Context<Self>) {
         self.quit_open = false;
         self.quit_worlds.clear();
+        self.quit_intent = QuitIntent::Quit;
         cx.notify();
     }
 
@@ -164,21 +166,51 @@ impl SyncraftApp {
             return None;
         }
         let names = english_list(&self.quit_worlds);
+        let updating = self.quit_intent == QuitIntent::ApplyUpdate;
         let body = if self.quitting && self.quit_worlds.len() > 1 {
-            "Saving the worlds and stopping the servers…".to_string()
+            if updating {
+                "Saving the worlds and restarting Syncraft…".to_string()
+            } else {
+                "Saving the worlds and stopping the servers…".to_string()
+            }
         } else if self.quitting {
-            "Saving the world and stopping the server…".to_string()
+            if updating {
+                "Saving the world and restarting Syncraft…".to_string()
+            } else {
+                "Saving the world and stopping the server…".to_string()
+            }
         } else if names.is_empty() {
-            "Quitting ends the server Syncraft is hosting.".to_string()
+            if updating {
+                "Restarting Syncraft installs the new version. It starts again in a moment."
+                    .to_string()
+            } else {
+                "Quitting ends the server Syncraft is hosting.".to_string()
+            }
         } else if self.quit_worlds.len() > 1 {
+            if updating {
+                format!(
+                    "Updating ends the servers hosting {names}. Syncraft saves each world and pushes it to GitHub first; players are disconnected, then Syncraft restarts in the new version."
+                )
+            } else {
+                format!(
+                    "Quitting ends the servers hosting {names}. Syncraft saves each world and pushes it to GitHub first; players are disconnected."
+                )
+            }
+        } else if updating {
             format!(
-                "Quitting ends the servers hosting {names}. Syncraft saves each world and pushes it to GitHub first; players are disconnected."
+                "Updating ends the server hosting {names}. Syncraft saves the world and pushes it to GitHub first; players are disconnected, then Syncraft restarts in the new version."
             )
         } else {
             format!(
                 "Quitting ends the server hosting {names}. Syncraft saves the world and pushes it to GitHub first; players are disconnected."
             )
         };
+        let title = if updating {
+            "Restart to update?"
+        } else {
+            "Quit Syncraft?"
+        };
+        let confirm = if updating { "Update now" } else { "Quit" };
         Some(
             div()
                 .absolute()
@@ -205,7 +237,7 @@ impl SyncraftApp {
                                 .text_size(px(26.))
                                 .line_height(px(33.))
                                 .text_color(g::white(ink::FULL))
-                                .child("Quit Syncraft?"),
+                                .child(title),
                         )
                         .child(
                             g::text(14., FontWeight::NORMAL, ink::BODY)
@@ -223,7 +255,7 @@ impl SyncraftApp {
                                         cx.listener(|this, _, _, cx| this.cancel_quit(cx)),
                                     ))
                                     .child(
-                                        g::button("quit-confirm", "Quit", g::Kind::Primary)
+                                        g::button("quit-confirm", confirm, g::Kind::Primary)
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.begin_quit(cx)),
                                             ),

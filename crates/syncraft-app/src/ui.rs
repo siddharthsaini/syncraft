@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
 
 use syncraft_core::config::{Accent, DEFAULT_SERVER_PORT, ThemeMode};
 use syncraft_core::models::{LockFile, ServerPhase, WorldState};
+use syncraft_core::update::UpdateState;
 
 use crate::assets::LOGO_MAIN;
 use crate::frame::{CONTENT_INSET, world_tile};
@@ -236,6 +237,19 @@ fn field_width(input: impl IntoElement, width: f32) -> Div {
     div().w_full().max_w(px(width)).child(input)
 }
 
+fn last_checked_label(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "never checked".to_string();
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(at) => format!(
+            "last checked {}",
+            at.with_timezone(&chrono::Local).format("%-d %b %Y, %H:%M")
+        ),
+        Err(_) => "last checked unknown".to_string(),
+    }
+}
+
 fn plural_suffix(n: u32) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -405,7 +419,9 @@ impl SyncraftApp {
             || (self.screen == Screen::World
                 && self.tab == WorldTab::Settings
                 && (self.renaming || self.changing_version));
-        let has_progress = !self.progress.is_empty() && !inline_progress;
+        // A forced update shows its progress inside the blocking modal; the page's card would
+        // duplicate the same row underneath the scrim.
+        let has_progress = !self.progress.is_empty() && !inline_progress && !self.update.forced;
         // The console is a terminal: it fills the page and only its log scrolls, instead of
         // pushing the command line below the window and scrolling the whole page.
         let console = self.screen == Screen::World && self.tab == WorldTab::Console;
@@ -430,6 +446,9 @@ impl SyncraftApp {
                     .pb(px(if console { 24. } else { 48. }))
                     .gap(px(18.))
                     .when(console, |d| d.flex_1().min_h_0())
+                    .when(self.update_banner_visible(), |d| {
+                        d.child(self.update_banner(cx))
+                    })
                     .when(has_progress, |d| d.child(progress))
                     .child(content.with_animation(
                         ElementId::Name(page_key.into()),
@@ -545,7 +564,7 @@ impl SyncraftApp {
             .into_any_element()
     }
 
-    fn progress_rows(&self) -> Div {
+    pub(crate) fn progress_rows(&self) -> Div {
         let mut col = div().flex().flex_col().gap(px(14.));
         for item in &self.progress {
             let pct = item.pct.unwrap_or(0.0).clamp(0.0, 1.0);
@@ -582,6 +601,206 @@ impl SyncraftApp {
 
     fn progress_card(&self) -> Div {
         panel_card().p(px(16.)).child(self.progress_rows())
+    }
+
+    /// The OPTIONAL update: a dismissible banner above the page content. "Later" only hides it
+    /// for this session; "Skip this version" is stored by the core.
+    fn update_banner(&mut self, cx: &mut Context<Self>) -> Div {
+        let view = self.update.clone();
+        let version = view.available.clone().unwrap_or_default();
+        let staged = view.state == UpdateState::Staged;
+        let title = if staged {
+            format!("Syncraft {version} is ready to install")
+        } else {
+            format!("Syncraft {version} is available")
+        };
+        let detail = if self.update_notes_open {
+            view.notes.clone().unwrap_or_default()
+        } else if view.can_self_update() {
+            format!(
+                "You are on {}. Update now to get the latest fixes; you can keep playing for now.",
+                view.current
+            )
+        } else {
+            view.notes
+                .clone()
+                .unwrap_or_else(|| format!("Syncraft {version} is available on the release page."))
+        };
+        let mut actions = div().flex().items_center().gap(px(8.)).flex_wrap();
+        if view.can_self_update() {
+            actions = actions
+                .child(
+                    g::button(
+                        "update-now",
+                        if staged {
+                            "Restart and update"
+                        } else {
+                            "Update now"
+                        },
+                        g::Kind::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.start_update(cx))),
+                )
+                .child(
+                    g::button("update-later", "Later", g::Kind::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| this.defer_update(cx))),
+                )
+                .child(
+                    g::button("update-skip", "Skip this version", g::Kind::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))),
+                );
+        } else {
+            let url = view.release_url().to_string();
+            actions = actions.child(
+                g::button("update-release", "Open release page", g::Kind::Secondary)
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        actions = actions.child(
+            g::button(
+                "update-notes",
+                if self.update_notes_open {
+                    "Hide notes"
+                } else {
+                    "What's new"
+                },
+                g::Kind::Ghost,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_update_notes(cx))),
+        );
+        notice(
+            title,
+            detail,
+            Tone::Accent(g::look().accent_soft),
+            Some(actions.into_any_element()),
+        )
+    }
+
+    /// The FORCED update: a modal that blocks the app until the update is applied, on every
+    /// screen including Login. Only Update now and Quit are offered while it can self-update;
+    /// an install that cannot replace itself gets Retry / Open release page / Quit instead.
+    /// Appended before `quit_dialog` so the quit confirmation stays on top.
+    pub fn update_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.update.forced || self.quitting || self.quit_open {
+            return None;
+        }
+        let view = self.update.clone();
+        let version = view.available.clone().unwrap_or_default();
+        let downloading = view.state == UpdateState::Downloading;
+        let checking = view.state == UpdateState::Checking;
+        let staged = view.state == UpdateState::Staged;
+        let can = view.can_self_update();
+        let title = if staged {
+            "Restart to update"
+        } else if downloading {
+            "Updating Syncraft"
+        } else {
+            "Update required"
+        };
+        let body = if staged {
+            format!(
+                "Syncraft {version} is downloaded and verified. Syncraft restarts in the new version; {} is the last version that works with your worlds.",
+                view.current
+            )
+        } else if downloading {
+            "Downloading and verifying the new version. Hosting keeps running until the update is ready; Syncraft then saves the world and restarts.".to_string()
+        } else if checking {
+            "Checking for the new version…".to_string()
+        } else if can {
+            format!(
+                "Syncraft {version} must be installed to keep playing with friends. This update cannot be skipped."
+            )
+        } else if view.install_kind.self_updatable() {
+            // Offline or a failed check with a cached below-minimum state: this copy *can*
+            // update, it just has not reached GitHub yet.
+            format!(
+                "Syncraft {version} must be installed to keep playing with friends. Syncraft could not reach GitHub just now; retry when you are online, or open the release page."
+            )
+        } else {
+            view.error.clone().map_or_else(
+                || {
+                    format!(
+                        "Syncraft {version} is required, but this copy cannot replace itself. Open the release page and install it the same way you installed this one."
+                    )
+                },
+                |error| {
+                    format!(
+                        "{error} Open the release page and install Syncraft {version} manually."
+                    )
+                },
+            )
+        };
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .flex_wrap();
+        if !downloading && !checking {
+            if staged {
+                actions = actions.child(
+                    g::button("update-apply", "Restart now", g::Kind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_update(cx))),
+                );
+            } else if can {
+                actions = actions.child(
+                    g::button("update-now", "Update now", g::Kind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_update(cx))),
+                );
+            } else {
+                actions = actions
+                    .child(
+                        g::button("update-retry", "Retry", g::Kind::Secondary)
+                            .on_click(cx.listener(|this, _, _, _| this.check_update())),
+                    )
+                    .child({
+                        let url = view.release_url().to_string();
+                        g::button("update-release", "Open release page", g::Kind::Secondary)
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                    });
+            }
+        }
+        actions = actions.child(
+            g::button("update-quit", "Quit", g::Kind::Ghost)
+                .on_click(cx.listener(|this, _, _, _| this.request_quit())),
+        );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.55))
+                .child(
+                    g::dialog_plate(radius::MODAL)
+                        .w(px(500.))
+                        .max_w_full()
+                        .p(px(28.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .font_family(g::DISPLAY_FONT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(26.))
+                                .line_height(px(33.))
+                                .text_color(g::white(ink::FULL))
+                                .child(title),
+                        )
+                        .child(
+                            g::text(14., FontWeight::NORMAL, ink::BODY)
+                                .line_height(px(21.))
+                                .child(body),
+                        )
+                        .when(downloading, |card| card.child(self.progress_rows()))
+                        .child(actions),
+                ),
+        )
     }
 
     fn login_page(&mut self, cx: &mut Context<Self>) -> Div {
@@ -3603,6 +3822,58 @@ impl SyncraftApp {
                 Some(port_actions.into_any_element()),
             ));
 
+        let auto_update_switch = g::switch("auto-update-check", self.config.auto_update_check)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let on = !this.config.auto_update_check;
+                this.set_auto_update_check(on, cx);
+            }));
+        let update_status = if let Some(version) = &self.update.available
+            && self.update.has_update()
+        {
+            format!("v{version} is available.")
+        } else if self.update.state == UpdateState::Failed {
+            "The last check failed; Syncraft will try again later.".to_string()
+        } else {
+            "Up to date.".to_string()
+        };
+        let update_note = format!(
+            "Installed v{} · {} · {} install · {update_status}",
+            env!("CARGO_PKG_VERSION"),
+            last_checked_label(self.update.last_checked.as_deref()),
+            self.update.install_kind.label(),
+        );
+        let check_button = if self.update.state == UpdateState::Checking {
+            loading_button("check-update", "Checking…").into_any_element()
+        } else {
+            g::button("check-update", "Check now", g::Kind::Secondary)
+                .on_click(cx.listener(|this, _, _, _| this.check_update()))
+                .into_any_element()
+        };
+        let updates = panel_card()
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .child(g::card_heading("Updates")),
+            )
+            .child(g::setting_row(
+                "Check automatically",
+                Some(
+                    div()
+                        .child(
+                            "Look for a signed Syncraft release about 10 seconds after launch and every 6 hours. Off makes no update requests.",
+                        )
+                        .into_any_element(),
+                ),
+                Some(auto_update_switch.into_any_element()),
+            ))
+            .child(g::setting_row(
+                "Check now",
+                Some(div().child(update_note).into_any_element()),
+                Some(check_button),
+            ));
+
         let data_dir = self
             .health
             .as_ref()
@@ -3656,6 +3927,7 @@ impl SyncraftApp {
             .child(port_card)
             .child(device)
             .child(data)
+            .child(updates)
             .child(about)
     }
 }
@@ -3808,6 +4080,9 @@ impl Render for SyncraftApp {
         }
         if let Some(menu) = self.glass_account_menu(window, cx) {
             root = root.child(menu);
+        }
+        if let Some(dialog) = self.update_dialog(cx) {
+            root = root.child(dialog);
         }
         if let Some(dialog) = self.quit_dialog(cx) {
             root = root.child(dialog);

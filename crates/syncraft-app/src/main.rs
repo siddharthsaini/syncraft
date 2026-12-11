@@ -28,6 +28,7 @@ use gpui_platform::application;
 use syncraft_core::github::auth::NoopTokenStore;
 use syncraft_core::github::auth::TokenStore;
 use syncraft_core::paths::DataPaths;
+use syncraft_core::update::{parse_wait_pid, wait_for_process_exit};
 use syncraft_core::{Core, CoreOptions};
 
 use crate::assets::{Assets, install_fonts};
@@ -186,12 +187,26 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let core = match runtime.block_on(Core::load(CoreOptions {
-        allow_browser_open: !headless,
-        token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
-        invite_token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
-        ..CoreOptions::default()
-    })) {
+    let core = match runtime.block_on(async {
+        // The relauncher passes the old process's pid. Wait for it before `Core::load`, which
+        // loads the config and re-saves `index.json`, so the new process never races the dying
+        // one's final writes. Headless `--scene` renders never update, so they skip this.
+        if !headless {
+            let wait_pid =
+                parse_wait_pid(std::env::var("SYNCRAFT_UPDATE_WAIT_PID").ok().as_deref());
+            if let Some(pid) = wait_pid {
+                wait_for_process_exit(pid, Duration::from_secs(30)).await;
+            }
+        }
+        Core::load(CoreOptions {
+            allow_browser_open: !headless,
+            skip_update_checks: headless,
+            token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
+            invite_token_store: headless.then(|| Arc::new(NoopTokenStore) as Arc<dyn TokenStore>),
+            ..CoreOptions::default()
+        })
+        .await
+    }) {
         Ok(core) => core,
         Err(err) => {
             eprintln!("Syncraft could not start: {err}");
@@ -221,6 +236,7 @@ fn main() {
     let shared = menubar::Shared::new(core, runtime);
     menubar::forward_events(shared.clone());
     menubar::poll_worlds(shared.clone());
+    menubar::poll_updates(shared.clone());
 
     application().with_assets(Assets).run(move |cx: &mut App| {
         // Closing the last window is a request to live in the menu bar, not to quit. The platform
@@ -269,7 +285,14 @@ mod tests {
             }))
             .unwrap();
 
-        for scene in ["new-world", "world-settings"] {
+        for scene in [
+            "new-world",
+            "world-settings",
+            "update-optional",
+            "update-forced",
+            "update-downloading",
+            "update-failed",
+        ] {
             let (tx, rx) = unbounded_channel();
             let core = core.clone();
             let runtime = runtime.clone();
@@ -277,11 +300,25 @@ mod tests {
                 install_fonts(cx);
                 SyncraftApp::demo(scene, core, runtime, tx, rx, cx)
             });
-            // Painting the page exercised every element; the state confirms the right page.
-            let screen = cx.update(|_, app| view.read(app).screen);
+            // Painting the page exercised every element; the state confirms the right page and
+            // the updater's scene. A forced scene must expose the blocking modal's state even
+            // though the test has not clicked anything.
+            let (screen, banner, forced) = cx.update(|_, app| {
+                let app = view.read(app);
+                (app.screen, app.update_banner_visible(), app.update.forced)
+            });
             match scene {
                 "new-world" => assert_eq!(screen, crate::state::Screen::NewWorld),
-                _ => assert_eq!(screen, crate::state::Screen::World),
+                "world-settings" => assert_eq!(screen, crate::state::Screen::World),
+                "update-optional" => {
+                    assert!(banner, "the optional scene shows the dismissible banner");
+                    assert!(!forced, "an optional update must not block the UI");
+                }
+                "update-forced" | "update-downloading" | "update-failed" => {
+                    assert!(forced, "{scene} must expose the forced modal");
+                    assert!(!banner, "a forced update replaces the optional banner");
+                }
+                _ => {}
             }
         }
     }

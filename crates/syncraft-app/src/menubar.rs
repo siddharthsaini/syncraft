@@ -26,6 +26,7 @@ use std::time::Duration;
 use gpui::{App, AppContext as _, Bounds, Global, WindowBounds, WindowOptions, px, size};
 use syncraft_core::Core;
 use syncraft_core::models::ServerStatus;
+use syncraft_core::update::UpdateState;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -94,6 +95,8 @@ pub struct MenubarController {
     /// Set when an action needs the next monitor tick to rebuild the menu immediately, without
     /// waiting for the periodic status poll.
     refresh: Cell<bool>,
+    /// A forced update seen with no window opens it once, not on every monitor tick.
+    forced_window_opened: Cell<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,6 +105,13 @@ struct MenuModel {
     tooltip: String,
     user: Option<String>,
     worlds: Vec<WorldMenu>,
+    update: Option<UpdateMenu>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpdateMenu {
+    version: String,
+    forced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +140,7 @@ pub fn install(cx: &mut App, shared: Arc<Shared>) -> Rc<MenubarController> {
         quitting: Cell::new(false),
         available: Cell::new(false),
         refresh: Cell::new(true),
+        forced_window_opened: Cell::new(false),
     });
     cx.set_global(MenubarGlobal(controller.clone()));
 
@@ -138,6 +149,7 @@ pub fn install(cx: &mut App, shared: Arc<Shared>) -> Rc<MenubarController> {
         tooltip: "Syncraft".into(),
         user: None,
         worlds: Vec::new(),
+        update: None,
     };
     let mut builder = TrayIconBuilder::new()
         .with_id("syncraft")
@@ -329,6 +341,57 @@ impl MenubarController {
         .detach();
     }
 
+    /// The tray's update entry with no window: check/download (if needed), save and stop the
+    /// worlds through the same shutdown the quit path uses, apply, relaunch and leave. Failures
+    /// keep the process running with the reason in the menu header.
+    pub fn update_now(self: &Rc<Self>, cx: &mut App) {
+        if self.quitting.replace(true) {
+            return;
+        }
+        self.set_note("Updating — downloading…");
+        let core = self.shared.core.clone();
+        let runtime = self.shared.runtime.clone();
+        let weak = Rc::downgrade(self);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let result = async {
+                let view = core.update_state().await;
+                if view.state != UpdateState::Staged {
+                    // A cached manifest from the last check is enough; only go back to the
+                    // network when there is nothing to download yet.
+                    if !view.has_update() {
+                        core.check_for_update().await?;
+                    }
+                    core.download_update().await?;
+                }
+                core.shutdown().await;
+                core.apply_staged_update().await
+            }
+            .await;
+            let _ = done_tx.send(result);
+        });
+        cx.spawn(async move |cx| {
+            let result = done_rx
+                .await
+                .unwrap_or_else(|_| Err(syncraft_core::Error::storage("The update task stopped.")));
+            match result {
+                Ok(()) => {
+                    if let Some(controller) = weak.upgrade() {
+                        controller.shutdown();
+                    }
+                    cx.update(|app| app.quit());
+                }
+                Err(error) => {
+                    if let Some(controller) = weak.upgrade() {
+                        controller.quitting.set(false);
+                        controller.set_note(format!("update failed: {error}"));
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Remove the tray icon immediately. Called before the app leaves so Windows and macOS do not
     /// leave a ghost icon until the cursor passes over the notification area.
     pub fn shutdown(&self) {
@@ -354,6 +417,8 @@ impl MenubarController {
         let hosted = core.hosted_servers().await;
         let user = core.user().await.map(|user| user.login);
         let note = self.note.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let update_view = core.update_state().await;
+        let update = update_menu(&update_view);
 
         let mut worlds: Vec<WorldMenu> = cards
             .into_iter()
@@ -416,6 +481,7 @@ impl MenubarController {
             tooltip,
             user,
             worlds,
+            update,
         }
     }
 
@@ -454,6 +520,14 @@ impl MenubarController {
                 });
             }
             "quit" => cx.update(|app| self.request_quit(app)),
+            "install-update" => {
+                let no_window = cx.update(|app| app.windows().is_empty());
+                if no_window {
+                    cx.update(|app| self.update_now(app));
+                } else {
+                    cx.update(|app| self.open_window(app, Some(OpenScreen::Servers)));
+                }
+            }
             _ => {
                 if let Some(world) = id.strip_prefix("start:") {
                     self.spawn_server_action(ServerAction::Start, world);
@@ -608,6 +682,19 @@ fn start_monitor(controller: &Rc<MenubarController>, cx: &mut App) {
             let requested = controller.refresh.replace(false);
             if requested || ticks.is_multiple_of(5) {
                 let model = controller.collect_model().await;
+                // A forced update must not wait invisibly in the tray: open the one window (so
+                // the blocking modal is visible) exactly once per forced episode.
+                let forced = model.update.as_ref().is_some_and(|update| update.forced);
+                if forced {
+                    if !controller.forced_window_opened.replace(true) {
+                        let no_window = cx.update(|app| app.windows().is_empty());
+                        if no_window {
+                            cx.update(|app| controller.open_window(app, Some(OpenScreen::Servers)));
+                        }
+                    }
+                } else {
+                    controller.forced_window_opened.set(false);
+                }
                 controller.apply_model(model);
             }
         }
@@ -632,12 +719,36 @@ enum MenuNode {
     Separator,
 }
 
+fn update_menu(view: &syncraft_core::update::UpdateView) -> Option<UpdateMenu> {
+    let version = view.available.clone()?;
+    if !view.has_update() && !view.forced {
+        return None;
+    }
+    Some(UpdateMenu {
+        version,
+        forced: view.forced,
+    })
+}
+
 fn menu_tree(model: &MenuModel) -> Vec<MenuNode> {
     let mut top = vec![MenuNode::Item {
         id: "status".into(),
         label: model.header.clone(),
         enabled: false,
     }];
+
+    if let Some(update) = &model.update {
+        top.push(MenuNode::Separator);
+        top.push(MenuNode::Item {
+            id: "install-update".into(),
+            label: if update.forced {
+                format!("Update required — v{}", update.version)
+            } else {
+                format!("Update to v{}", update.version)
+            },
+            enabled: true,
+        });
+    }
 
     let hosted: Vec<&WorldMenu> = model
         .worlds
@@ -884,6 +995,28 @@ pub fn forward_events(shared: Arc<Shared>) {
     });
 }
 
+/// The updater's schedule: first check ~10 s after launch, then every 6 h. The user's
+/// `auto_update_check` toggle is re-read every tick, and a failed/offline check fails open (no
+/// banner, no nag) — the next tick simply tries again.
+pub fn poll_updates(shared: Arc<Shared>) {
+    let core = shared.core.clone();
+    let poll_shared = shared.clone();
+    shared.runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        loop {
+            if core.config().await.auto_update_check {
+                match core.check_for_update().await {
+                    Ok(view) => poll_shared.send(Msg::Update(view)),
+                    Err(err) => {
+                        tracing::debug!(%err, "automatic update check failed; will retry")
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+        }
+    });
+}
+
 /// The eight-second world poll that keeps the servers list current while the window is open. It
 /// intentionally keeps running with no window: a tray action can finish between windows, and the
 /// next opened window then starts from a warm index.
@@ -934,7 +1067,16 @@ mod tests {
             tooltip: "Syncraft".into(),
             user: user.map(str::to_string),
             worlds,
+            update: None,
         }
+    }
+
+    fn with_update(mut model: MenuModel, version: &str, forced: bool) -> MenuModel {
+        model.update = Some(UpdateMenu {
+            version: version.into(),
+            forced,
+        });
+        model
     }
 
     fn hosted(mut world: WorldMenu, phase: ServerPhase) -> WorldMenu {
@@ -1080,6 +1222,52 @@ mod tests {
         write_artifact("guest-bridge", &entries);
 
         assert!(find(&entries, "copy:syncraft-friend").is_some_and(|e| e.2));
+    }
+
+    #[test]
+    fn an_optional_update_adds_one_update_entry() {
+        let model = with_update(
+            model(
+                Some("sid"),
+                vec![world("syncraft-weekend", "Weekend Realm")],
+            ),
+            "1.2.0",
+            false,
+        );
+        let entries = entries(&menu_tree(&model));
+        write_artifact("update-optional", &entries);
+
+        let item = find(&entries, "install-update").expect("update entry");
+        assert_eq!(item.1, "Update to v1.2.0");
+        assert!(item.2);
+    }
+
+    #[test]
+    fn a_forced_update_says_it_is_required() {
+        let model = with_update(
+            model(
+                Some("sid"),
+                vec![world("syncraft-weekend", "Weekend Realm")],
+            ),
+            "1.2.0",
+            true,
+        );
+        let entries = entries(&menu_tree(&model));
+        write_artifact("update-forced", &entries);
+
+        let item = find(&entries, "install-update").expect("update entry");
+        assert_eq!(item.1, "Update required — v1.2.0");
+        assert!(item.2);
+    }
+
+    #[test]
+    fn no_update_means_no_update_entry() {
+        let model = model(
+            Some("sid"),
+            vec![world("syncraft-weekend", "Weekend Realm")],
+        );
+        let entries = entries(&menu_tree(&model));
+        assert!(find(&entries, "install-update").is_none());
     }
 
     #[test]
