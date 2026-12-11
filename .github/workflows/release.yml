@@ -13,9 +13,24 @@ on:
         required: false
         default: false
         type: boolean
+      mandatory:
+        description: "Force every older installed copy to update (written into latest.json)"
+        required: false
+        default: false
+        type: boolean
+      min_supported_version:
+        description: "Installs below this version must update, e.g. 1.1.0 (empty = none)"
+        required: false
+        default: ""
+        type: string
+      notes:
+        description: "Short markdown for the in-app update banner (empty = a one-line default)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,16 +64,44 @@ jobs:
           - os: windows-latest
             artifact: windows-x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate release tag
+      - name: Validate release tag and manifest inputs
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
+          MIN_SUPPORTED_VERSION: ${{ inputs.min_supported_version }}
         run: |
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::version must look like v1.0.0 (got '$VERSION')"
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version must look like v1.0.0 or v1.2.0-rc.1 (got '$VERSION')"
             exit 1
+          fi
+          # The updater compares the installed CARGO_PKG_VERSION with the tag. If they differ,
+          # every install would be offered the same update forever, so fail before building.
+          WORKSPACE_VERSION=$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f&&/^version[[:space:]]*=/{sub(/^[^"]*"/,"");sub(/".*$/,"");print;exit}' Cargo.toml)
+          if [[ "${VERSION#v}" != "$WORKSPACE_VERSION" ]]; then
+            echo "::error::tag '$VERSION' must equal the workspace version '$WORKSPACE_VERSION' in Cargo.toml"
+            exit 1
+          fi
+          if [[ -n "$MIN_SUPPORTED_VERSION" ]]; then
+            if [[ ! "$MIN_SUPPORTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::min_supported_version must look like 1.1.0 (got '$MIN_SUPPORTED_VERSION')"
+              exit 1
+            fi
+            if ! awk -v min="$MIN_SUPPORTED_VERSION" -v rel="${VERSION#v}" 'BEGIN {
+                  sub(/\+.*$/, "", min); sub(/\+.*$/, "", rel);
+                  min_pre = (index(min, "-") > 0); rel_pre = (index(rel, "-") > 0);
+                  sub(/-.*$/, "", min); sub(/-.*$/, "", rel);
+                  split(min, a, "."); split(rel, b, ".");
+                  av = a[1]*1000000 + a[2]*1000 + a[3];
+                  bv = b[1]*1000000 + b[2]*1000 + b[3];
+                  if (av > bv) exit 1;
+                  if (av == bv && !min_pre && rel_pre) exit 1;
+                }'; then
+              echo "::error::min_supported_version '$MIN_SUPPORTED_VERSION' is newer than the release '$VERSION'"
+              exit 1
+            fi
           fi
 
       - name: Install Linux native prerequisites
@@ -70,7 +113,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
             libvulkan1 libvulkan-dev mesa-vulkan-drivers libasound2-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
 
@@ -81,7 +124,7 @@ jobs:
           command -v sw_vers >/dev/null && sw_vers || true
           rustc -V
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: syncraft-release
 
@@ -118,7 +161,7 @@ jobs:
             -DestinationPath "dist/Syncraft-${env:VERSION}-windows-x64.zip" -Force
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: syncraft-${{ matrix.artifact }}
           path: dist/*
@@ -128,16 +171,105 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate release tag and manifest inputs
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          MIN_SUPPORTED_VERSION: ${{ inputs.min_supported_version }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VERSION=$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f&&/^version[[:space:]]*=/{sub(/^[^"]*"/,"");sub(/".*$/,"");print;exit}' Cargo.toml)
+          if [[ "${VERSION#v}" != "$WORKSPACE_VERSION" ]]; then
+            echo "::error::tag '$VERSION' must equal the workspace version '$WORKSPACE_VERSION' in Cargo.toml"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: syncraft-release-publish
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+
+      - name: Build manifest generator
+        run: cargo build --locked -p syncraft-core --example make_update_manifest
+
+      - name: Resolve release channel and latest flag
+        id: release_meta
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRERELEASE" == "true" ]]; then
+            echo "channel=beta" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "channel=stable" >> "$GITHUB_OUTPUT"
+          current_latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          make_latest=true
+          if [[ -n "$current_latest" ]]; then
+            if ! awk -v cur="${current_latest#v}" -v rel="${VERSION#v}" 'BEGIN {
+                  sub(/\+.*$/, "", cur); sub(/\+.*$/, "", rel);
+                  cur_pre = (index(cur, "-") > 0); rel_pre = (index(rel, "-") > 0);
+                  sub(/-.*$/, "", cur); sub(/-.*$/, "", rel);
+                  split(cur, a, "."); split(rel, b, ".");
+                  av = a[1]*1000000 + a[2]*1000 + a[3];
+                  bv = b[1]*1000000 + b[2]*1000 + b[3];
+                  if (av > bv) exit 1;
+                  if (av == bv && !cur_pre && rel_pre) exit 1;
+                }'; then
+              make_latest=false
+            fi
+          fi
+          echo "make_latest=${make_latest}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign latest.json
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ steps.release_meta.outputs.channel }}
+          MANDATORY: ${{ inputs.mandatory }}
+          MIN_SUPPORTED_VERSION: ${{ inputs.min_supported_version }}
+          NOTES: ${{ inputs.notes }}
+          SYNCRAFT_UPDATE_SIGNING_KEY: ${{ secrets.SYNCRAFT_UPDATE_SIGNING_KEY }}
+          SYNCRAFT_UPDATE_SIGNING_KEY_BACKUP: ${{ secrets.SYNCRAFT_UPDATE_SIGNING_KEY_BACKUP }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SYNCRAFT_UPDATE_SIGNING_KEY:-}${SYNCRAFT_UPDATE_SIGNING_KEY_BACKUP:-}" ]]; then
+            echo "::error::Set the SYNCRAFT_UPDATE_SIGNING_KEY Actions secret (see docs/UPDATES.md)."
+            exit 1
+          fi
+          args=(--dist dist --tag "$VERSION" --channel "$CHANNEL" --mandatory="$MANDATORY")
+          if [[ -n "$MIN_SUPPORTED_VERSION" ]]; then
+            args+=(--min-supported "$MIN_SUPPORTED_VERSION")
+          fi
+          if [[ -n "$NOTES" ]]; then
+            args+=(--notes "$NOTES")
+          fi
+          ./target/debug/examples/make_update_manifest "${args[@]}"
+          ls -l dist/latest.json dist/latest.json.sig
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.version }}
           name: Syncraft ${{ inputs.version }}
           generate_release_notes: true
           prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
           files: dist/*

@@ -182,6 +182,10 @@ pub struct DeviceConfig {
     pub blur: u8,
     #[serde(default)]
     pub worlds: BTreeMap<String, WorldPrefs>,
+    /// Check GitHub Releases ~10 s after launch and every 6 h. A defaulted field needs no schema
+    /// bump; `DeviceConfig::load` accepts old files unchanged.
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
 }
 
 fn config_schema() -> u32 {
@@ -200,6 +204,9 @@ fn default_blur() -> u8 {
     60
 }
 fn default_frosted_glass() -> bool {
+    true
+}
+fn default_true() -> bool {
     true
 }
 fn default_device_name() -> String {
@@ -228,6 +235,7 @@ impl Default for DeviceConfig {
             transparency: default_transparency(),
             blur: default_blur(),
             worlds: BTreeMap::new(),
+            auto_update_check: true,
         }
     }
 }

@@ -985,6 +985,9 @@ impl State {
                     self.set_notice(message);
                 }
             }
+            // The experimental Rune frontend does not consume updates yet (they are a future
+            // hook); the GPUI app owns the update UI.
+            CoreEvent::UpdateChanged { .. } => {}
         }
     }
 }

@@ -196,6 +196,21 @@ impl SyncraftApp {
                 .id("launcher-version")
                 .child(format!("Syncraft (beta) {}", env!("CARGO_PKG_VERSION"))),
         );
+        if self.update.has_update() && !self.update_deferred && !self.update.forced {
+            footer_right = footer_right.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(g::dot(Tone::Accent(g::look().accent_soft)))
+                    .child(g::text(12.5, FontWeight::NORMAL, ink::DIM).child(
+                        match self.update.available.as_deref() {
+                            Some(version) => format!("Update to {version}"),
+                            None => "Update available".to_string(),
+                        },
+                    )),
+            );
+        }
         foot = foot.child(
             div()
                 .flex()

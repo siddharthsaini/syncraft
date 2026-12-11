@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::models::{LockFile, PendingInvite, ServerStatus, WorldConfig, WorldRecord};
+use crate::update::UpdateView;
 
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
@@ -45,6 +46,11 @@ pub enum CoreEvent {
     Warning {
         world: Option<String>,
         message: String,
+    },
+    /// The updater's snapshot changed (check finished, download progressed/staged, applied, or
+    /// failed). The tray and every open window read it without polling the network.
+    UpdateChanged {
+        view: UpdateView,
     },
 }
 

@@ -38,6 +38,9 @@ use crate::server::eula;
 use crate::server::supervisor::{LineSink, ServerSpec, ServerSupervisor};
 use crate::sync::git::{GitAuth, GitBackend, SystemGit, WorldGit, system_git_available};
 use crate::sync::lock;
+use crate::update::{
+    self, InstallTarget, UpdateService, UpdateView, verify::PRODUCTION_PUBLIC_KEYS,
+};
 
 const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -88,6 +91,20 @@ pub struct CoreOptions {
     /// Test/offline seam: skip the eager Minecraft runtime download when creating or adding a
     /// world. Hosting still ensures the runtime before it starts the server.
     pub skip_runtime_download: bool,
+    /// Test/offline seam: use this update manifest instead of the official one. An `http://` URL
+    /// also trusts that host and allows plain HTTP for the updater transport only. Production
+    /// never sets this.
+    pub update_manifest_url: Option<String>,
+    /// Test seam: hex-encoded ed25519 public keys to trust instead of the embedded release keys.
+    pub update_public_keys: Option<Vec<String>>,
+    /// Test seam: pretend this version is installed (`CARGO_PKG_VERSION` is fixed at build time).
+    pub update_current_version: Option<String>,
+    /// Test seam: an explicit install target instead of detecting `current_exe()`.
+    pub update_install: Option<InstallTarget>,
+    /// Test seam: record the relaunch instead of starting a process.
+    pub relauncher: Option<Arc<dyn update::Relauncher>>,
+    /// Tests and headless `--scene` runs never poll GitHub for releases.
+    pub skip_update_checks: bool,
 }
 
 impl CoreOptions {
@@ -195,6 +212,10 @@ struct CoreInner {
     iroh_error: RwLock<Option<String>>,
     invite_host: Mutex<Option<Arc<InviteHost>>>,
     incoming_invites: RwLock<Vec<IncomingInvite>>,
+    /// Self-update state machine; logic lives in `crate::update`, not here.
+    update: UpdateService,
+    /// The updater's restricted transport (HTTPS only, GitHub hosts, read timeout).
+    update_http: HttpClient,
 }
 
 struct HostSession {
@@ -223,6 +244,18 @@ impl Core {
         refresh_index_from_disk(&paths, &mut index);
         index.save(&paths.index_file())?;
         let http = HttpClient::new()?;
+        // The updater gets its own transport. The explicit manifest seam is the only way to use
+        // a non-HTTPS URL, and it is never set by production code.
+        let update_http = match options.update_manifest_url.as_deref() {
+            Some(url) if url.starts_with("http://") => {
+                let host = reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string))
+                    .ok_or_else(|| Error::config("The test update manifest URL has no host."))?;
+                HttpClient::for_update_tests(&host)?
+            }
+            _ => HttpClient::for_updates()?,
+        };
         let client_id = options
             .client_id
             .clone()
@@ -292,6 +325,35 @@ impl Core {
             Some(url) => MojangClient::new(http.clone(), paths.clone()).with_manifest_url(url),
             None => MojangClient::new(http.clone(), paths.clone()),
         };
+        let update = UpdateService::new(
+            update::UpdateConfig {
+                manifest_url: options
+                    .update_manifest_url
+                    .clone()
+                    .unwrap_or_else(|| update::MANIFEST_URL.to_string()),
+                current_version: options
+                    .update_current_version
+                    .clone()
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                public_keys: options.update_public_keys.clone().unwrap_or_else(|| {
+                    PRODUCTION_PUBLIC_KEYS
+                        .iter()
+                        .map(|key| (*key).to_string())
+                        .collect()
+                }),
+                install: options
+                    .update_install
+                    .clone()
+                    .unwrap_or_else(update::install::detect),
+                skip_checks: options.skip_update_checks,
+            },
+            paths.clone(),
+            events.clone(),
+            options
+                .relauncher
+                .clone()
+                .unwrap_or_else(|| Arc::new(update::ProcessRelauncher)),
+        )?;
         let core = Self {
             inner: Arc::new(CoreInner {
                 options,
@@ -317,6 +379,8 @@ impl Core {
                 iroh_error: RwLock::new(None),
                 invite_host: Mutex::new(None),
                 incoming_invites: RwLock::new(read_incoming_invites(&paths)),
+                update,
+                update_http,
             }),
         };
         // An outstanding link must keep working after a restart, so bind the invite endpoint only
@@ -375,6 +439,9 @@ impl Core {
                 error: err,
             });
         }
+        // Crash recovery and `.old` cleanup. This is the last fallible-free step of startup: the
+        // config, index and sessions have loaded, so the new build is known to start.
+        core.inner.update.startup();
         core.start_session_validation();
         Ok(core)
     }
@@ -3248,6 +3315,45 @@ impl Core {
         hosted
     }
 
+    /// The updater's in-memory snapshot. Cheap enough for the tray to read on every tick.
+    pub async fn update_state(&self) -> UpdateView {
+        self.inner.update.view().await
+    }
+
+    /// ETag-aware check against the signed stable manifest. Emits `CoreEvent::UpdateChanged`.
+    pub async fn check_for_update(&self) -> Result<UpdateView> {
+        self.inner.update.check(&self.inner.update_http).await
+    }
+
+    /// Download, verify and stage the update beside the install. Hosting keeps running; progress
+    /// arrives through the normal `CoreEvent::Progress` rows.
+    pub async fn download_update(&self) -> Result<UpdateView> {
+        let view = self.inner.update.view().await;
+        let task = match &view.available {
+            Some(version) => format!("Downloading Syncraft {version}"),
+            None => "Downloading Syncraft update".to_string(),
+        };
+        let progress = self.progress_callback(None, &task, None);
+        self.inner
+            .update
+            .download(&self.inner.update_http, Some(progress))
+            .await
+    }
+
+    /// Ask not to be offered this version again. Only optional updates can be skipped.
+    pub async fn skip_update_version(&self, version: &str) -> Result<()> {
+        self.inner.update.skip(version).await
+    }
+
+    /// Swap the staged build and spawn the relauncher. The caller runs `shutdown()` first and
+    /// quits after this returns `Ok`. It refuses while any world is still hosted, because
+    /// `shutdown()` swallows stop errors and an update must never leave an orphaned server.
+    pub async fn apply_staged_update(&self) -> Result<()> {
+        let hosted = self.hosted_worlds().await;
+        update::refuse_if_hosted(&hosted)?;
+        self.inner.update.apply().await
+    }
+
     pub async fn open_data_folder(&self) -> Result<()> {
         open::that(self.inner.paths.root()).map_err(|e| {
             Error::storage(format!(
@@ -3712,25 +3818,48 @@ impl Core {
         task: &str,
         _total_hint: Option<u64>,
     ) -> ProgressCallback {
+        struct ProgressGate {
+            last_pct: u8,
+            last_emit: std::time::Instant,
+            last_bytes: u64,
+        }
         let sender = self.inner.events.clone();
         let world = world.map(str::to_string);
         let task = task.to_string();
-        let last = Arc::new(std::sync::Mutex::new(101u8));
+        let gate = Arc::new(std::sync::Mutex::new(ProgressGate {
+            last_pct: 101,
+            last_emit: std::time::Instant::now(),
+            last_bytes: 0,
+        }));
         Arc::new(move |done, total| {
             let pct = total
                 .filter(|t| *t > 0)
                 .map(|t| ((done as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8);
-            let changed = {
-                if let Ok(mut guard) = last.lock() {
-                    if pct.is_some() && Some(*guard) != pct {
-                        *guard = pct.unwrap_or(0);
-                        true
-                    } else {
-                        pct.is_none()
+            let changed = if let Ok(mut guard) = gate.lock() {
+                match pct {
+                    Some(value) => {
+                        if guard.last_pct != value {
+                            guard.last_pct = value;
+                            guard.last_emit = std::time::Instant::now();
+                            guard.last_bytes = done;
+                            true
+                        } else {
+                            false
+                        }
                     }
-                } else {
-                    true
+                    None => {
+                        let due = done == 0
+                            || done.saturating_sub(guard.last_bytes) >= 256 * 1024
+                            || guard.last_emit.elapsed() >= Duration::from_millis(100);
+                        if due {
+                            guard.last_emit = std::time::Instant::now();
+                            guard.last_bytes = done;
+                        }
+                        due
+                    }
                 }
+            } else {
+                true
             };
             if changed {
                 let _ = sender.send(CoreEvent::Progress {

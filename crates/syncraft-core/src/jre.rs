@@ -11,6 +11,8 @@ use crate::http::{Checksum, HttpClient, ProgressCallback};
 use crate::paths::DataPaths;
 
 const ADOPTIUM_ASSETS: &str = "https://api.adoptium.net/v3/assets/latest";
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Clone, Deserialize)]
 struct Asset {
@@ -310,8 +312,15 @@ fn find_java(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
+    use std::io::Read as _;
     let file = std::fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(Error::storage(
+            "Archive contains too many entries; refusing to extract it.",
+        ));
+    }
+    let mut total_bytes = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let Some(relative) = entry.enclosed_name() else {
@@ -338,8 +347,15 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_bytes);
         let mut output = std::fs::File::create(&out)?;
-        std::io::copy(&mut entry, &mut output)?;
+        let copied = std::io::copy(&mut (&mut entry).take(remaining + 1), &mut output)?;
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > MAX_EXTRACTED_BYTES {
+            return Err(Error::storage(
+                "Archive unpacks to more data than Syncraft allows; refusing it.",
+            ));
+        }
     }
     Ok(())
 }
@@ -348,7 +364,15 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(archive)?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut tar = tar::Archive::new(decoder);
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
     for entry in tar.entries()? {
+        entries_seen += 1;
+        if entries_seen > MAX_ARCHIVE_ENTRIES {
+            return Err(Error::storage(
+                "Archive contains too many entries; refusing to extract it.",
+            ));
+        }
         let mut entry = entry.map_err(|e| Error::storage(format!("Invalid tar archive: {e}")))?;
         let path = entry.path()?.to_path_buf();
         if !safe_relative_path(&path) {
@@ -360,6 +384,15 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
             ensure_extraction_target(dest, &out)?;
             std::fs::create_dir_all(&out)?;
         } else if kind.is_file() {
+            let size = entry.size();
+            total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
+                Error::storage("Archive unpacks to more data than Syncraft allows; refusing it.")
+            })?;
+            if total_bytes > MAX_EXTRACTED_BYTES {
+                return Err(Error::storage(
+                    "Archive unpacks to more data than Syncraft allows; refusing it.",
+                ));
+            }
             ensure_extraction_target(dest, &out)?;
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;

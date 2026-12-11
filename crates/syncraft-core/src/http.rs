@@ -13,7 +13,26 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
 
-pub const USER_AGENT_VALUE: &str = "Syncraft/0.1 (+https://github.com/syncraft/syncraft)";
+pub const USER_AGENT_VALUE: &str = "siddharthsaini/syncraft";
+
+/// The only hosts the self-updater talks to. GitHub serves release assets directly from
+/// `github.com` and redirects them to one of the two asset hosts.
+pub const UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// A restrictive transport for the updater: HTTPS only, at most five redirects, every hop on the
+/// allowlist, and a read timeout instead of a whole-request timeout (assets can be large but a
+/// stalled socket must not hang for minutes).
+#[derive(Debug, Clone)]
+struct UpdateTransport {
+    hosts: Vec<String>,
+    /// Only the test seam (`CoreOptions::update_manifest_url` pointing at a local wiremock
+    /// server) turns this on. Production always uses `for_updates`.
+    allow_http: bool,
+}
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
@@ -59,6 +78,7 @@ fn sha256_file(path: &Path, _expected: &str) -> Result<String> {
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
+    update: Option<UpdateTransport>,
 }
 
 impl HttpClient {
@@ -70,7 +90,66 @@ impl HttpClient {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            update: None,
+        })
+    }
+
+    /// The updater's transport: HTTPS only, five redirects at most, every redirect host checked,
+    /// a connect timeout and a per-read timeout instead of a 300 s whole-request deadline.
+    pub fn for_updates() -> Result<Self> {
+        let hosts = UPDATE_HOSTS.iter().map(|host| host.to_string()).collect();
+        Self::update_client(hosts, false)
+    }
+
+    /// Test seam used only when `CoreOptions::update_manifest_url` points at a local wiremock
+    /// server: the manifest URL's host is trusted and plain HTTP is allowed. Never reachable from
+    /// the production manifest URL.
+    pub fn for_update_tests(host: &str) -> Result<Self> {
+        Self::update_client(vec![host.to_string()], true)
+    }
+
+    fn update_client(hosts: Vec<String>, allow_http: bool) -> Result<Self> {
+        let policy_hosts = hosts.clone();
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !url_allowed(attempt.url(), &policy_hosts, allow_http) {
+                return attempt.error("redirect to a host Syncraft does not update from");
+            }
+            attempt.follow()
+        });
+        let client = Client::builder()
+            .user_agent(USER_AGENT_VALUE)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .https_only(!allow_http)
+            .redirect(policy)
+            .build()
+            .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
+        Ok(Self {
+            client,
+            update: Some(UpdateTransport { hosts, allow_http }),
+        })
+    }
+
+    /// Whether a URL may be fetched for an update. Scheme, credentials and host are all checked;
+    /// an update client with no policy never reaches this from production code.
+    pub fn allows_update_url(&self, raw: &str) -> bool {
+        let Some(update) = self.update.as_ref() else {
+            return false;
+        };
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            return false;
+        };
+        url_allowed(&url, &update.hosts, update.allow_http)
+    }
+
+    /// Whether this transport was built by the test seam (plain HTTP and a local host).
+    pub fn update_allows_http(&self) -> bool {
+        self.update.as_ref().is_some_and(|update| update.allow_http)
     }
 
     pub fn raw(&self) -> &Client {
@@ -112,14 +191,42 @@ impl HttpClient {
         checksum: Option<Checksum>,
         progress: Option<ProgressCallback>,
     ) -> Result<()> {
+        self.download_with_limit(url, destination, checksum, progress, None)
+            .await
+    }
+
+    /// Download to `destination`, enforcing an optional upper byte limit mid-stream before
+    /// verification or moving into place.
+    pub async fn download_with_limit(
+        &self,
+        url: &str,
+        destination: &Path,
+        checksum: Option<Checksum>,
+        progress: Option<ProgressCallback>,
+        max_bytes: Option<u64>,
+    ) -> Result<()> {
         if let (Some(parent), Some(checksum)) = (destination.parent(), checksum.as_ref()) {
-            std::fs::create_dir_all(parent)?;
-            if destination.exists() && checksum.verify(destination).is_ok() {
-                if let Some(cb) = &progress {
-                    let len = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
-                    cb(len, Some(len));
+            tokio::fs::create_dir_all(parent).await?;
+            if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                let len = tokio::fs::metadata(destination)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let size_ok = max_bytes.is_none_or(|limit| len <= limit);
+                if size_ok {
+                    let check = checksum.clone();
+                    let dest = destination.to_path_buf();
+                    let verified = tokio::task::spawn_blocking(move || check.verify(&dest))
+                        .await
+                        .ok()
+                        .is_some_and(|r| r.is_ok());
+                    if verified {
+                        if let Some(cb) = &progress {
+                            cb(len, Some(len));
+                        }
+                        return Ok(());
+                    }
                 }
-                return Ok(());
             }
         }
         let mut last_error = None;
@@ -128,13 +235,20 @@ impl HttpClient {
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
             }
             match self
-                .download_once(url, destination, checksum.as_ref(), progress.clone())
+                .download_once(
+                    url,
+                    destination,
+                    checksum.as_ref(),
+                    progress.clone(),
+                    max_bytes,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(err) => {
-                    let retryable = matches!(err.kind, crate::error::ErrorKind::Network);
-                    last_error = Some(err);
+                Err(attempt_err) => {
+                    let retryable = attempt_err.retryable
+                        && matches!(attempt_err.error.kind, crate::error::ErrorKind::Network);
+                    last_error = Some(attempt_err.error);
                     if !retryable {
                         break;
                     }
@@ -150,15 +264,25 @@ impl HttpClient {
         destination: &Path,
         checksum: Option<&Checksum>,
         progress: Option<ProgressCallback>,
-    ) -> Result<()> {
-        let response = self.client.get(url).send().await?;
+        max_bytes: Option<u64>,
+    ) -> std::result::Result<(), DownloadAttemptError> {
+        let response = self.client.get(url).send().await.map_err(Error::from)?;
         let response = Self::ensure_success(response).await?;
         let total = response.content_length();
+        if let (Some(limit), Some(declared)) = (max_bytes, total)
+            && declared > limit
+        {
+            return Err(DownloadAttemptError::fatal(Error::network(
+                "The download is larger than Syncraft will accept.",
+            )));
+        }
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(Error::from)?;
         let tmp = parent.join(format!(".download-{}.part", uuid::Uuid::new_v4()));
-        let result = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
+        let result: std::result::Result<(), DownloadAttemptError> = async {
+            let mut file = tokio::fs::File::create(&tmp).await.map_err(Error::from)?;
             let mut stream = response.bytes_stream();
             let mut downloaded = 0u64;
             if let Some(cb) = &progress {
@@ -167,23 +291,39 @@ impl HttpClient {
             while let Some(chunk) = stream.next().await {
                 let chunk =
                     chunk.map_err(|e| Error::network(format!("Download interrupted: {e}")))?;
-                file.write_all(&chunk).await?;
-                downloaded += chunk.len() as u64;
+                let next_total = downloaded.saturating_add(chunk.len() as u64);
+                if let Some(limit) = max_bytes
+                    && next_total > limit
+                {
+                    return Err(DownloadAttemptError::fatal(Error::network(
+                        "The download is larger than Syncraft will accept.",
+                    )));
+                }
+                file.write_all(&chunk).await.map_err(Error::from)?;
+                downloaded = next_total;
                 if let Some(cb) = &progress {
                     cb(downloaded, total);
                 }
             }
-            file.flush().await?;
-            file.sync_all().await?;
+            file.flush().await.map_err(Error::from)?;
+            file.sync_all().await.map_err(Error::from)?;
             drop(file);
             if let Some(checksum) = checksum {
-                checksum.verify(&tmp)?;
+                let check = checksum.clone();
+                let path = tmp.clone();
+                tokio::task::spawn_blocking(move || check.verify(&path))
+                    .await
+                    .map_err(|e| Error::storage(format!("Download verification failed: {e}")))??;
             }
             // Windows cannot rename over an existing file.
-            if destination.exists() {
-                std::fs::remove_file(destination)?;
+            if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                tokio::fs::remove_file(destination)
+                    .await
+                    .map_err(Error::from)?;
             }
-            std::fs::rename(&tmp, destination)?;
+            tokio::fs::rename(&tmp, destination)
+                .await
+                .map_err(Error::from)?;
             if let Some(cb) = &progress {
                 cb(downloaded, total);
             }
@@ -254,6 +394,26 @@ impl HttpClient {
     }
 }
 
+fn url_allowed(url: &reqwest::Url, hosts: &[String], allow_http: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+    if !scheme_ok {
+        return false;
+    }
+    if !allow_http && !matches!(url.port(), None | Some(443)) {
+        return false;
+    }
+    url.host_str()
+        .map(|host| {
+            hosts
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
+        .unwrap_or(false)
+}
+
 pub fn http_status_error(status: StatusCode, body: &str) -> Error {
     let detail = body.lines().next().unwrap_or("").trim();
     let error = match status {
@@ -313,6 +473,29 @@ fn github_status_error(
         s => Error::github(format!("GitHub API error (HTTP {}): {message}", s.as_u16())),
     };
     error.with_status(status.as_u16())
+}
+
+struct DownloadAttemptError {
+    error: Error,
+    retryable: bool,
+}
+
+impl DownloadAttemptError {
+    fn fatal(error: Error) -> Self {
+        Self {
+            error,
+            retryable: false,
+        }
+    }
+}
+
+impl From<Error> for DownloadAttemptError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retryable: true,
+        }
+    }
 }
 
 pub fn temp_download_path(parent: &Path, hint: &str) -> PathBuf {

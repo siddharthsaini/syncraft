@@ -17,6 +17,7 @@ pub mod paths;
 pub mod secret;
 pub mod server;
 pub mod sync;
+pub mod update;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -33,3 +34,4 @@ pub use models::{
     PerformanceSnapshot, ServerPhase, ServerStatus, SyncStatus, VersionEntry, WorldConfig,
     WorldRecord, WorldState,
 };
+pub use update::{InstallKind, InstallTarget, RelaunchPlan, Relauncher, UpdateState, UpdateView};

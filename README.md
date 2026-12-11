@@ -82,6 +82,11 @@ no Electron, no webview, no telemetry.
   live status, Start/Stop/Restart, **Open servers**, **Open settings**, **Open data folder** and
   **Quit Syncraft**. On macOS the Dock icon goes away while the window is closed; a real Quit
   (⌘Q, Ctrl+Q, the tray item, or Force Quit) leaves no background process behind.
+- **Signed in-app updates.** Running copies check GitHub Releases, verify an ed25519-signed
+  manifest, download the build for their platform, check its SHA-256, swap it atomically and
+  restart. Updates are optional unless the release marks itself mandatory (or is below the
+  minimum supported version), and a forced update never stops a hosted world until the user
+  confirms. No Developer ID, no Authenticode: the trust root is Syncraft's own public key.
 - **Private by default.** No telemetry, no hosted backend, no webview and no client secret in the
   binary. Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages.
 
@@ -322,7 +327,7 @@ The development override lives in `config/app.example.toml`; copy it to `config/
 ```text
 syncraft/
   crates/syncraft-core/   # all logic; no UI dependency
-    src/mojang.rs jre.rs server/ github/ sync/ net/ members.rs
+    src/mojang.rs jre.rs update/ server/ github/ sync/ net/ members.rs
     examples/             # run_server, bridge_latency, join_latency
     tests/                # E2E: members, rename, world version, new-world seed,
                           # Java archive extraction, add-existing, local-changes,
@@ -362,7 +367,14 @@ cargo test -p syncraft-core --test jre_archive -- --nocapture
 cargo test -p syncraft-core --test add_existing -- --nocapture
 cargo test -p syncraft-core --test local_changes -- --nocapture
 cargo test -p syncraft-core --test server_properties -- --nocapture
+cargo test -p syncraft-core --test self_update -- --nocapture     # self-update-*.json
 ```
+
+The self-update suite drives the real `Core` against a wiremock manifest/asset server with a fake
+installation and a recording relauncher. It covers optional and forced updates, tampered manifests
+and assets, downgrades, replayed manifests, missing platform entries, hostile redirects, tar-slip
+archives, read-only installs, refusing while hosting, interrupted swaps and relaunch failures, and
+writes `target/test-artifacts/self-update-*.json` with the decisions and install hashes.
 
 The Java-archive test can also run against the real Adoptium archive (145 relative symlinks in
 Temurin 21.0.13); only extraction is checked because the archive is for the host's platform:
@@ -411,9 +423,20 @@ Releases are **manual only**; nothing is published on push or tag.
 2. Enter the tag for the version in `Cargo.toml`, for example `v1.0.0`.
 3. Run it — Linux, macOS and Windows build in parallel, then a GitHub Release is published with:
 
-   - `Syncraft-v1.0.0-macos-<arch>.dmg`
-   - `Syncraft-v1.0.0-windows-x64.zip` and a raw `Syncraft.exe`
-   - `Syncraft-v1.0.0-linux-x86_64.tar.gz`
+   - `Syncraft-v1.0.0-macos-<arch>.dmg` and `Syncraft-v1.0.0-macos-<arch>.app.tar.gz` (the
+     bundle the in-app updater swaps in)
+   - `Syncraft-v1.0.0-windows-x64.zip` and a raw `Syncraft.exe` (the updater's Windows asset)
+   - `Syncraft-v1.0.0-linux-x86_64.tar.gz` (contains the bare `syncraft-app` the updater replaces)
+   - `latest.json` and `latest.json.sig` — the signed update manifest read by installed copies
+
+   The workflow refuses a tag that does not equal the workspace version in `Cargo.toml` (otherwise
+   every install would be offered the same update forever), validates
+   `min_supported_version <= version`, hashes every platform asset, and signs the manifest with
+   `SYNCRAFT_UPDATE_SIGNING_KEY` (or the `_BACKUP` key).
+4. Optional workflow inputs control how the release is offered:
+   - `mandatory` — force every older install to update;
+   - `min_supported_version` — force installs older than this (empty = none);
+   - `notes` — short markdown for the in-app banner.
 
 To build the macOS app bundle locally:
 
@@ -429,6 +452,46 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
 > for **right-click → Open** on first launch. Set `SYNCRAFT_CODESIGN_IDENTITY` and
 > `SYNCRAFT_NOTARY_PROFILE` on a machine with a Developer ID to sign and notarize locally.
 
+## Updates
+
+Syncraft updates itself from GitHub Releases. About ten seconds after launch (and every six hours
+while it runs) it fetches two small files:
+
+```text
+https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json
+https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json.sig
+```
+
+`releases/latest` skips drafts and pre-releases, so a beta never reaches a stable user. The
+signature is verified over the exact manifest bytes **before** the JSON is parsed, against two
+ed25519 public keys compiled into the app (primary + backup; either may sign). The release's private
+key exists only in the `SYNCRAFT_UPDATE_SIGNING_KEY` Actions secret.
+
+- **Optional** (the default): a banner offers **Update now**, **Later** and **Skip this version**.
+  The update downloads while hosting continues, then the normal quit confirmation stops the server
+  gracefully and Syncraft restarts in the new version.
+- **Forced** (`mandatory: true`, or the installed version is below `min_supported_version`): a
+  modal blocks the app until it is applied. Only **Update now** and **Quit** are offered, and a
+  hosted world is still saved and stopped only after the user confirms.
+- **Informational**: a newer release with no build for this platform, or a package-managed /
+  read-only installation (MSI, deb, `/usr`, `/snap`, Nix), shows **Open release page** instead of
+  replacing itself.
+- Settings → **Updates** has the automatic-check switch and **Check now**. Turning it off makes no
+  update requests. Offline or failed checks fail open: no banner, no error dialog.
+
+What is verified before anything runs: the ed25519 signature, schema 1, a semver version greater
+than the installed one, a `published_at` not older than the last accepted manifest (replay
+protection), the platform URL (HTTPS and a GitHub host, at most five checked redirects), the asset
+SHA-256 and size, and the archive entry paths (the same extractor used for Java runtimes). The new
+build is staged on the same filesystem, swapped atomically, and the old copy is kept as `.old`
+until the next successful start. The relaunched process waits for the old PID before touching the
+data directory.
+
+The only new network traffic is those three requests (manifest, signature, asset); they carry no
+token, device id or world data, though GitHub and its CDN necessarily receive the caller's IP
+address and `User-Agent: siddharthsaini/syncraft`. Key custody, forced releases, pulling a bad
+release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).
+
 ## Security and privacy
 
 - The Minecraft server binds to `127.0.0.1`; the only remote path is the authenticated iroh bridge.
@@ -438,7 +501,10 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
   fallback is a `0600` file with a visible warning.
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages. Git
   authentication is an ephemeral `http.extraheader` for a single command.
-- No telemetry, no hosted backend, no webview and no client secret in the binary.
+- No telemetry, no hosted backend, no webview and no client secret in the binary. The only update
+  traffic is an unauthenticated GET to GitHub for `latest.json`, its signature and the release
+  asset (revealing only the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing
+  about the device or its worlds is sent.
 - Secret scanning and push protection are enabled on the GitHub repository. The tracked
   `.githooks/pre-commit` hook blocks staged credentials, CI scans every commit with `gitleaks`, and
   `scripts/secret-scan.sh` reproduces that full-history scan locally.
@@ -449,9 +515,11 @@ Version **1.1.0 (beta)** adds the background menu bar service on top of mileston
 is exercised end to end against local bare repositories, a headless scene suite and wiremock
 contract tests for the GitHub API. Live browser authorization, real collaborator invitations and
 the full two-machine host/join run still need a manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md)
-lists exactly what is unverified.
+lists exactly what is unverified. Signed in-app updates are implemented and covered by the
+`self_update` E2E suite; a real cross-OS release update still needs the manual checklist in
+`docs/FINDINGS.md`.
 
-Out of scope for v1: Bedrock, Paper/Fabric/Forge, mods, installers, auto-update, a hosted backend,
+Out of scope for v1: Bedrock, Paper/Fabric/Forge, mods, installers, a hosted backend,
 JRE sandboxing, telemetry, history squashing, heartbeat stale-lock detection, mid-session snapshots
 and bundled Git.
 
@@ -460,7 +528,8 @@ contributions are recorded in [`NOTICE`](NOTICE).
 
 ## Docs
 
-- [`docs/FINDINGS.md`](docs/FINDINGS.md) — verified API behavior, deviations and blockers
+- [`docs/FINDINGS.md`](docs/FINDINGS.md) — verified API behavior, deviations, blockers and the update checklist
+- [`docs/UPDATES.md`](docs/UPDATES.md) — signed update design, failure modes, release key custody and runbook
 - [`docs/UI-REFERENCE.md`](docs/UI-REFERENCE.md) — glass UI inspiration and implementation notes
 - [`docs/SKILLS.md`](docs/SKILLS.md) — project-scoped agent skills
 - [`docs/RELEASE-1.1.0.md`](docs/RELEASE-1.1.0.md) — the menu bar service release notes

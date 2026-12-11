@@ -14,6 +14,7 @@ use syncraft_core::models::{
     IncomingInvite, LockFile, Member, NewWorldSettings, PendingInvite, PerformanceSnapshot,
     ServerPhase, ServerStatus, SyncStatus, WorldConfig, WorldRecord, WorldState, validate_seed,
 };
+use syncraft_core::update::{UpdateState, UpdateView};
 use syncraft_core::{
     AcceptInviteResult, Core, CoreEvent, CoreHealth, Error, RenameResult, Result,
     ServerPropertiesSaved,
@@ -62,6 +63,14 @@ pub enum NewWorldMode {
 pub enum HostAction {
     Starting,
     Stopping,
+}
+
+/// Why the quit pipeline is running: a normal quit, or restarting into a staged update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuitIntent {
+    #[default]
+    Quit,
+    ApplyUpdate,
 }
 
 /// The two sliders under the frosted-glass switch.
@@ -200,8 +209,18 @@ pub enum Msg {
     Logout(Result<()>),
     /// The core's answer to a quit request: the worlds whose server it is hosting.
     QuitHosted(Vec<String>),
-    /// The graceful shutdown is done; the app leaves.
+    /// The graceful shutdown is done; the app leaves or applies an update.
     QuitReady,
+    /// A fresh updater snapshot (bootstrap, the 6 h poll, or the tray).
+    Update(UpdateView),
+    /// The Settings "Check now" result.
+    UpdateChecked(Result<UpdateView>),
+    /// `download_update` finished: staged on success.
+    UpdateDownloaded(Result<UpdateView>),
+    /// `skip_update_version` finished.
+    UpdateSkipped(Result<()>),
+    /// `apply_staged_update` finished: on success the app relaunches and quits.
+    UpdateApplied(Result<()>),
 }
 
 pub struct SyncraftApp {
@@ -265,6 +284,14 @@ pub struct SyncraftApp {
     pub quit_worlds: Vec<String>,
     pub quit_checking: bool,
     pub quitting: bool,
+    /// Whether the quit pipeline is a normal quit or an update restart.
+    pub quit_intent: QuitIntent,
+    /// The updater snapshot. Every new field exists in both `new()` and `demo()`.
+    pub update: UpdateView,
+    /// "Later" on the optional banner only dismisses it for this session.
+    pub update_deferred: bool,
+    /// Whether the optional banner's release notes are expanded.
+    pub update_notes_open: bool,
     /// True while the New world form is creating its repository and runtime.
     pub creating: bool,
     /// True while the Settings rename action is checking and publishing.
@@ -355,6 +382,7 @@ impl SyncraftApp {
         let worlds = rt.block_on(core.list_worlds());
         let health = rt.block_on(core.health());
         let config = rt.block_on(core.config());
+        let update = rt.block_on(core.update_state());
         let theme = Theme::for_prefs(
             config.theme,
             gpui::WindowAppearance::Dark,
@@ -425,6 +453,10 @@ impl SyncraftApp {
             quit_worlds: Vec::new(),
             quit_checking: false,
             quitting: false,
+            quit_intent: QuitIntent::Quit,
+            update,
+            update_deferred: false,
+            update_notes_open: false,
             creating: false,
             renaming: false,
             changing_version: false,
@@ -501,6 +533,7 @@ impl SyncraftApp {
         self.refresh_incoming();
         self.refresh_health();
         self.refresh_config();
+        self.refresh_update();
     }
 
     fn begin_action(&mut self, label: impl Into<String>) {
@@ -587,6 +620,141 @@ impl SyncraftApp {
         self.rt.spawn(async move {
             let _ = tx.send(Msg::Config(core.config().await));
         });
+    }
+
+    /// Pull the updater's in-memory snapshot. Messages are dropped while no window is open, so a
+    /// newly opened window bootstraps from this instead of waiting for the next check.
+    pub fn refresh_update(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::Update(core.update_state().await));
+        });
+    }
+
+    /// The Settings "Check now" button.
+    pub fn check_update(&mut self) {
+        if matches!(
+            self.update.state,
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+        ) {
+            return;
+        }
+        self.clear_error();
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::UpdateChecked(core.check_for_update().await));
+        });
+    }
+
+    /// Download and stage, then run the normal quit pipeline. Hosting continues during the
+    /// download; if a server is running the quit confirmation appears before anything stops.
+    pub fn start_update(&mut self, cx: &mut Context<Self>) {
+        if self.quitting
+            || matches!(
+                self.update.state,
+                UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+            )
+        {
+            return;
+        }
+        if self.update.state == UpdateState::Staged {
+            self.request_apply_update(cx);
+            return;
+        }
+        if !self.update.can_self_update() {
+            return;
+        }
+        self.clear_error();
+        self.update_deferred = false;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::UpdateDownloaded(core.download_update().await));
+        });
+        cx.notify();
+    }
+
+    fn prepare_apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || self.update.state != UpdateState::Staged {
+            return;
+        }
+        self.request_apply_update(cx);
+    }
+
+    /// Ask the core which worlds it is hosting before restarting, so the confirmation can name
+    /// them exactly like a normal quit does.
+    pub fn request_apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || self.quit_open || self.quit_checking {
+            return;
+        }
+        self.quit_intent = QuitIntent::ApplyUpdate;
+        self.quit_checking = true;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let hosted = core.hosted_worlds().await;
+            let _ = tx.send(Msg::QuitHosted(hosted));
+        });
+        cx.notify();
+    }
+
+    pub fn defer_update(&mut self, cx: &mut Context<Self>) {
+        self.update_deferred = true;
+        cx.notify();
+    }
+
+    pub fn toggle_update_notes(&mut self, cx: &mut Context<Self>) {
+        self.update_notes_open = !self.update_notes_open;
+        cx.notify();
+    }
+
+    pub fn skip_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.forced
+            || matches!(
+                self.update.state,
+                UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+            )
+        {
+            return;
+        }
+        let Some(version) = self.update.available.clone() else {
+            return;
+        };
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::UpdateSkipped(core.skip_update_version(&version).await));
+        });
+        cx.notify();
+    }
+
+    pub fn set_auto_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.auto_update_check = on;
+        self.persist_config();
+        if on {
+            // Turning it back on should not wait up to six hours for the next scheduled tick.
+            self.check_update();
+        }
+        cx.notify();
+    }
+
+    /// The optional banner: a real update this build can install, not dismissed this session.
+    pub fn update_banner_visible(&self) -> bool {
+        self.update.has_update() && !self.update.forced && !self.update_deferred
+    }
+
+    /// Take a new updater snapshot. "Later" is per offered version: a newer release must not
+    /// inherit an earlier dismissal.
+    pub(crate) fn set_update(&mut self, view: UpdateView) {
+        if view.available != self.update.available {
+            self.update_deferred = false;
+        }
+        if view.forced {
+            self.account_menu_open = false;
+        }
+        self.update = view;
     }
 
     /// Re-read the open world so the Settings tab shows its current git state.
@@ -1856,6 +2024,7 @@ impl SyncraftApp {
                 | Msg::PortFreed(_)
                 | Msg::QuitHosted(_)
                 | Msg::QuitReady
+                | Msg::Update(_)
         );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),
@@ -2664,6 +2833,53 @@ impl SyncraftApp {
                     Err(err) => self.port_error = Some(err),
                 }
             }
+            Msg::Update(view) => self.set_update(view),
+            Msg::UpdateChecked(result) => match result {
+                Ok(view) => {
+                    if view.error.is_none() {
+                        self.clear_error();
+                    }
+                    self.set_update(view);
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::UpdateDownloaded(result) => match result {
+                Ok(view) => {
+                    if view.error.is_none() {
+                        self.clear_error();
+                    }
+                    self.set_update(view);
+                    self.prepare_apply_update(cx);
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::UpdateSkipped(result) => match result {
+                Ok(()) => {
+                    self.set_notice("Syncraft will not offer this version again.");
+                    self.refresh_update();
+                }
+                Err(err) => self.set_error(err),
+            },
+            Msg::UpdateApplied(result) => match result {
+                Ok(()) => {
+                    // Remove the status item before the process leaves; the tray must not
+                    // survive as a ghost icon until the cursor passes over it.
+                    if let Some(controller) = crate::menubar::controller(cx) {
+                        controller.shutdown();
+                    }
+                    cx.quit()
+                }
+                Err(err) => {
+                    // The world was saved before the attempt; stay running so the user can
+                    // retry. Nothing was swapped on a failure.
+                    self.quitting = false;
+                    self.quit_open = false;
+                    self.quit_checking = false;
+                    self.quit_intent = QuitIntent::Quit;
+                    self.set_error(err);
+                    self.refresh_update();
+                }
+            },
             Msg::QuitHosted(hosted) => {
                 self.quit_checking = false;
                 if hosted.is_empty() {
@@ -2685,12 +2901,23 @@ impl SyncraftApp {
                 }
             }
             Msg::QuitReady => {
-                // Remove the status item before the process leaves; Windows and macOS would
-                // otherwise keep a ghost icon until the cursor passed over the tray.
-                if let Some(controller) = crate::menubar::controller(cx) {
-                    controller.shutdown();
+                if self.quit_intent == QuitIntent::ApplyUpdate {
+                    // The shutdown is done. Swap the staged build and relaunch; only after the
+                    // relauncher succeeds does the app leave. An error keeps it running.
+                    let core = self.core.clone();
+                    let tx = self.tx.clone();
+                    self.rt.spawn(async move {
+                        let _ = tx.send(Msg::UpdateApplied(core.apply_staged_update().await));
+                    });
+                    cx.notify();
+                } else {
+                    // Remove the status item before the process leaves; Windows and macOS would
+                    // otherwise keep a ghost icon until the cursor passed over the tray.
+                    if let Some(controller) = crate::menubar::controller(cx) {
+                        controller.shutdown();
+                    }
+                    cx.quit()
                 }
-                cx.quit()
             }
         }
         if clear_busy {
@@ -2782,6 +3009,7 @@ impl SyncraftApp {
             }
             CoreEvent::Error { error, .. } => self.set_error(error),
             CoreEvent::Warning { message, .. } => self.set_notice(message),
+            CoreEvent::UpdateChanged { view } => self.set_update(view),
         }
     }
 
@@ -2967,6 +3195,20 @@ impl SyncraftApp {
             quit_worlds: Vec::new(),
             quit_checking: false,
             quitting: false,
+            quit_intent: QuitIntent::Quit,
+            update: UpdateView {
+                state: UpdateState::Idle,
+                current: env!("CARGO_PKG_VERSION").to_string(),
+                available: None,
+                forced: false,
+                notes: None,
+                notes_url: None,
+                install_kind: syncraft_core::InstallKind::Portable,
+                last_checked: None,
+                error: None,
+            },
+            update_deferred: false,
+            update_notes_open: false,
             creating: false,
             renaming: false,
             changing_version: false,
@@ -3313,8 +3555,47 @@ impl SyncraftApp {
             "account-menu" => {
                 app.account_menu_open = true;
             }
+            "update-optional" => {
+                app.update = demo_update(UpdateState::Available, false);
+            }
+            "update-forced" => {
+                app.update = demo_update(UpdateState::Available, true);
+            }
+            "update-downloading" => {
+                app.update = demo_update(UpdateState::Downloading, true);
+                app.progress.push(ProgressItem {
+                    task: "Downloading Syncraft 1.2.0".into(),
+                    pct: Some(0.42),
+                    detail: Some("32 MB of 76 MB".into()),
+                });
+                app.in_flight = 1;
+            }
+            "update-failed" => {
+                app.update = demo_update(UpdateState::Failed, true);
+                app.update.error = Some(
+                    "GitHub is unreachable. Syncraft will try again when the connection is back."
+                        .into(),
+                );
+            }
             _ => {}
         }
         app
+    }
+}
+
+/// A representative optional update for the headless scenes (`scripts/render-screens.sh`).
+fn demo_update(state: UpdateState, forced: bool) -> UpdateView {
+    UpdateView {
+        state,
+        current: env!("CARGO_PKG_VERSION").to_string(),
+        available: Some("1.2.0".into()),
+        forced,
+        notes: Some(
+            "A new Syncraft is available.\n\n- Hosting is more reliable on Windows.\n- The world list loads faster.\n- Fixed a rare crash when quitting while a server was saving.".into(),
+        ),
+        notes_url: Some("https://github.com/siddharthsaini/syncraft/releases/tag/v1.2.0".into()),
+        install_kind: syncraft_core::InstallKind::Portable,
+        last_checked: Some("2026-12-12T01:00:00Z".into()),
+        error: None,
     }
 }
