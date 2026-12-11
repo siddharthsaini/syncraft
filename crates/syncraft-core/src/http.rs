@@ -191,14 +191,42 @@ impl HttpClient {
         checksum: Option<Checksum>,
         progress: Option<ProgressCallback>,
     ) -> Result<()> {
+        self.download_with_limit(url, destination, checksum, progress, None)
+            .await
+    }
+
+    /// Download to `destination`, enforcing an optional upper byte limit mid-stream before
+    /// verification or moving into place.
+    pub async fn download_with_limit(
+        &self,
+        url: &str,
+        destination: &Path,
+        checksum: Option<Checksum>,
+        progress: Option<ProgressCallback>,
+        max_bytes: Option<u64>,
+    ) -> Result<()> {
         if let (Some(parent), Some(checksum)) = (destination.parent(), checksum.as_ref()) {
-            std::fs::create_dir_all(parent)?;
-            if destination.exists() && checksum.verify(destination).is_ok() {
-                if let Some(cb) = &progress {
-                    let len = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
-                    cb(len, Some(len));
+            tokio::fs::create_dir_all(parent).await?;
+            if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                let len = tokio::fs::metadata(destination)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let size_ok = max_bytes.is_none_or(|limit| len <= limit);
+                if size_ok {
+                    let check = checksum.clone();
+                    let dest = destination.to_path_buf();
+                    let verified = tokio::task::spawn_blocking(move || check.verify(&dest))
+                        .await
+                        .ok()
+                        .is_some_and(|r| r.is_ok());
+                    if verified {
+                        if let Some(cb) = &progress {
+                            cb(len, Some(len));
+                        }
+                        return Ok(());
+                    }
                 }
-                return Ok(());
             }
         }
         let mut last_error = None;
@@ -207,13 +235,20 @@ impl HttpClient {
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
             }
             match self
-                .download_once(url, destination, checksum.as_ref(), progress.clone())
+                .download_once(
+                    url,
+                    destination,
+                    checksum.as_ref(),
+                    progress.clone(),
+                    max_bytes,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(err) => {
-                    let retryable = matches!(err.kind, crate::error::ErrorKind::Network);
-                    last_error = Some(err);
+                Err(attempt_err) => {
+                    let retryable = attempt_err.retryable
+                        && matches!(attempt_err.error.kind, crate::error::ErrorKind::Network);
+                    last_error = Some(attempt_err.error);
                     if !retryable {
                         break;
                     }
@@ -229,15 +264,25 @@ impl HttpClient {
         destination: &Path,
         checksum: Option<&Checksum>,
         progress: Option<ProgressCallback>,
-    ) -> Result<()> {
-        let response = self.client.get(url).send().await?;
+        max_bytes: Option<u64>,
+    ) -> std::result::Result<(), DownloadAttemptError> {
+        let response = self.client.get(url).send().await.map_err(Error::from)?;
         let response = Self::ensure_success(response).await?;
         let total = response.content_length();
+        if let (Some(limit), Some(declared)) = (max_bytes, total)
+            && declared > limit
+        {
+            return Err(DownloadAttemptError::fatal(Error::network(
+                "The download is larger than Syncraft will accept.",
+            )));
+        }
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(Error::from)?;
         let tmp = parent.join(format!(".download-{}.part", uuid::Uuid::new_v4()));
-        let result = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
+        let result: std::result::Result<(), DownloadAttemptError> = async {
+            let mut file = tokio::fs::File::create(&tmp).await.map_err(Error::from)?;
             let mut stream = response.bytes_stream();
             let mut downloaded = 0u64;
             if let Some(cb) = &progress {
@@ -246,23 +291,39 @@ impl HttpClient {
             while let Some(chunk) = stream.next().await {
                 let chunk =
                     chunk.map_err(|e| Error::network(format!("Download interrupted: {e}")))?;
-                file.write_all(&chunk).await?;
-                downloaded += chunk.len() as u64;
+                let next_total = downloaded.saturating_add(chunk.len() as u64);
+                if let Some(limit) = max_bytes
+                    && next_total > limit
+                {
+                    return Err(DownloadAttemptError::fatal(Error::network(
+                        "The download is larger than Syncraft will accept.",
+                    )));
+                }
+                file.write_all(&chunk).await.map_err(Error::from)?;
+                downloaded = next_total;
                 if let Some(cb) = &progress {
                     cb(downloaded, total);
                 }
             }
-            file.flush().await?;
-            file.sync_all().await?;
+            file.flush().await.map_err(Error::from)?;
+            file.sync_all().await.map_err(Error::from)?;
             drop(file);
             if let Some(checksum) = checksum {
-                checksum.verify(&tmp)?;
+                let check = checksum.clone();
+                let path = tmp.clone();
+                tokio::task::spawn_blocking(move || check.verify(&path))
+                    .await
+                    .map_err(|e| Error::storage(format!("Download verification failed: {e}")))??;
             }
             // Windows cannot rename over an existing file.
-            if destination.exists() {
-                std::fs::remove_file(destination)?;
+            if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                tokio::fs::remove_file(destination)
+                    .await
+                    .map_err(Error::from)?;
             }
-            std::fs::rename(&tmp, destination)?;
+            tokio::fs::rename(&tmp, destination)
+                .await
+                .map_err(Error::from)?;
             if let Some(cb) = &progress {
                 cb(downloaded, total);
             }
@@ -412,6 +473,29 @@ fn github_status_error(
         s => Error::github(format!("GitHub API error (HTTP {}): {message}", s.as_u16())),
     };
     error.with_status(status.as_u16())
+}
+
+struct DownloadAttemptError {
+    error: Error,
+    retryable: bool,
+}
+
+impl DownloadAttemptError {
+    fn fatal(error: Error) -> Self {
+        Self {
+            error,
+            retryable: false,
+        }
+    }
+}
+
+impl From<Error> for DownloadAttemptError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retryable: true,
+        }
+    }
 }
 
 pub fn temp_download_path(parent: &Path, hint: &str) -> PathBuf {

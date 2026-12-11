@@ -33,8 +33,8 @@ pub fn stage(
         Error::storage("This copy of Syncraft does not look like an .app bundle.")
             .with_action("Install the new version from the release page.")
     })?;
-    let dir = staging_dir(target, version)?;
-    let extracted = dir.join("extracted");
+    let guard = staging_dir(target, version)?;
+    let extracted = guard.path().join("extracted");
     std::fs::create_dir_all(&extracted)?;
     extract_tar_gz(archive, &extracted)?;
 
@@ -74,6 +74,7 @@ pub fn stage(
         );
     }
 
+    let _ = guard.disarm();
     Ok(Staged {
         version: version.to_string(),
         kind: target.kind,

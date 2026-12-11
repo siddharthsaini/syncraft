@@ -488,8 +488,9 @@ until the next successful start. The relaunched process waits for the old PID be
 data directory.
 
 The only new network traffic is those three requests (manifest, signature, asset); they carry no
-token, device id or world data. Key custody, forced releases, pulling a bad release and the
-per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).
+token, device id or world data, though GitHub and its CDN necessarily receive the caller's IP
+address and `User-Agent: siddharthsaini/syncraft`. Key custody, forced releases, pulling a bad
+release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).
 
 ## Security and privacy
 
@@ -502,7 +503,8 @@ per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).
   authentication is an ephemeral `http.extraheader` for a single command.
 - No telemetry, no hosted backend, no webview and no client secret in the binary. The only update
   traffic is an unauthenticated GET to GitHub for `latest.json`, its signature and the release
-  asset; nothing about the device or its worlds is sent.
+  asset (revealing only the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing
+  about the device or its worlds is sent.
 - Secret scanning and push protection are enabled on the GitHub repository. The tracked
   `.githooks/pre-commit` hook blocks staged credentials, CI scans every commit with `gitleaks`, and
   `scripts/secret-scan.sh` reproduces that full-history scan locally.

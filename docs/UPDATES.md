@@ -149,10 +149,11 @@ gracefully only after they press **Update now** and confirm.
 ### Pulling a bad release
 
 1. Delete the GitHub Release (and the tag if it must never be re-used). `releases/latest` then
-   points at the previous release, and clients re-check against that manifest.
-2. Clients that already updated must be fixed by a **newer** version: publish `vX.Y.Z+1` as
-   soon as possible. A signed manifest can never be rolled back for a client that accepted a
-   newer `published_at`, by design.
+   points at the previous release, so clients that never saw the bad release see only the previous
+   one.
+2. Any client that already fetched the deleted release recorded its newer `published_at` for replay
+   protection and will reject the older manifest (`Failed`) until a newer release `vX.Y.Z+1` with
+   a newer `published_at` is published — ship `vX.Y.Z+1` as soon as possible.
 3. If the signing key was compromised: rotate both keys in a release signed by the still-trusted
    backup key (the client accepts either), then rotate the backup in the next release. There is
    no remote key revocation — an installed build trusts the keys it was built with.
@@ -177,6 +178,7 @@ The only new requests are:
 3. `GET` the release asset URL (GitHub redirects to
    `objects.githubusercontent.com` / `release-assets.githubusercontent.com`)
 
-They carry no token, no device id and no world data. Checks run ~10 s after launch and every
-6 h while the app is running, and can be turned off in Settings → Updates. There is no
-telemetry and no hosted backend.
+They carry no token, no device id and no world data, though like any HTTPS request they reveal the
+user's IP address and the `User-Agent: siddharthsaini/syncraft` header to GitHub and its release
+CDN. Checks run ~10 s after launch and every 6 h while the app is running, and can be turned off in
+Settings → Updates. There is no telemetry and no hosted backend.

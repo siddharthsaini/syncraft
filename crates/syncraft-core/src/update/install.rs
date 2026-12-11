@@ -72,7 +72,7 @@ impl InstallTarget {
     }
 }
 
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|name| name.to_os_string())
@@ -84,29 +84,135 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     }
 }
 
+fn is_deleted_path(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(" (deleted)")
+}
+
 /// Detect how this process was installed.
 pub fn detect() -> InstallTarget {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("syncraft-app"));
     let appimage = std::env::var_os("APPIMAGE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    detect_from(exe, appimage)
+    if let Some(appimage) = appimage {
+        if is_deleted_path(&appimage) {
+            return InstallTarget {
+                kind: InstallKind::Unsupported,
+                exe: appimage,
+                bundle: None,
+            };
+        }
+        return match std::fs::canonicalize(&appimage) {
+            Ok(real) if !is_deleted_path(&real) => detect_from(real.clone(), Some(real)),
+            Ok(real) => InstallTarget {
+                kind: InstallKind::Unsupported,
+                exe: real,
+                bundle: None,
+            },
+            Err(_) => InstallTarget {
+                kind: InstallKind::Unsupported,
+                exe: appimage,
+                bundle: None,
+            },
+        };
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return InstallTarget {
+            kind: InstallKind::Unsupported,
+            exe: PathBuf::from("syncraft-app"),
+            bundle: None,
+        };
+    };
+    if is_deleted_path(&exe) {
+        return InstallTarget {
+            kind: InstallKind::Unsupported,
+            exe,
+            bundle: None,
+        };
+    }
+    let Ok(exe) = std::fs::canonicalize(&exe) else {
+        return InstallTarget {
+            kind: InstallKind::Unsupported,
+            exe,
+            bundle: None,
+        };
+    };
+    detect_from(exe, None)
 }
 
 /// Detection with explicit inputs, so the rules can be exercised without a real installation.
 pub fn detect_from(exe: PathBuf, appimage: Option<PathBuf>) -> InstallTarget {
     if let Some(appimage) = appimage {
-        let writable = parent_writable(&appimage);
+        if is_deleted_path(&appimage) {
+            return InstallTarget {
+                kind: InstallKind::Unsupported,
+                exe: appimage,
+                bundle: None,
+            };
+        }
+        let appimage = if std::fs::symlink_metadata(&appimage).is_ok() {
+            match std::fs::canonicalize(&appimage) {
+                Ok(real) if !is_deleted_path(&real) => real,
+                Ok(real) => {
+                    return InstallTarget {
+                        kind: InstallKind::Unsupported,
+                        exe: real,
+                        bundle: None,
+                    };
+                }
+                Err(_) => {
+                    return InstallTarget {
+                        kind: InstallKind::Unsupported,
+                        exe: appimage,
+                        bundle: None,
+                    };
+                }
+            }
+        } else {
+            appimage
+        };
+        let kind = if is_package_managed(&appimage) {
+            InstallKind::PackageManaged
+        } else if can_replace(&appimage) {
+            InstallKind::AppImage
+        } else {
+            InstallKind::ReadOnly
+        };
         return InstallTarget {
-            kind: if writable {
-                InstallKind::AppImage
-            } else {
-                InstallKind::ReadOnly
-            },
+            kind,
             exe: appimage,
             bundle: None,
         };
     }
+
+    if is_deleted_path(&exe) {
+        return InstallTarget {
+            kind: InstallKind::Unsupported,
+            exe,
+            bundle: None,
+        };
+    }
+    let exe = if std::fs::symlink_metadata(&exe).is_ok() {
+        match std::fs::canonicalize(&exe) {
+            Ok(real) if !is_deleted_path(&real) => real,
+            Ok(real) => {
+                return InstallTarget {
+                    kind: InstallKind::Unsupported,
+                    exe: real,
+                    bundle: None,
+                };
+            }
+            Err(_) => {
+                return InstallTarget {
+                    kind: InstallKind::Unsupported,
+                    exe,
+                    bundle: None,
+                };
+            }
+        }
+    } else {
+        exe
+    };
 
     #[cfg(target_os = "macos")]
     if let Some(target) = macos_bundle(&exe) {
@@ -115,7 +221,7 @@ pub fn detect_from(exe: PathBuf, appimage: Option<PathBuf>) -> InstallTarget {
 
     let kind = if is_package_managed(&exe) {
         InstallKind::PackageManaged
-    } else if parent_writable(&exe) {
+    } else if can_replace(&exe) {
         InstallKind::Portable
     } else {
         InstallKind::ReadOnly
@@ -148,7 +254,7 @@ fn macos_bundle(exe: &Path) -> Option<InstallTarget> {
             bundle: None,
         });
     }
-    let kind = if parent_writable(bundle) {
+    let kind = if can_replace(bundle) {
         InstallKind::MacApp
     } else {
         InstallKind::ReadOnly
@@ -198,13 +304,18 @@ fn is_package_managed(exe: &Path) -> bool {
     }
 }
 
-/// Whether the folder containing `path` accepts a new file. The probe is the real permission
-/// check: `metadata().permissions()` lies about ACLs and read-only mounts.
-fn parent_writable(path: &Path) -> bool {
+/// Whether the target's folder accepts new files and permits replacing the target itself. The
+/// probe is the real permission check: `metadata().permissions()` lies about ACLs and read-only
+/// mounts.
+fn can_replace(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
     if !parent.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if is_noexec_mount(parent) {
         return false;
     }
     let probe = parent.join(format!(".syncraft-write-probe-{}", uuid::Uuid::new_v4()));
@@ -214,11 +325,72 @@ fn parent_writable(path: &Path) -> bool {
         .open(&probe)
     {
         Ok(_) => {
+            #[cfg(unix)]
+            let allowed = unix_ownership_allows_replace(parent, path, &probe);
+            #[cfg(not(unix))]
+            let allowed = true;
             let _ = std::fs::remove_file(&probe);
-            true
+            allowed
         }
         Err(_) => false,
     }
+}
+
+#[cfg(unix)]
+fn unix_ownership_allows_replace(parent: &Path, target: &Path, probe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(probe_meta) = std::fs::symlink_metadata(probe) else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    let my_uid = probe_meta.uid();
+    let Ok(target_meta) = std::fs::symlink_metadata(target) else {
+        return true;
+    };
+    let sticky = parent_meta.mode() & 0o1000 != 0;
+    if sticky && parent_meta.uid() != my_uid && target_meta.uid() != my_uid {
+        return false;
+    }
+    if target_meta.is_file() && target_meta.uid() != my_uid && parent_meta.uid() != my_uid {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn is_noexec_mount(dir: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let mut best_len = 0usize;
+    let mut best_noexec = false;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_device) = parts.next() else {
+            continue;
+        };
+        let Some(mount_raw) = parts.next() else {
+            continue;
+        };
+        let Some(_fstype) = parts.next() else {
+            continue;
+        };
+        let Some(options) = parts.next() else {
+            continue;
+        };
+        let mount = mount_raw.replace("\\040", " ");
+        let mount_path = Path::new(&mount);
+        if dir.starts_with(mount_path) {
+            let len = mount.len();
+            if len >= best_len {
+                best_len = len;
+                best_noexec = options.split(',').any(|opt| opt == "noexec");
+            }
+        }
+    }
+    best_noexec
 }
 
 /// What the relaunched process is told to do. The new process waits for `wait_pid` to exit
@@ -303,10 +475,16 @@ pub async fn wait_for_process_exit(pid: u32, timeout: Duration) {
         return;
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut system = sysinfo::System::new();
+    let target = sysinfo::Pid::from_u32(pid);
     loop {
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All);
-        if system.process(sysinfo::Pid::from_u32(pid)).is_none() {
+        // A fresh `System` per probe is required because `ProcessesToUpdate::Some` in sysinfo does
+        // not evict exited PIDs from an existing process map.
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            sysinfo::ProcessRefreshKind::new(),
+        );
+        if system.process(target).is_none() {
             return;
         }
         if tokio::time::Instant::now() >= deadline {

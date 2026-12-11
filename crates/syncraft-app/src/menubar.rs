@@ -91,6 +91,7 @@ pub struct MenubarController {
     /// A short-lived operation (start, stop, restart) shown above the normal status.
     note: Arc<Mutex<Option<String>>>,
     quitting: Cell<bool>,
+    updating: Cell<bool>,
     available: Cell<bool>,
     /// Set when an action needs the next monitor tick to rebuild the menu immediately, without
     /// waiting for the periodic status poll.
@@ -106,6 +107,7 @@ struct MenuModel {
     user: Option<String>,
     worlds: Vec<WorldMenu>,
     update: Option<UpdateMenu>,
+    updating: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +130,12 @@ enum ServerAction {
     Restart,
 }
 
+enum TrayUpdateOutcome {
+    Staged,
+    OpenWindow,
+    UpToDate,
+}
+
 /// Installs the tray and starts the task that keeps its menu in step with the core. Returns the
 /// controller even when the tray could not be created; `available` then stays false and closing
 /// the window falls back to quitting, so the process can never become invisible.
@@ -138,6 +146,7 @@ pub fn install(cx: &mut App, shared: Arc<Shared>) -> Rc<MenubarController> {
         menu: RefCell::new(None),
         note: Arc::new(Mutex::new(None)),
         quitting: Cell::new(false),
+        updating: Cell::new(false),
         available: Cell::new(false),
         refresh: Cell::new(true),
         forced_window_opened: Cell::new(false),
@@ -150,6 +159,7 @@ pub fn install(cx: &mut App, shared: Arc<Shared>) -> Rc<MenubarController> {
         user: None,
         worlds: Vec::new(),
         update: None,
+        updating: false,
     };
     let mut builder = TrayIconBuilder::new()
         .with_id("syncraft")
@@ -237,6 +247,15 @@ impl MenubarController {
     /// Open (or reveal) the one Syncraft window on the requested screen. This is also the entry
     /// point used at startup, so a fresh process and a tray-opened window share one code path.
     pub fn open_window(self: &Rc<Self>, cx: &mut App, screen: Option<OpenScreen>) {
+        self.open_window_with(cx, screen, false);
+    }
+
+    fn open_window_with(
+        self: &Rc<Self>,
+        cx: &mut App,
+        screen: Option<OpenScreen>,
+        start_update: bool,
+    ) {
         if self.quitting.get() {
             return;
         }
@@ -249,6 +268,9 @@ impl MenubarController {
                 if let Err(err) = handle.update(cx, |app, window, cx| {
                     if let Some(screen) = screen {
                         app.open_screen(screen, cx);
+                    }
+                    if start_update {
+                        app.start_update(cx);
                     }
                     window.activate_window();
                     cx.notify();
@@ -275,6 +297,9 @@ impl MenubarController {
                     app.bootstrap();
                     if let Some(screen) = screen {
                         app.open_screen(screen, cx);
+                    }
+                    if start_update {
+                        app.start_update(cx);
                     }
                     app.install_close_hook(window, cx);
                 }) {
@@ -341,11 +366,12 @@ impl MenubarController {
         .detach();
     }
 
-    /// The tray's update entry with no window: check/download (if needed), save and stop the
-    /// worlds through the same shutdown the quit path uses, apply, relaunch and leave. Failures
-    /// keep the process running with the reason in the menu header.
+    /// The tray's update entry with no window: check/download while keeping Quit/Open responsive,
+    /// hand off to the confirmation dialog if a window opens or a world is hosted, otherwise save
+    /// and stop through the bounded shutdown, apply, relaunch and leave. Failures keep the process
+    /// running with the reason in the menu header.
     pub fn update_now(self: &Rc<Self>, cx: &mut App) {
-        if self.quitting.replace(true) {
+        if self.quitting.get() || self.updating.replace(true) {
             return;
         }
         self.set_note("Updating — downloading…");
@@ -362,10 +388,17 @@ impl MenubarController {
                     if !view.has_update() {
                         core.check_for_update().await?;
                     }
+                    let latest = core.update_state().await;
+                    if !latest.has_update() {
+                        return Ok((TrayUpdateOutcome::UpToDate, Vec::new()));
+                    }
+                    if !latest.can_self_update() {
+                        return Ok((TrayUpdateOutcome::OpenWindow, Vec::new()));
+                    }
                     core.download_update().await?;
                 }
-                core.shutdown().await;
-                core.apply_staged_update().await
+                let hosted = core.hosted_worlds().await;
+                Ok((TrayUpdateOutcome::Staged, hosted))
             }
             .await;
             let _ = done_tx.send(result);
@@ -374,17 +407,61 @@ impl MenubarController {
             let result = done_rx
                 .await
                 .unwrap_or_else(|_| Err(syncraft_core::Error::storage("The update task stopped.")));
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            if controller.quitting.get() {
+                controller.updating.set(false);
+                return;
+            }
             match result {
-                Ok(()) => {
-                    if let Some(controller) = weak.upgrade() {
-                        controller.shutdown();
-                    }
-                    cx.update(|app| app.quit());
-                }
                 Err(error) => {
-                    if let Some(controller) = weak.upgrade() {
-                        controller.quitting.set(false);
-                        controller.set_note(format!("update failed: {error}"));
+                    controller.updating.set(false);
+                    controller.set_note(format!("update failed: {error}"));
+                }
+                Ok((TrayUpdateOutcome::UpToDate, _)) => {
+                    controller.updating.set(false);
+                    controller.clear_note();
+                }
+                Ok((TrayUpdateOutcome::OpenWindow, _)) => {
+                    controller.updating.set(false);
+                    controller.clear_note();
+                    cx.update(|app| controller.open_window(app, Some(OpenScreen::Servers)));
+                }
+                Ok((TrayUpdateOutcome::Staged, hosted)) => {
+                    let has_window = cx.update(|app| !app.windows().is_empty());
+                    if !hosted.is_empty() || has_window {
+                        controller.updating.set(false);
+                        controller.clear_note();
+                        cx.update(|app| {
+                            controller.open_window_with(app, Some(OpenScreen::Servers), true);
+                        });
+                        return;
+                    }
+                    if controller.quitting.replace(true) {
+                        controller.updating.set(false);
+                        return;
+                    }
+                    controller.set_note("Updating — restarting…");
+                    let core = controller.shared.core.clone();
+                    let (apply_tx, apply_rx) = tokio::sync::oneshot::channel();
+                    controller.shared.runtime.spawn(async move {
+                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, core.shutdown()).await;
+                        let _ = apply_tx.send(core.apply_staged_update().await);
+                    });
+                    let apply_result = apply_rx.await.unwrap_or_else(|_| {
+                        Err(syncraft_core::Error::storage("The update task stopped."))
+                    });
+                    match apply_result {
+                        Ok(()) => {
+                            controller.shutdown();
+                            cx.update(|app| app.quit());
+                        }
+                        Err(error) => {
+                            controller.quitting.set(false);
+                            controller.updating.set(false);
+                            controller.set_note(format!("update failed: {error}"));
+                        }
                     }
                 }
             }
@@ -396,12 +473,18 @@ impl MenubarController {
     /// leave a ghost icon until the cursor passes over the notification area.
     pub fn shutdown(&self) {
         self.quitting.set(true);
+        self.updating.set(false);
         self.available.set(false);
         self.tray.borrow_mut().take();
     }
 
     fn set_note(&self, note: impl Into<String>) {
         *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(note.into());
+        self.refresh_menu_soon();
+    }
+
+    fn clear_note(&self) {
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.refresh_menu_soon();
     }
 
@@ -482,6 +565,7 @@ impl MenubarController {
             user,
             worlds,
             update,
+            updating: self.updating.get(),
         }
     }
 
@@ -523,7 +607,38 @@ impl MenubarController {
             "install-update" => {
                 let no_window = cx.update(|app| app.windows().is_empty());
                 if no_window {
-                    cx.update(|app| self.update_now(app));
+                    if self.updating.get() {
+                        return;
+                    }
+                    let core = self.shared.core.clone();
+                    let weak = Rc::downgrade(self);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.shared.runtime.spawn(async move {
+                        let hosted = core.hosted_worlds().await;
+                        let view = core.update_state().await;
+                        let _ = tx.send((hosted, view));
+                    });
+                    cx.spawn(async move |cx| {
+                        let Ok((hosted, view)) = rx.await else {
+                            return;
+                        };
+                        let Some(controller) = weak.upgrade() else {
+                            return;
+                        };
+                        if controller.quitting.get() {
+                            return;
+                        }
+                        if !view.can_self_update() {
+                            cx.update(|app| controller.open_window(app, Some(OpenScreen::Servers)));
+                        } else if !hosted.is_empty() {
+                            cx.update(|app| {
+                                controller.open_window_with(app, Some(OpenScreen::Servers), true);
+                            });
+                        } else {
+                            cx.update(|app| controller.update_now(app));
+                        }
+                    })
+                    .detach();
                 } else {
                     cx.update(|app| self.open_window(app, Some(OpenScreen::Servers)));
                 }
@@ -746,7 +861,7 @@ fn menu_tree(model: &MenuModel) -> Vec<MenuNode> {
             } else {
                 format!("Update to v{}", update.version)
             },
-            enabled: true,
+            enabled: !model.updating,
         });
     }
 
@@ -1068,6 +1183,7 @@ mod tests {
             user: user.map(str::to_string),
             worlds,
             update: None,
+            updating: false,
         }
     }
 

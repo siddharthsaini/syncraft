@@ -634,6 +634,13 @@ impl SyncraftApp {
 
     /// The Settings "Check now" button.
     pub fn check_update(&mut self) {
+        if matches!(
+            self.update.state,
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+        ) {
+            return;
+        }
+        self.clear_error();
         let core = self.core.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -644,7 +651,12 @@ impl SyncraftApp {
     /// Download and stage, then run the normal quit pipeline. Hosting continues during the
     /// download; if a server is running the quit confirmation appears before anything stops.
     pub fn start_update(&mut self, cx: &mut Context<Self>) {
-        if self.quitting {
+        if self.quitting
+            || matches!(
+                self.update.state,
+                UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+            )
+        {
             return;
         }
         if self.update.state == UpdateState::Staged {
@@ -654,6 +666,7 @@ impl SyncraftApp {
         if !self.update.can_self_update() {
             return;
         }
+        self.clear_error();
         self.update_deferred = false;
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -698,6 +711,14 @@ impl SyncraftApp {
     }
 
     pub fn skip_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.forced
+            || matches!(
+                self.update.state,
+                UpdateState::Checking | UpdateState::Downloading | UpdateState::Applying
+            )
+        {
+            return;
+        }
         let Some(version) = self.update.available.clone() else {
             return;
         };
@@ -2814,18 +2835,29 @@ impl SyncraftApp {
             }
             Msg::Update(view) => self.set_update(view),
             Msg::UpdateChecked(result) => match result {
-                Ok(view) => self.set_update(view),
+                Ok(view) => {
+                    if view.error.is_none() {
+                        self.clear_error();
+                    }
+                    self.set_update(view);
+                }
                 Err(err) => self.set_error(err),
             },
             Msg::UpdateDownloaded(result) => match result {
                 Ok(view) => {
+                    if view.error.is_none() {
+                        self.clear_error();
+                    }
                     self.set_update(view);
                     self.prepare_apply_update(cx);
                 }
                 Err(err) => self.set_error(err),
             },
             Msg::UpdateSkipped(result) => match result {
-                Ok(()) => self.set_notice("Syncraft will not offer this version again."),
+                Ok(()) => {
+                    self.set_notice("Syncraft will not offer this version again.");
+                    self.refresh_update();
+                }
                 Err(err) => self.set_error(err),
             },
             Msg::UpdateApplied(result) => match result {

@@ -16,7 +16,15 @@
 //! - a crash between "old renamed" and "new in place" leaves no runnable install;
 //! - a failed relaunch leaves the new (unstarted) build installed;
 //! - the relaunched process is not told which PID to wait for;
-//! - a disabled auto-check still makes a request.
+//! - a disabled auto-check still makes a request;
+//! - concurrent download/apply/skip calls corrupt staging or double-relaunch;
+//! - skipping or receiving a beta/downgrade leaves a stale manifest that 304 turns back into Available;
+//! - cancelling check/download leaves UpdateState wedged forever;
+//! - a chunked/unbounded stream overflows disk past asset.size or MAX_ASSET_BYTES;
+//! - a decompression bomb / excess-entry tar.gz fills disk during extraction;
+//! - rollback deletes target before restoring .old, bricking the install if .old rename fails;
+//! - deleted Linux executables or symlinked macOS .app bundles are misclassified by install detection;
+//! - offline cached_forced is lost across Core::load restart.
 //!
 //! The tests drive the real `Core` facade against a wiremock manifest/asset server, a fake
 //! installation in a temp directory and a recording `Relauncher`; no real network is used.
@@ -26,11 +34,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use syncraft_core::github::auth::NoopTokenStore;
+use syncraft_core::config::{DeviceConfig, WorldPrefs};
+use syncraft_core::github::auth::{GithubUser, NoopTokenStore, TokenStore};
 use syncraft_core::http::HttpClient;
+use syncraft_core::models::{WorldConfig, WorldIndex, WorldRecord};
+use syncraft_core::sync::git::{SystemGit, WorldGit};
 use syncraft_core::update::manifest::PlatformAsset;
 use syncraft_core::update::verify::{
     PRODUCTION_PUBLIC_KEYS, encode_signature, parse_public_keys, public_key_hex, verify_manifest,
@@ -39,7 +52,7 @@ use syncraft_core::update::{
     InstallKind, InstallTarget, RelaunchPlan, Relauncher, UpdateState, UpdateView, parse_wait_pid,
     wait_for_process_exit,
 };
-use syncraft_core::{Core, CoreOptions, Error};
+use syncraft_core::{Core, CoreOptions, Error, ErrorKind};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1013,24 +1026,274 @@ async fn a_read_only_install_folder_is_refused() {
     );
 }
 
+#[cfg(unix)]
+struct SeededTokenStore {
+    payload: String,
+    user: GithubUser,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl TokenStore for SeededTokenStore {
+    async fn load(&self) -> syncraft_core::Result<Option<(String, GithubUser)>> {
+        Ok(Some((self.payload.clone(), self.user.clone())))
+    }
+
+    async fn save(&self, _payload: &str) -> syncraft_core::Result<bool> {
+        Ok(false)
+    }
+
+    async fn clear(&self) -> syncraft_core::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn git_run(cwd: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("git should run for self_update hosted test");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed in {}:\n{}",
+        cwd.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn applying_is_refused_while_a_world_is_hosted() {
-    // `apply_staged_update` delegates this exact guard; the facade's check is the reason an
-    // orphaned Java server can never be left next to a newly launched Syncraft.
-    let hosted = vec!["syncraft-friends".to_string()];
-    let error = syncraft_core::update::refuse_if_hosted(&hosted).unwrap_err();
-    assert!(error.message.contains("still hosting"));
-    assert!(syncraft_core::update::refuse_if_hosted(&[]).is_ok());
+    #[cfg(not(unix))]
+    {
+        let hosted = vec!["syncraft-friends".to_string()];
+        let error = syncraft_core::update::refuse_if_hosted(&hosted).unwrap_err();
+        assert!(error.message.contains("still hosting"));
+        assert!(syncraft_core::update::refuse_if_hosted(&[]).is_ok());
+        write_artifact(
+            "refuse-hosted",
+            json!({
+                "case": "refuse-hosted",
+                "hosted": hosted,
+                "refused": true,
+                "error": error.message,
+            }),
+        );
+    }
 
-    write_artifact(
-        "refuse-hosted",
-        json!({
-            "case": "refuse-hosted",
-            "hosted": hosted,
-            "refused": true,
-            "error": error.message,
-        }),
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let harness = Harness::new().await;
+        let asset = asset_for(&harness).await;
+        let platform = platform_asset(&harness, &asset);
+        serve_signed(
+            &harness.server,
+            &manifest(
+                "1.1.0",
+                "2026-01-01T00:00:00Z",
+                false,
+                None,
+                Some(&platform),
+            ),
+        )
+        .await;
+
+        let root = harness._root.path();
+        let remote = root.join("remote.git");
+        git_run(
+            root,
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        let seed = root.join("seed");
+        git_run(
+            root,
+            &["init", "--initial-branch=main", seed.to_str().unwrap()],
+        );
+        git_run(&seed, &["config", "user.name", "Test"]);
+        git_run(&seed, &["config", "user.email", "test@example.com"]);
+        std::fs::write(
+            seed.join("syncraft.toml"),
+            WorldConfig::new_owned("Friends", "1.21.4", "alice")
+                .to_toml()
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(seed.join("server.properties"), "motd=hosted-test\n").unwrap();
+        git_run(&seed, &["add", "-A"]);
+        git_run(&seed, &["commit", "-m", "seed"]);
+        git_run(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_run(&seed, &["push", "-u", "origin", "main"]);
+
+        let world_dir = harness.data_dir.join("worlds/syncraft-friends");
+        WorldGit::clone(
+            Arc::new(SystemGit),
+            remote.to_str().unwrap(),
+            &world_dir,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let paths = syncraft_core::paths::DataPaths::at(&harness.data_dir);
+        paths.ensure().unwrap();
+        let mut index = WorldIndex::default();
+        index.worlds.push(WorldRecord {
+            repo_name: "syncraft-friends".into(),
+            repo_full_name: "alice/syncraft-friends".into(),
+            owner: "alice".into(),
+            name: "Friends".into(),
+            minecraft_version: "1.21.4".into(),
+            added_at: chrono::Utc::now(),
+        });
+        index.save(&paths.index_file()).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut cfg = DeviceConfig::default();
+        cfg.worlds.insert(
+            "syncraft-friends".into(),
+            WorldPrefs {
+                server_port: port,
+                ..WorldPrefs::default()
+            },
+        );
+        cfg.save(&paths).unwrap();
+
+        // Pre-seed cached jar and fake Java runtime so start_hosting runs offline.
+        let fake_jar = b"fake-server-jar";
+        std::fs::write(paths.jar("1.21.4"), fake_jar).unwrap();
+        let jar_sha1 = hex::encode(Sha1::digest(fake_jar));
+        let jre_root = paths.jre(21);
+        std::fs::create_dir_all(jre_root.join("bin")).unwrap();
+        let fake_java = jre_root.join("bin/java");
+        std::fs::write(
+            &fake_java,
+            "#!/bin/sh\necho 'Done (0.1s)! For help, type help'\nwhile IFS= read -r line; do\n  if [ \"$line\" = stop ]; then exit 0; fi\ndone\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_java).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_java, perms).unwrap();
+        std::fs::write(
+            jre_root.join("syncraft-jre.json"),
+            r#"{"major":21,"java_relative":"bin/java","version_line":"openjdk version \"21\"","archive":"fake.tar.gz"}"#,
+        )
+        .unwrap();
+
+        let mojang_manifest_url = format!("{}/mojang-manifest.json", harness.base_url);
+        let mojang_version_url = format!("{}/mojang-1.21.4.json", harness.base_url);
+        Mock::given(method("GET"))
+            .and(path("/mojang-manifest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "latest": {"release": "1.21.4", "snapshot": "1.21.4"},
+                "versions": [{
+                    "id": "1.21.4",
+                    "type": "release",
+                    "url": mojang_version_url,
+                }]
+            })))
+            .mount(&harness.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mojang-1.21.4.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1.21.4",
+                "javaVersion": {"majorVersion": 21, "component": "java-runtime-delta"},
+                "downloads": {
+                    "server": {
+                        "sha1": jar_sha1,
+                        "size": fake_jar.len(),
+                        "url": format!("{}/server.jar", harness.base_url),
+                    }
+                }
+            })))
+            .mount(&harness.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"login": "alice", "id": 1})),
+            )
+            .mount(&harness.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/alice/syncraft-friends"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 1,
+                "name": "syncraft-friends",
+                "full_name": "alice/syncraft-friends",
+                "private": true,
+                "default_branch": "main",
+                "owner": {"login": "alice", "id": 1},
+                "permissions": {"pull": true, "push": true, "admin": true}
+            })))
+            .mount(&harness.server)
+            .await;
+
+        let user = GithubUser {
+            login: "alice".into(),
+            id: 1,
+            name: None,
+            avatar_url: None,
+            html_url: None,
+        };
+        let payload = json!({
+            "token": {
+                "access_token": "test-token",
+                "refresh_token": null,
+                "expires_at": null,
+                "token_type": "bearer"
+            },
+            "user": user
+        })
+        .to_string();
+
+        let mut options = harness.options();
+        options.api_base = Some(harness.server.uri());
+        options.mojang_manifest_url = Some(mojang_manifest_url);
+        options.token_store = Some(Arc::new(SeededTokenStore { payload, user }));
+        let core = Core::load(options).await.unwrap();
+
+        core.start_hosting("syncraft-friends").await.unwrap();
+        core.check_for_update().await.unwrap();
+        assert_eq!(
+            core.download_update().await.unwrap().state,
+            UpdateState::Staged
+        );
+
+        let error = core.apply_staged_update().await.unwrap_err();
+        assert!(error.message.contains("still hosting"), "{error:?}");
+        assert_eq!(harness.installed(), b"old-install");
+        assert!(harness.relauncher.plans().is_empty());
+
+        core.shutdown().await;
+        core.apply_staged_update().await.unwrap();
+        assert_eq!(harness.installed(), harness.fixture.new_exe);
+        assert_eq!(harness.relauncher.plans().len(), 1);
+
+        write_artifact(
+            "refuse-hosted",
+            json!({
+                "case": "refuse-hosted",
+                "hosted": ["syncraft-friends"],
+                "refused": true,
+                "error": error.message,
+                "applied_after_shutdown": true,
+            }),
+        );
+    }
 }
 
 #[tokio::test]
@@ -1336,5 +1599,480 @@ async fn the_etag_makes_a_second_check_cheap_and_keeps_the_offer() {
     write_artifact(
         "etag",
         json!({"case": "etag", "second_check": "304", "view": view_artifact(&view)}),
+    );
+}
+
+#[tokio::test]
+async fn concurrent_download_update_rejects_second_without_corrupting_staging() {
+    let harness = Harness::new().await;
+    let asset = release_asset(&harness.fixture.new_exe);
+    Mock::given(method("GET"))
+        .and(path("/asset"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(asset.bytes.clone())
+                .set_delay(std::time::Duration::from_millis(250)),
+        )
+        .mount(&harness.server)
+        .await;
+    let platform = platform_asset(&harness, &asset);
+    serve_signed(
+        &harness.server,
+        &manifest(
+            "1.1.0",
+            "2026-01-01T00:00:00Z",
+            false,
+            None,
+            Some(&platform),
+        ),
+    )
+    .await;
+
+    let core = harness.core().await;
+    core.check_for_update().await.unwrap();
+    let (first, second) = tokio::join!(core.download_update(), core.download_update());
+    let (ok_count, err) = match (first, second) {
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => (1, err),
+        (Ok(_), Ok(_)) => panic!("a second concurrent download must be rejected, not race staging"),
+        (Err(a), Err(b)) => panic!("one download should have succeeded: {a:?} / {b:?}"),
+    };
+    assert_eq!(ok_count, 1);
+    assert_eq!(err.kind, ErrorKind::NotReady);
+    assert_eq!(core.update_state().await.state, UpdateState::Staged);
+    core.apply_staged_update().await.unwrap();
+    assert_eq!(harness.installed(), harness.fixture.new_exe);
+
+    write_artifact(
+        "concurrent-download",
+        json!({"case": "concurrent-download", "rejected_second": err.message, "staged_applied": true}),
+    );
+}
+
+#[tokio::test]
+async fn skip_and_beta_do_not_turn_into_available_on_304() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    let m1 = manifest(
+        "1.1.0",
+        "2026-01-01T00:00:00Z",
+        false,
+        None,
+        Some(&platform),
+    );
+    let bytes1 = serde_json::to_vec(&m1).unwrap();
+    let sig1 = test_signer().sign(&bytes1);
+
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(bytes1)
+                .insert_header("ETag", "\"v1\""),
+        )
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json.sig"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(encode_signature(&sig1)))
+        .mount(&harness.server)
+        .await;
+
+    let core = harness.core().await;
+    core.check_for_update().await.unwrap();
+    core.skip_update_version("1.1.0").await.unwrap();
+
+    harness.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&harness.server)
+        .await;
+    let after_skip_304 = core.check_for_update().await.unwrap();
+    assert_eq!(after_skip_304.state, UpdateState::Idle);
+    assert!(after_skip_304.available.is_none());
+    assert!(core.download_update().await.is_err());
+
+    // Now offer 1.2.0, then receive a beta 1.3.0 manifest; 304 afterwards must stay Idle.
+    harness.server.reset().await;
+    serve_signed(
+        &harness.server,
+        &manifest(
+            "1.2.0",
+            "2026-02-01T00:00:00Z",
+            false,
+            None,
+            Some(&platform),
+        ),
+    )
+    .await;
+    assert_eq!(
+        core.check_for_update().await.unwrap().state,
+        UpdateState::Available
+    );
+
+    harness.server.reset().await;
+    let mut beta = manifest(
+        "1.3.0",
+        "2026-03-01T00:00:00Z",
+        false,
+        None,
+        Some(&platform),
+    );
+    beta.channel = "beta".into();
+    serve_signed(&harness.server, &beta).await;
+    assert_eq!(
+        core.check_for_update().await.unwrap().state,
+        UpdateState::Idle
+    );
+
+    harness.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&harness.server)
+        .await;
+    let after_beta_304 = core.check_for_update().await.unwrap();
+    assert_eq!(after_beta_304.state, UpdateState::Idle);
+    assert!(after_beta_304.available.is_none());
+
+    write_artifact(
+        "skip-and-beta-304",
+        json!({"case": "skip-and-beta-304", "after_skip": view_artifact(&after_skip_304), "after_beta": view_artifact(&after_beta_304)}),
+    );
+}
+
+#[tokio::test]
+async fn cancelled_check_and_download_do_not_wedge_update_state() {
+    let harness = Harness::new().await;
+    let asset = release_asset(&harness.fixture.new_exe);
+    let platform = platform_asset(&harness, &asset);
+    let m = manifest(
+        "1.1.0",
+        "2026-01-01T00:00:00Z",
+        false,
+        None,
+        Some(&platform),
+    );
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let _sig = test_signer().sign(&bytes);
+
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(bytes.clone())
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .mount(&harness.server)
+        .await;
+    let core = harness.core().await;
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        core.check_for_update(),
+    )
+    .await;
+    assert_ne!(
+        core.update_state().await.state,
+        UpdateState::Checking,
+        "dropped check future must not wedge state in Checking"
+    );
+
+    harness.server.reset().await;
+    serve_signed(&harness.server, &m).await;
+    assert_eq!(
+        core.check_for_update().await.unwrap().state,
+        UpdateState::Available
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/asset"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(asset.bytes.clone())
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .mount(&harness.server)
+        .await;
+    let _ =
+        tokio::time::timeout(std::time::Duration::from_millis(50), core.download_update()).await;
+    assert_ne!(
+        core.update_state().await.state,
+        UpdateState::Downloading,
+        "dropped download future must not wedge state in Downloading"
+    );
+
+    harness.server.reset().await;
+    serve_asset(&harness.server, &asset).await;
+    assert_eq!(
+        core.download_update().await.unwrap().state,
+        UpdateState::Staged
+    );
+
+    write_artifact(
+        "cancel-unguarded",
+        json!({"case": "cancel-unguarded", "recovered": true}),
+    );
+}
+
+#[tokio::test]
+async fn chunked_oversize_stream_is_aborted_mid_stream() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let harness = Harness::new().await;
+    // Spin up a raw chunked HTTP server that omits Content-Length and tries to stream 512 KiB
+    // for an asset whose manifest declares 1024 bytes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = vec![b'A'; 16 * 1024];
+                let header = format!("{:x}\r\n", chunk.len());
+                for _ in 0..32 {
+                    if sock.write_all(header.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let small = vec![b'A'; 1024];
+    let platform = PlatformAsset {
+        url: format!("http://localhost:{}/asset", addr.port()),
+        sha256: sha256(&small),
+        size: 1024,
+        format: if cfg!(target_os = "macos") {
+            "app.tar.gz".into()
+        } else if cfg!(target_os = "linux") {
+            "tar.gz".into()
+        } else {
+            "exe".into()
+        },
+        entry: cfg!(target_os = "linux").then(|| "syncraft-app".into()),
+    };
+    serve_signed(
+        &harness.server,
+        &manifest(
+            "1.1.0",
+            "2026-01-01T00:00:00Z",
+            false,
+            None,
+            Some(&platform),
+        ),
+    )
+    .await;
+    let core = harness.core().await;
+    core.check_for_update().await.unwrap();
+    let error = core.download_update().await.unwrap_err();
+    server_task.abort();
+    assert!(
+        error.message.to_lowercase().contains("large")
+            || error.message.to_lowercase().contains("size")
+            || error.message.to_lowercase().contains("exceed"),
+        "expected size-limit abort, got: {error:?}"
+    );
+    let dl_entries: Vec<_> = std::fs::read_dir(harness.data_dir.join("update/downloads"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        dl_entries.is_empty(),
+        "aborted stream must leave no leftover download files: {dl_entries:?}"
+    );
+
+    write_artifact(
+        "chunked-oversize",
+        json!({"case": "chunked-oversize", "error": error.message}),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_bomb_excess_entries_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("many.tar.gz");
+    {
+        let file = std::fs::File::create(&archive).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for idx in 0..20_005 {
+            tar_entry(&mut builder, &format!("f/{idx}"), b"", 0o644);
+        }
+        builder.finish().unwrap();
+    }
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let err = syncraft_core::jre::extract_tar_gz(&archive, &out).unwrap_err();
+    assert!(
+        err.message.to_lowercase().contains("entries")
+            || err.message.to_lowercase().contains("large"),
+        "unexpected tar entry cap error: {err:?}"
+    );
+    write_artifact(
+        "tar-bomb-entries",
+        json!({"case": "tar-bomb-entries", "error": err.message}),
+    );
+}
+
+#[test]
+fn rollback_restores_old_and_cleans_up_failed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = install_fixture(dir.path());
+    let target = fixture.target.replace_path().to_path_buf();
+    let old = fixture.target.old_path();
+
+    // Move old build to .old and place a new build at target.
+    std::fs::rename(&target, &old).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::create_dir_all(target.join("Contents/MacOS")).unwrap();
+        std::fs::write(target.join("Contents/MacOS/Syncraft"), b"new-broken").unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::write(&target, b"new-broken").unwrap();
+    }
+
+    let staged = syncraft_core::update::apply::Staged {
+        version: "1.1.0".into(),
+        kind: fixture.target.kind,
+        payload: dir.path().join("unused"),
+        target: fixture.target.clone(),
+    };
+    syncraft_core::update::apply::rollback(&staged);
+
+    assert_eq!(std::fs::read(&fixture.exe).unwrap(), b"old-install");
+    assert!(!old.exists());
+    let failed = target.with_file_name(format!(
+        "{}.failed",
+        target.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!failed.exists(), ".failed temp copy must be cleaned up");
+
+    write_artifact("rollback", json!({"case": "rollback", "restored": true}));
+}
+
+#[test]
+fn install_detection_rejects_deleted_and_resolves_macos_symlinks() {
+    let deleted = syncraft_core::update::install::detect_from(
+        PathBuf::from("/tmp/syncraft-app (deleted)"),
+        None,
+    );
+    assert_eq!(deleted.kind, InstallKind::Unsupported);
+    assert!(!deleted.kind.self_updatable());
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = install_fixture(dir.path());
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let symlink = bin.join("syncraft");
+        std::os::unix::fs::symlink(&fixture.exe, &symlink).unwrap();
+        let detected = syncraft_core::update::install::detect_from(symlink, None);
+        assert_eq!(detected.kind, InstallKind::MacApp);
+        assert!(detected.bundle.is_some());
+    }
+
+    write_artifact(
+        "install-detect-edge",
+        json!({"case": "install-detect-edge", "deleted_kind": format!("{:?}", deleted.kind)}),
+    );
+}
+
+#[tokio::test]
+async fn offline_cached_forced_update_persists_across_core_restart() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    serve_signed(
+        &harness.server,
+        &manifest("1.2.0", "2026-02-01T00:00:00Z", true, None, Some(&platform)),
+    )
+    .await;
+
+    let core1 = harness.core().await;
+    let checked = core1.check_for_update().await.unwrap();
+    assert!(checked.forced);
+    drop(core1);
+
+    // Simulate offline restart with a new Core over the same data_dir.
+    let core2 = harness.core().await;
+    let restored = core2.update_state().await;
+    assert!(restored.forced, "cached_forced must survive Core::load");
+    assert!(restored.blocks_ui());
+    assert_eq!(restored.available.as_deref(), Some("1.2.0"));
+
+    write_artifact(
+        "offline-forced-persist",
+        json!({"case": "offline-forced-persist", "view": view_artifact(&restored)}),
+    );
+}
+
+#[tokio::test]
+async fn wait_for_process_exit_returns_when_child_exits() {
+    #[cfg(unix)]
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 0.25"])
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+        .spawn()
+        .unwrap();
+
+    let pid = child.id();
+    let waiter = tokio::spawn(async move {
+        let _ = child.wait();
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for_process_exit(pid, std::time::Duration::from_secs(10)),
+    )
+    .await
+    .expect("wait_for_process_exit must detect child exit well before timeout");
+    let _ = waiter.await;
+
+    write_artifact(
+        "wait-pid-exit",
+        json!({"case": "wait-pid-exit", "pid": pid, "returned_before_timeout": true}),
+    );
+}
+
+#[test]
+fn manifest_rejects_malformed_or_credentialed_notes_url() {
+    for bad in [
+        "https://user:pass@github.com/siddharthsaini/syncraft/releases/tag/v1.1.0",
+        "https://",
+        "http://github.com/siddharthsaini/syncraft/releases/tag/v1.1.0",
+    ] {
+        let mut m = manifest("1.1.0", "2026-01-01T00:00:00Z", false, None, None);
+        m.notes_url = Some(bad.into());
+        let bytes = serde_json::to_vec(&m).unwrap();
+        assert!(
+            syncraft_core::update::Manifest::parse(&bytes).is_err(),
+            "notes_url {bad:?} must be rejected"
+        );
+    }
+
+    write_artifact(
+        "notes-url-validation",
+        json!({"case": "notes-url-validation", "rejected_invalid": true}),
     );
 }

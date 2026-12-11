@@ -626,34 +626,43 @@ impl SyncraftApp {
                 .clone()
                 .unwrap_or_else(|| format!("Syncraft {version} is available on the release page."))
         };
+        let downloading = view.state == UpdateState::Downloading;
+        let applying = view.state == UpdateState::Applying;
         let mut actions = div().flex().items_center().gap(px(8.)).flex_wrap();
         if view.can_self_update() {
-            actions = actions
-                .child(
-                    g::button(
-                        "update-now",
-                        if staged {
-                            "Restart and update"
-                        } else {
-                            "Update now"
-                        },
-                        g::Kind::Primary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.start_update(cx))),
+            let primary = if downloading {
+                loading_button("update-now", "Downloading…").into_any_element()
+            } else if applying {
+                loading_button("update-now", "Restarting…").into_any_element()
+            } else {
+                g::button(
+                    "update-now",
+                    if staged {
+                        "Restart and update"
+                    } else {
+                        "Update now"
+                    },
+                    g::Kind::Primary,
                 )
-                .child(
-                    g::button("update-later", "Later", g::Kind::Ghost)
-                        .on_click(cx.listener(|this, _, _, cx| this.defer_update(cx))),
-                )
-                .child(
-                    g::button("update-skip", "Skip this version", g::Kind::Ghost)
-                        .on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))),
-                );
+                .on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
+                .into_any_element()
+            };
+            actions = actions.child(primary);
         } else {
             let url = view.release_url().to_string();
             actions = actions.child(
                 g::button("update-release", "Open release page", g::Kind::Secondary)
                     .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        actions = actions.child(
+            g::button("update-later", "Later", g::Kind::Ghost)
+                .on_click(cx.listener(|this, _, _, cx| this.defer_update(cx))),
+        );
+        if !downloading && !applying {
+            actions = actions.child(
+                g::button("update-skip", "Skip this version", g::Kind::Ghost)
+                    .on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))),
             );
         }
         actions = actions.child(
@@ -697,6 +706,25 @@ impl SyncraftApp {
         } else {
             "Update required"
         };
+        let view_error = view
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let error_detail: Option<(&str, Option<&str>)> = if downloading || checking {
+            None
+        } else if let Some(msg) = view_error {
+            let action = self
+                .error
+                .as_ref()
+                .filter(|e| e.message.trim() == msg)
+                .and_then(|e| e.action.as_deref());
+            Some((msg, action))
+        } else {
+            self.error
+                .as_ref()
+                .map(|e| (e.message.as_str(), e.action.as_deref()))
+        };
         let body = if staged {
             format!(
                 "Syncraft {version} is downloaded and verified. Syncraft restarts in the new version; {} is the last version that works with your worlds.",
@@ -711,23 +739,20 @@ impl SyncraftApp {
                 "Syncraft {version} must be installed to keep playing with friends. This update cannot be skipped."
             )
         } else if view.install_kind.self_updatable() {
-            // Offline or a failed check with a cached below-minimum state: this copy *can*
-            // update, it just has not reached GitHub yet.
-            format!(
-                "Syncraft {version} must be installed to keep playing with friends. Syncraft could not reach GitHub just now; retry when you are online, or open the release page."
-            )
+            if error_detail.is_some() {
+                format!(
+                    "Syncraft {version} must be installed to keep playing with friends. Retry the check, or open the release page."
+                )
+            } else {
+                // Offline with a cached below-minimum state: this copy *can* update, it just has
+                // not reached GitHub yet.
+                format!(
+                    "Syncraft {version} must be installed to keep playing with friends. Syncraft could not reach GitHub just now; retry when you are online, or open the release page."
+                )
+            }
         } else {
-            view.error.clone().map_or_else(
-                || {
-                    format!(
-                        "Syncraft {version} is required, but this copy cannot replace itself. Open the release page and install it the same way you installed this one."
-                    )
-                },
-                |error| {
-                    format!(
-                        "{error} Open the release page and install Syncraft {version} manually."
-                    )
-                },
+            format!(
+                "Syncraft {version} is required, but this copy cannot replace itself. Open the release page and install it the same way you installed this one."
             )
         };
         let mut actions = div()
@@ -797,6 +822,37 @@ impl SyncraftApp {
                                 .line_height(px(21.))
                                 .child(body),
                         )
+                        .children(error_detail.map(|(message, action)| {
+                            g::plate(radius::ROW)
+                                .p(px(14.))
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .mt(px(7.))
+                                        .flex_none()
+                                        .child(div().size(px(6.)).rounded_full().bg(g::danger())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(3.))
+                                        .child(
+                                            g::text(13., FontWeight::SEMIBOLD, ink::FULL)
+                                                .line_height(px(19.5))
+                                                .child(message.to_string()),
+                                        )
+                                        .children(action.map(|a| {
+                                            g::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                                                .line_height(px(18.))
+                                                .child(a.to_string())
+                                        })),
+                                )
+                        }))
                         .when(downloading, |card| card.child(self.progress_rows()))
                         .child(actions),
                 ),

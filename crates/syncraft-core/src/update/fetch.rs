@@ -138,22 +138,33 @@ pub async fn download_asset(
             "The update download is larger than Syncraft will accept.",
         ));
     }
+    let limit = if asset.size > 0 {
+        asset.size.min(MAX_ASSET_BYTES)
+    } else {
+        MAX_ASSET_BYTES
+    };
     let checksum = Checksum::Sha256(asset.sha256.clone());
-    http.download(&asset.url, destination, Some(checksum), progress)
-        .await?;
-    let actual = std::fs::metadata(destination)?.len();
+    http.download_with_limit(
+        &asset.url,
+        destination,
+        Some(checksum),
+        progress,
+        Some(limit),
+    )
+    .await?;
+    let actual = tokio::fs::metadata(destination).await?.len();
     if actual == 0 {
-        let _ = std::fs::remove_file(destination);
+        let _ = tokio::fs::remove_file(destination).await;
         return Err(Error::network("The update download was empty."));
     }
     if actual > MAX_ASSET_BYTES {
-        let _ = std::fs::remove_file(destination);
+        let _ = tokio::fs::remove_file(destination).await;
         return Err(Error::network(
             "The update download is larger than Syncraft will accept.",
         ));
     }
     if asset.size > 0 && actual != asset.size {
-        let _ = std::fs::remove_file(destination);
+        let _ = tokio::fs::remove_file(destination).await;
         return Err(Error::network(format!(
             "The update download is the wrong size (expected {} bytes, got {actual}).",
             asset.size

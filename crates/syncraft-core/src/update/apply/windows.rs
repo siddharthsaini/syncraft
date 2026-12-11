@@ -24,13 +24,14 @@ pub fn stage(
             asset.format
         )));
     }
-    let dir = staging_dir(target, version)?;
+    let guard = staging_dir(target, version)?;
     let name = target
         .exe
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("Syncraft.exe"));
-    let payload = dir.join(name);
+    let payload = guard.path().join(name);
     std::fs::copy(archive, &payload)?;
+    let _ = guard.disarm();
     Ok(Staged {
         version: version.to_string(),
         kind: target.kind,

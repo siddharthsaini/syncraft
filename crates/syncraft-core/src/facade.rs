@@ -3818,25 +3818,48 @@ impl Core {
         task: &str,
         _total_hint: Option<u64>,
     ) -> ProgressCallback {
+        struct ProgressGate {
+            last_pct: u8,
+            last_emit: std::time::Instant,
+            last_bytes: u64,
+        }
         let sender = self.inner.events.clone();
         let world = world.map(str::to_string);
         let task = task.to_string();
-        let last = Arc::new(std::sync::Mutex::new(101u8));
+        let gate = Arc::new(std::sync::Mutex::new(ProgressGate {
+            last_pct: 101,
+            last_emit: std::time::Instant::now(),
+            last_bytes: 0,
+        }));
         Arc::new(move |done, total| {
             let pct = total
                 .filter(|t| *t > 0)
                 .map(|t| ((done as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8);
-            let changed = {
-                if let Ok(mut guard) = last.lock() {
-                    if pct.is_some() && Some(*guard) != pct {
-                        *guard = pct.unwrap_or(0);
-                        true
-                    } else {
-                        pct.is_none()
+            let changed = if let Ok(mut guard) = gate.lock() {
+                match pct {
+                    Some(value) => {
+                        if guard.last_pct != value {
+                            guard.last_pct = value;
+                            guard.last_emit = std::time::Instant::now();
+                            guard.last_bytes = done;
+                            true
+                        } else {
+                            false
+                        }
                     }
-                } else {
-                    true
+                    None => {
+                        let due = done == 0
+                            || done.saturating_sub(guard.last_bytes) >= 256 * 1024
+                            || guard.last_emit.elapsed() >= Duration::from_millis(100);
+                        if due {
+                            guard.last_emit = std::time::Instant::now();
+                            guard.last_bytes = done;
+                        }
+                        due
+                    }
                 }
+            } else {
+                true
             };
             if changed {
                 let _ = sender.send(CoreEvent::Progress {

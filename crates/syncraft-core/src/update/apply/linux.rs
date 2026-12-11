@@ -30,8 +30,8 @@ pub fn stage(
         .as_deref()
         .filter(|entry| !entry.trim().is_empty())
         .unwrap_or("syncraft-app");
-    let dir = staging_dir(target, version)?;
-    let extracted = dir.join("extracted");
+    let guard = staging_dir(target, version)?;
+    let extracted = guard.path().join("extracted");
     std::fs::create_dir_all(&extracted)?;
     // The shared extractor refuses absolute paths, `..`, writes through symlinks and escaping
     // symlinks, so a hostile archive cannot touch anything outside this folder.
@@ -43,6 +43,7 @@ pub fn stage(
         .with_action("The release is malformed; report it and install manually.")
     })?;
     chmod_executable(&payload)?;
+    let _ = guard.disarm();
     Ok(Staged {
         version: version.to_string(),
         kind: target.kind,

@@ -93,20 +93,21 @@ pub fn swap(staged: &Staged, paths: &DataPaths) -> Result<PathBuf> {
     if old.exists() {
         remove_path(&old)?;
     }
-    if target.exists() {
-        std::fs::rename(&target, &old).map_err(|e| {
-            Error::storage(format!(
-                "Could not move the current Syncraft aside ({}): {e}",
-                target.display()
-            ))
-            .with_action("Check that the Syncraft folder is writable, then try again.")
-        })?;
+    if target.exists()
+        && let Err(e) = rename_with_retry(&target, &old)
+    {
+        let _ = std::fs::remove_file(paths.update_swap_journal());
+        return Err(Error::storage(format!(
+            "Could not move the current Syncraft aside ({}): {e}",
+            target.display()
+        ))
+        .with_action("Check that the Syncraft folder is writable, then try again."));
     }
 
-    if let Err(err) = std::fs::rename(&staged.payload, &target) {
+    if let Err(err) = rename_with_retry(&staged.payload, &target) {
         // Put the old build back immediately; the app keeps running from it.
         if old.exists() && !target.exists() {
-            let _ = std::fs::rename(&old, &target);
+            let _ = rename_with_retry(&old, &target);
         }
         let _ = std::fs::remove_file(paths.update_swap_journal());
         return Err(Error::storage(format!(
@@ -120,16 +121,42 @@ pub fn swap(staged: &Staged, paths: &DataPaths) -> Result<PathBuf> {
 }
 
 /// Undo a completed swap after the relauncher failed. The current process keeps running from
-/// the old build, so the install must go back to it.
+/// the old build, so the install must go back to it without risking leaving no build at all.
 pub fn rollback(staged: &Staged) {
     let target = staged.target.replace_path();
     let old = staged.target.old_path();
-    if old.exists() {
-        let _ = remove_path(target);
-        if let Err(err) = std::fs::rename(&old, target) {
-            tracing::error!(%err, "could not restore the previous Syncraft after a failed relaunch");
-        }
+    if !old.exists() {
+        return;
     }
+    let failed = super::install::append_suffix(target, ".failed");
+    let _ = remove_path(&failed);
+    let moved_new = if target.exists() {
+        match rename_with_retry(target, &failed) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    "could not move failed Syncraft aside to restore the previous version"
+                );
+                return;
+            }
+        }
+    } else {
+        false
+    };
+    if !target.exists()
+        && let Err(err) = rename_with_retry(&old, target)
+    {
+        tracing::error!(
+            %err,
+            "could not restore the previous Syncraft after a failed relaunch"
+        );
+        if moved_new {
+            let _ = rename_with_retry(&failed, target);
+        }
+        return;
+    }
+    let _ = remove_path(&failed);
 }
 
 pub fn relaunch(relauncher: &dyn Relauncher, staged: &Staged, wait_pid: u32) -> Result<()> {
@@ -166,7 +193,7 @@ pub fn recover_interrupted_swap(paths: &DataPaths) {
         if let Some(parent) = journal.target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match std::fs::rename(&journal.old, &journal.target) {
+        match rename_with_retry(&journal.old, &journal.target) {
             Ok(()) => tracing::warn!(
                 version = %journal.version,
                 "recovered the previous Syncraft after an interrupted update"
@@ -225,18 +252,81 @@ fn stage_parent(target: &InstallTarget) -> Option<&Path> {
 }
 
 fn remove_path(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)?,
-        Ok(_) => std::fs::remove_file(path)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match remove_path_once(path) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_windows_sharing_lock(&err) && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
-    Ok(())
+    remove_path_once(path).map_err(Into::into)
+}
+
+fn remove_path_once(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_windows_sharing_lock(&err) && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_sharing_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+struct StagingGuard {
+    dir: Option<PathBuf>,
+}
+
+impl StagingGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.as_deref().expect("staging guard path")
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.dir.take().expect("staging guard path")
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = remove_path(&dir);
+        }
+    }
 }
 
 /// A staging folder beside the install. Same filesystem, so the final rename is atomic; the
-/// leading dot and prefix let startup remove leftovers.
-fn staging_dir(target: &InstallTarget, version: &str) -> Result<PathBuf> {
+/// leading dot and prefix let startup remove leftovers. Dropping the returned guard removes the
+/// folder unless [`StagingGuard::disarm`] is called on success.
+fn staging_dir(target: &InstallTarget, version: &str) -> Result<StagingGuard> {
     let parent = stage_parent(target).ok_or_else(|| {
         Error::storage("Could not find the folder Syncraft is installed in.")
             .with_action("Install Syncraft somewhere writable, then try again.")
@@ -255,10 +345,10 @@ fn staging_dir(target: &InstallTarget, version: &str) -> Result<PathBuf> {
     // Never mix a new extraction with leftovers from an interrupted one (which could otherwise
     // leave extra files in a bundle that is about to be swapped in).
     if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+        remove_path(&dir)?;
     }
     std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(StagingGuard::new(dir))
 }
 
 /// Throw away a staged payload that will never be applied (skipped, superseded or after a
@@ -280,14 +370,28 @@ pub fn discard(staged: &Staged) {
     }
 }
 
-/// Find `name` anywhere in an extracted tree (release archives usually have a single top folder).
+/// Find `name` (either a filename or a relative subpath) inside an extracted tree.
 #[cfg(target_os = "linux")]
 fn find_named(root: &Path, name: &str) -> Option<PathBuf> {
+    let wanted = Path::new(name);
+    if !crate::fsutil::safe_relative_path(wanted) {
+        return None;
+    }
+    let direct = root.join(wanted);
+    if direct.is_file() {
+        return Some(direct);
+    }
     walkdir::WalkDir::new(root)
-        .max_depth(3)
+        .max_depth(4)
         .into_iter()
         .filter_map(|entry| entry.ok())
-        .find(|entry| entry.file_type().is_file() && entry.file_name() == name)
+        .find(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
+                    .strip_prefix(root)
+                    .is_ok_and(|rel| rel == wanted || rel.ends_with(wanted))
+        })
         .map(|entry| entry.into_path())
 }
 

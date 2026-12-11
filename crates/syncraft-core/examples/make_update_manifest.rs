@@ -131,12 +131,16 @@ fn run() -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| format!("could not serialize the manifest: {error}"))?;
 
-    let seed = std::env::var("SYNCRAFT_UPDATE_SIGNING_KEY")
-        .or_else(|_| std::env::var("SYNCRAFT_UPDATE_SIGNING_KEY_BACKUP"))
-        .map_err(|_| {
-            "SYNCRAFT_UPDATE_SIGNING_KEY (or …_BACKUP) must hold the 32-byte hex signing seed"
-                .to_string()
-        })?;
+    let seed = [
+        "SYNCRAFT_UPDATE_SIGNING_KEY",
+        "SYNCRAFT_UPDATE_SIGNING_KEY_BACKUP",
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    .ok_or_else(|| {
+        "SYNCRAFT_UPDATE_SIGNING_KEY (or …_BACKUP) must hold the 32-byte hex signing seed"
+            .to_string()
+    })?;
     let key = signing_key_from_hex(&seed).map_err(|error| error.message)?;
     let signature = key.sign(&bytes);
 

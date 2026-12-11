@@ -101,17 +101,33 @@ impl Manifest {
                 "The update manifest says v{minimum} is the minimum supported version but offers v{version}."
             )));
         }
-        if let Some(url) = &self.notes_url
-            && !url.starts_with("https://")
-        {
-            return Err(Error::network(
-                "The update notes link is not an HTTPS URL; refusing it.",
-            ));
+        if let Some(url) = &self.notes_url {
+            let parsed = reqwest::Url::parse(url).map_err(|_| {
+                Error::network("The update notes link is not a valid HTTPS URL; refusing it.")
+            })?;
+            if parsed.scheme() != "https"
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || !matches!(parsed.port(), None | Some(443))
+            {
+                return Err(Error::network(
+                    "The update notes link is not a valid HTTPS URL; refusing it.",
+                ));
+            }
         }
         for (platform, asset) in &self.platforms {
-            let secure = asset.url.starts_with("https://")
-                || (allow_http && asset.url.starts_with("http://"));
-            if !secure {
+            let parsed = reqwest::Url::parse(&asset.url).map_err(|_| {
+                Error::network(format!(
+                    "The {platform} update URL is not valid; refusing it."
+                ))
+            })?;
+            let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
+            if !scheme_ok
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
                 return Err(Error::network(format!(
                     "The {platform} update is not served over HTTPS; refusing it."
                 )));
@@ -131,9 +147,13 @@ impl Manifest {
                     "The {platform} update has no format; refusing it."
                 )));
             }
-            if asset.format == "tar.gz" && asset.entry.as_deref().unwrap_or("").is_empty() {
+            if asset.format == "tar.gz"
+                && !asset.entry.as_deref().is_some_and(|entry| {
+                    crate::fsutil::safe_relative_path(std::path::Path::new(entry))
+                })
+            {
                 return Err(Error::network(format!(
-                    "The {platform} update is a tar archive with no entry point; refusing it."
+                    "The {platform} update is a tar archive with no valid entry point; refusing it."
                 )));
             }
         }
