@@ -57,6 +57,12 @@ codesign --verify --deep --strict "$APP"
 DMG="dist/Syncraft-${VERSION}-macos-${ARCH}.dmg"
 hdiutil create -volname "Syncraft" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
 
+# The in-app updater downloads a complete .app bundle, not the DMG (it cannot mount and copy
+# from a disk image while it is running). Build it from the signed bundle BEFORE the cleanup
+# below. COPYFILE_DISABLE stops macOS tar from adding ._ AppleDouble xattr files.
+TARBALL="dist/Syncraft-${VERSION}-macos-${ARCH}.app.tar.gz"
+COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C dist Syncraft.app
+
 if [[ -n "${SYNCRAFT_NOTARY_PROFILE:-}" ]]; then
   if [[ "$SIGN_IDENTITY" == "-" ]]; then
     echo "package-macos.sh: SYNCRAFT_NOTARY_PROFILE needs SYNCRAFT_CODESIGN_IDENTITY" >&2
@@ -68,3 +74,4 @@ fi
 
 rm -rf "$APP"
 echo "$DMG"
+echo "$TARBALL"

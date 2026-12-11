@@ -12,3 +12,6 @@ agent/
 
 # Local read-only UI reference clones (not part of the project)
 reference/
+
+# Local-only update signing key material (never commit).
+.update-keys/

@@ -401,3 +401,84 @@ Verified against the actual crate source and by running in-process tests:
 - The pre-v2 items (`syncraft/github`, `syncraft/github-invites`) and the pre-envelope fallback
   files are read and merged once during the first launch after upgrading, which is the only time
   the old items can prompt.
+
+## Signed self-updates (2026-12-12)
+
+The updater is in `crates/syncraft-core/src/update/` (`manifest`, `verify`, `fetch`, `install`,
+`state`, and per-OS `apply/{windows,macos,linux}.rs`). The `Core` facade only delegates; the UI
+reads a `UpdateView` snapshot. The full failure table lives in
+[`docs/UPDATES.md`](UPDATES.md#every-way-this-can-fail-and-what-handles-it) and was written before
+the implementation.
+
+**Verified locally (macOS 15 arm64, Rust 1.100.0):**
+
+- `cargo test -p syncraft-core --test self_update`: 22 cases against wiremock plus a fake
+  installation and a recording relauncher. Optional and forced decisions, skip (including a
+  staged payload being discarded before the next release), tampered signature, downgrade,
+  replayed manifest, beta channel ignored, missing platform asset, oversize/tampered/truncated
+  asset, hostile redirect host, production transport HTTPS/host policy, tar-slip/symlink-escape
+  archive, read-only install folder, refuse while hosted, failed relaunch rollback,
+  interrupted-swap recovery on the next `Core::load`, ETag 304, wait-pid parsing, and disabled
+  auto-check (zero requests), and the two-key trust root (primary or backup signature). Every case writes
+  `target/test-artifacts/self-update-*.json` with the decision and the install hashes before/after.
+- `make_update_manifest` round trip: a dry-run `dist/` produced `latest.json` + base64
+  `latest.json.sig`; the generator verifies its own signature against the public half before
+  writing, and the client verifies the same bytes.
+- The app renders the four update scenes headlessly (`update-optional`, `update-forced`,
+  `update-downloading`, `update-failed`) and the menu-tree tests cover the optional and forced tray
+  entries.
+- Key generation (`update_keygen`) and the two-key trust root: a signature from either key
+  verifies; a signature over different bytes does not.
+
+**Verified in CI only (not on this machine):** the Windows raw-`.exe` rename and the Linux
+`tar.gz` staging paths compile and run their host fixtures in the three-OS matrix, but only the
+macOS `MacApp` path was executed locally. The release workflow's tag/version and
+`min_supported_version` validation is bash, exercised by inspection and a local dry run of the
+generator, not by a published GitHub Release.
+
+**Unverified live / needs a human pass:**
+
+- **No signed release has been published from this environment.** A fork dry-run release must
+  confirm that `releases/latest/download/latest.json` resolves and that an older installed build
+  updates on macOS, Windows and Linux. The repository's embedded public keys were generated while
+  adding the updater; their secret seeds are **not** in the repository (see
+  `docs/UPDATES.md#release-keys`). Provision the Actions secrets, or regenerate and replace the
+  embedded public keys for a fork, before shipping an update-capable release.
+- **macOS keychain re-prompt after an ad-hoc-signed update.** Package-macos.sh already warns that
+  ad-hoc signing can force the login-keychain prompt when a new build first reads
+  `syncraft/session`. The updater preserves the existing bundle (and its signature) but the new
+  binary is a new identity to the keychain; expect one "Always Allow" prompt after an update. A
+  Developer ID makes it stable.
+- **Gatekeeper and SmartScreen on a swapped binary.** The manifest signature is the trust root, so
+  a swapped build still carries the ad-hoc signature produced by the release job. Confirm a
+  downloaded-and-swapped macOS bundle launches without a fresh quarantine prompt (the updater
+  strips `com.apple.quarantine` best-effort) and that Windows SmartScreen does not block the new
+  `Syncraft.exe` on first launch.
+- **Windows rename of a running executable.** The swap renames the running `Syncraft.exe` to
+  `Syncraft.exe.old` and moves the new binary in. Exercise this from a real installed copy with a
+  running server, then confirm `.old` disappears after the next successful start.
+- **Linux read-only and AppImage installs.** Confirm a `/usr` or `/snap` install is detected as
+  package-managed and only offers **Open release page**, and that an `$APPIMAGE` install replaces
+  the AppImage file and relaunches. The bare-binary-over-AppImage behaviour is a best-effort hook,
+  not a full AppImage delta/installer (out of scope).
+- **Relaunch race.** `SYNCRAFT_UPDATE_WAIT_PID` + the ~30 s wait before `Core::load` is exercised
+  by unit-level assertions (the plan carries the pid); a real relaunch on each OS should confirm
+  the new process starts after the old one exits and that `SYNCRAFT_DATA_DIR` survives.
+- **macOS `open -n --env`.** The local `man open` documents `--env` and environment inheritance,
+  and the relauncher falls back to starting the binary directly if `open` fails. Confirm Dock
+  activation and the menu bar icon after a real update.
+
+### Manual update checklist
+
+1. Publish a fork release with a workspace-version tag and the signing secret; verify
+   `latest.json` and `latest.json.sig` download and that the signature verifies with the embedded
+   key.
+2. Install the previous version, let it check (or press Settings → Updates → Check now) and take
+   the optional path: Update now, confirm the restart, and check the version in the sidebar footer.
+3. Publish a `mandatory: true` (or below-minimum) release and confirm the forced modal blocks the
+   UI, appears on the Login screen and from a tray-only launch, and only stops a hosted server
+   after **Update now** + confirmation.
+4. Repeat on Windows and Linux, including a running server during the update, a read-only install
+   (only **Open release page**), and an AppImage.
+5. Confirm the keychain prompt on macOS after the swapped build starts, Gatekeeper/SmartScreen
+   behaviour, and that `Syncraft.exe.old` / `Syncraft.app.old` are removed after the next start.
