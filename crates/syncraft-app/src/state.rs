@@ -747,7 +747,7 @@ impl SyncraftApp {
 
     /// Take a new updater snapshot. "Later" is per offered version: a newer release must not
     /// inherit an earlier dismissal.
-    fn set_update(&mut self, view: UpdateView) {
+    pub(crate) fn set_update(&mut self, view: UpdateView) {
         if view.available != self.update.available {
             self.update_deferred = false;
         }

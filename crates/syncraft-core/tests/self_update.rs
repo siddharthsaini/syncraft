@@ -34,16 +34,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use syncraft_core::config::{DeviceConfig, WorldPrefs};
-use syncraft_core::github::auth::{GithubUser, NoopTokenStore, TokenStore};
+use syncraft_core::github::auth::NoopTokenStore;
 use syncraft_core::http::HttpClient;
-use syncraft_core::models::{WorldConfig, WorldIndex, WorldRecord};
-use syncraft_core::sync::git::{SystemGit, WorldGit};
 use syncraft_core::update::manifest::PlatformAsset;
 use syncraft_core::update::verify::{
     PRODUCTION_PUBLIC_KEYS, encode_signature, parse_public_keys, public_key_hex, verify_manifest,
@@ -56,6 +51,19 @@ use syncraft_core::{Core, CoreOptions, Error, ErrorKind};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[cfg(unix)]
+use async_trait::async_trait;
+#[cfg(unix)]
+use sha1::Sha1;
+#[cfg(unix)]
+use syncraft_core::config::{DeviceConfig, WorldPrefs};
+#[cfg(unix)]
+use syncraft_core::github::auth::{GithubUser, TokenStore};
+#[cfg(unix)]
+use syncraft_core::models::{WorldConfig, WorldIndex, WorldRecord};
+#[cfg(unix)]
+use syncraft_core::sync::git::{SystemGit, WorldGit};
 
 const CURRENT: &str = "1.0.0";
 

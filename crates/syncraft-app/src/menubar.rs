@@ -26,7 +26,7 @@ use std::time::Duration;
 use gpui::{App, AppContext as _, Bounds, Global, WindowBounds, WindowOptions, px, size};
 use syncraft_core::Core;
 use syncraft_core::models::ServerStatus;
-use syncraft_core::update::UpdateState;
+use syncraft_core::update::{UpdateState, UpdateView};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -131,7 +131,7 @@ enum ServerAction {
 }
 
 enum TrayUpdateOutcome {
-    Staged,
+    Staged(UpdateView),
     OpenWindow,
     UpToDate,
 }
@@ -247,14 +247,14 @@ impl MenubarController {
     /// Open (or reveal) the one Syncraft window on the requested screen. This is also the entry
     /// point used at startup, so a fresh process and a tray-opened window share one code path.
     pub fn open_window(self: &Rc<Self>, cx: &mut App, screen: Option<OpenScreen>) {
-        self.open_window_with(cx, screen, false);
+        self.open_window_with(cx, screen, None);
     }
 
     fn open_window_with(
         self: &Rc<Self>,
         cx: &mut App,
         screen: Option<OpenScreen>,
-        start_update: bool,
+        start_update: Option<UpdateView>,
     ) {
         if self.quitting.get() {
             return;
@@ -269,7 +269,8 @@ impl MenubarController {
                     if let Some(screen) = screen {
                         app.open_screen(screen, cx);
                     }
-                    if start_update {
+                    if let Some(view) = start_update {
+                        app.set_update(view);
                         app.start_update(cx);
                     }
                     window.activate_window();
@@ -298,7 +299,8 @@ impl MenubarController {
                     if let Some(screen) = screen {
                         app.open_screen(screen, cx);
                     }
-                    if start_update {
+                    if let Some(view) = start_update {
+                        app.set_update(view);
                         app.start_update(cx);
                     }
                     app.install_close_hook(window, cx);
@@ -382,7 +384,7 @@ impl MenubarController {
         runtime.spawn(async move {
             let result = async {
                 let view = core.update_state().await;
-                if view.state != UpdateState::Staged {
+                let staged = if view.state != UpdateState::Staged {
                     // A cached manifest from the last check is enough; only go back to the
                     // network when there is nothing to download yet.
                     if !view.has_update() {
@@ -395,10 +397,12 @@ impl MenubarController {
                     if !latest.can_self_update() {
                         return Ok((TrayUpdateOutcome::OpenWindow, Vec::new()));
                     }
-                    core.download_update().await?;
-                }
+                    core.download_update().await?
+                } else {
+                    view
+                };
                 let hosted = core.hosted_worlds().await;
-                Ok((TrayUpdateOutcome::Staged, hosted))
+                Ok((TrayUpdateOutcome::Staged(staged), hosted))
             }
             .await;
             let _ = done_tx.send(result);
@@ -428,13 +432,13 @@ impl MenubarController {
                     controller.clear_note();
                     cx.update(|app| controller.open_window(app, Some(OpenScreen::Servers)));
                 }
-                Ok((TrayUpdateOutcome::Staged, hosted)) => {
+                Ok((TrayUpdateOutcome::Staged(view), hosted)) => {
                     let has_window = cx.update(|app| !app.windows().is_empty());
                     if !hosted.is_empty() || has_window {
                         controller.updating.set(false);
                         controller.clear_note();
                         cx.update(|app| {
-                            controller.open_window_with(app, Some(OpenScreen::Servers), true);
+                            controller.open_window_with(app, Some(OpenScreen::Servers), Some(view));
                         });
                         return;
                     }
@@ -632,7 +636,11 @@ impl MenubarController {
                             cx.update(|app| controller.open_window(app, Some(OpenScreen::Servers)));
                         } else if !hosted.is_empty() {
                             cx.update(|app| {
-                                controller.open_window_with(app, Some(OpenScreen::Servers), true);
+                                controller.open_window_with(
+                                    app,
+                                    Some(OpenScreen::Servers),
+                                    Some(view),
+                                );
                             });
                         } else {
                             cx.update(|app| controller.update_now(app));
