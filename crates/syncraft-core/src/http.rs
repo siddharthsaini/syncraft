@@ -14,6 +14,9 @@ use tokio::io::AsyncWriteExt;
 use crate::error::{Error, Result};
 
 pub const USER_AGENT_VALUE: &str = "siddharthsaini/syncraft";
+/// Cap non-success HTTP response bodies so large HTML error pages cannot exhaust memory.
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_ERROR_DETAIL_CHARS: usize = 240;
 
 /// The only hosts the self-updater talks to. GitHub serves release assets directly from
 /// `github.com` and redirects them to one of the two asset hosts.
@@ -213,12 +216,20 @@ impl HttpClient {
         Self::ensure_success(response).await
     }
 
-    async fn ensure_success(response: Response) -> Result<Response> {
+    pub(crate) async fn ensure_success(response: Response) -> Result<Response> {
         if response.status().is_success() {
             return Ok(response);
         }
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
+        ) || status.is_server_error()
+        {
+            String::new()
+        } else {
+            read_error_body(response).await
+        };
         Err(http_status_error(status, &body))
     }
 
@@ -463,8 +474,26 @@ fn is_releases_latest_url(url: &reqwest::Url) -> bool {
     len >= 2 && segments[len - 2] == "releases" && segments[len - 1] == "latest"
 }
 
+async fn read_error_body(response: Response) -> String {
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn http_status_error(status: StatusCode, body: &str) -> Error {
-    let detail = body.lines().next().unwrap_or("").trim();
+    let first_line = body.lines().next().unwrap_or("").trim();
+    let detail: String = first_line.chars().take(MAX_ERROR_DETAIL_CHARS).collect();
     let error = match status {
         StatusCode::NOT_FOUND => Error::network("The requested file was not found (HTTP 404).")
             .with_action("Check your connection, or pick a different Minecraft version."),

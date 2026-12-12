@@ -2025,6 +2025,10 @@ impl SyncraftApp {
                 | Msg::QuitHosted(_)
                 | Msg::QuitReady
                 | Msg::Update(_)
+                | Msg::UpdateChecked(_)
+                | Msg::UpdateDownloaded(_)
+                | Msg::UpdateSkipped(_)
+                | Msg::UpdateApplied(_)
         );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),

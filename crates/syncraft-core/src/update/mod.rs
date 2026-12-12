@@ -343,26 +343,14 @@ impl UpdateService {
         let now = fetch::now_rfc3339();
         {
             let mut inner = self.lock();
-            if let Some(staged) = inner.staged.take() {
-                apply::discard(&staged);
-            }
             inner.state.last_checked = Some(now.clone());
             inner.state.last_etag = None;
             inner.state.cached_forced = false;
             inner.state.cached_version = None;
             inner.state.cached_notes = None;
             inner.state.cached_notes_url = None;
-            if inner
-                .state
-                .skipped_version
-                .as_deref()
-                .and_then(|v| Version::parse(v.trim()).ok())
-                .is_some_and(|skipped| skipped.cmp_precedence(current).is_le())
-            {
-                inner.state.skipped_version = None;
-            }
-            clear_offer(&mut inner);
-            inner.view.install_kind = self.config.install.kind;
+            clear_obsolete_skip(&mut inner.state, current);
+            self.clear_offer(&mut inner);
             inner.view.last_checked = Some(now);
             let _ = inner.state.save(&self.paths);
         }
@@ -435,7 +423,7 @@ impl UpdateService {
                 // users. Ignore it rather than offer a beta.
                 inner.state.cached_forced = false;
                 inner.state.min_supported_version = None;
-                clear_offer(&mut inner);
+                self.clear_offer(&mut inner);
                 let _ = inner.state.save(&self.paths);
                 drop(inner);
                 return Ok(self.emit_view());
@@ -446,51 +434,46 @@ impl UpdateService {
             // Downgrade or same version: not an error, just nothing to offer.
             if manifest_version.cmp_precedence(&current).is_le() {
                 inner.state.cached_forced = false;
-                clear_offer(&mut inner);
+                clear_obsolete_skip(&mut inner.state, &current);
+                self.clear_offer(&mut inner);
                 let _ = inner.state.save(&self.paths);
                 drop(inner);
                 return Ok(self.emit_view());
             }
 
             let minimum = manifest.min_supported().ok().flatten();
-            let mandatory = minimum.is_some_and(|minimum| current < minimum);
+            let mandatory = minimum.is_some_and(|minimum| current.cmp_precedence(&minimum).is_lt());
             let platform_asset = manifest.platform_asset().is_some();
             let forced = platform_asset && (manifest.mandatory || mandatory);
-
-            if !platform_asset {
-                // Never forced without an asset: the user cannot apply it anyway.
-                inner.state.cached_forced = false;
-                inner.view.state = UpdateState::Available;
-                inner.view.available = Some(manifest.version.trim().to_string());
-                inner.view.forced = false;
-                inner.view.install_kind = InstallKind::Unsupported;
-                inner.view.notes = Some(manifest.notes_or_default());
-                inner.view.notes_url = manifest.notes_url.clone();
-                inner.manifest = Some(manifest);
-                let _ = inner.state.save(&self.paths);
-                drop(inner);
-                return Ok(self.emit_view());
-            }
 
             let skipped = inner.state.skipped_version.as_deref() == Some(manifest.version.trim());
             if skipped && !forced {
                 inner.state.cached_forced = false;
-                clear_offer(&mut inner);
+                self.clear_offer(&mut inner);
                 inner.view.skipped = Some(manifest.version.trim().to_string());
                 let _ = inner.state.save(&self.paths);
                 drop(inner);
                 return Ok(self.emit_view());
             }
 
+            if !platform_asset && let Some(staged) = inner.staged.take() {
+                apply::discard(&staged);
+            }
+            // Never forced without an asset: the user cannot apply it anyway.
             inner.state.cached_forced = forced;
-            inner.view.state = if inner.staged.is_some() {
+            inner.view.state = if platform_asset && inner.staged.is_some() {
                 UpdateState::Staged
             } else {
                 UpdateState::Available
             };
             inner.view.available = Some(manifest.version.trim().to_string());
+            inner.view.skipped = None;
             inner.view.forced = forced;
-            inner.view.install_kind = self.config.install.kind;
+            inner.view.install_kind = if platform_asset {
+                self.config.install.kind
+            } else {
+                InstallKind::Unsupported
+            };
             inner.view.notes = Some(manifest.notes_or_default());
             inner.view.notes_url = manifest.notes_url.clone();
             inner.manifest = Some(manifest);
@@ -636,11 +619,8 @@ impl UpdateService {
                     "The offered update is v{available}, not v{version}."
                 )));
             }
-            if let Some(staged) = inner.staged.take() {
-                apply::discard(&staged);
-            }
             inner.state.skipped_version = Some(available.clone());
-            clear_offer(&mut inner);
+            self.clear_offer(&mut inner);
             inner.view.skipped = Some(available);
             inner.state.save(&self.paths)?;
         }
@@ -778,18 +758,33 @@ impl UpdateService {
             .send(CoreEvent::UpdateChanged { view: view.clone() });
         view
     }
+
+    fn clear_offer(&self, inner: &mut Inner) {
+        if let Some(staged) = inner.staged.take() {
+            apply::discard(&staged);
+        }
+        inner.manifest = None;
+        inner.etag = None;
+        inner.view.state = UpdateState::Idle;
+        inner.view.available = None;
+        inner.view.skipped = None;
+        inner.view.forced = false;
+        inner.view.install_kind = self.config.install.kind;
+        inner.view.notes = None;
+        inner.view.notes_url = None;
+        inner.view.error = None;
+    }
 }
 
-fn clear_offer(inner: &mut Inner) {
-    inner.manifest = None;
-    inner.etag = None;
-    inner.view.state = UpdateState::Idle;
-    inner.view.available = None;
-    inner.view.skipped = None;
-    inner.view.forced = false;
-    inner.view.notes = None;
-    inner.view.notes_url = None;
-    inner.view.error = None;
+fn clear_obsolete_skip(state: &mut UpdateStateFile, current: &Version) {
+    if state
+        .skipped_version
+        .as_deref()
+        .and_then(|v| Version::parse(v.trim()).ok())
+        .is_some_and(|skipped| skipped.cmp_precedence(current).is_le())
+    {
+        state.skipped_version = None;
+    }
 }
 
 fn archive_extension(format: &str) -> &'static str {

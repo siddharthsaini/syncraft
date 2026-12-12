@@ -269,7 +269,7 @@ mod tests {
     #[gpui::test]
     async fn demo_pages_render_with_the_shared_version_section(cx: &mut TestAppContext) {
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
+            tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -328,7 +328,7 @@ mod tests {
         use syncraft_core::update::{InstallKind, UpdateState, UpdateView};
 
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
+            tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -391,7 +391,7 @@ mod tests {
         // A skipped newer release must report skipped instead of claiming up to date.
         let skipped_view = UpdateView {
             skipped: Some("9.9.9".into()),
-            ..up_to_date
+            ..up_to_date.clone()
         };
         view.update(cx, |app, cx| {
             app.apply(Msg::UpdateChecked(Ok(skipped_view)), cx);
@@ -409,6 +409,29 @@ mod tests {
         );
         assert_eq!(skipped_status, "v9.9.9 was skipped.");
 
+        // Background updater replies never call `begin_action`, so they must not clear an
+        // unrelated active `busy` spinner.
+        view.update(cx, |app, cx| {
+            app.busy = Some("Saving device settings…".into());
+            app.apply(Msg::UpdateChecked(Ok(up_to_date)), cx);
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(
+                Msg::UpdateDownloaded(Err(syncraft_core::Error::network("offline"))),
+                cx,
+            );
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(Msg::UpdateSkipped(Ok(())), cx);
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(
+                Msg::UpdateApplied(Err(syncraft_core::Error::storage("failed"))),
+                cx,
+            );
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+        });
+
         let artifact_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-artifacts");
         let _ = std::fs::create_dir_all(&artifact_dir);
@@ -421,6 +444,7 @@ mod tests {
                 "up_to_date_notice": notice_after,
                 "skipped_status": skipped_status,
                 "skipped_notice": skipped_notice,
+                "busy_preserved_across_update_msgs": true,
             }))
             .unwrap_or_default(),
         );

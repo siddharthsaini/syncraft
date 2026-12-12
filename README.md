@@ -505,9 +505,10 @@ release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md)
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages. Git
   authentication is an ephemeral `http.extraheader` for a single command.
 - No telemetry, no hosted backend, no webview and no client secret in the binary. The only update
-  traffic is an unauthenticated GET to GitHub for `latest.json`, its signature and the release
-  asset (revealing only the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing
-  about the device or its worlds is sent.
+  traffic is unauthenticated GET requests to GitHub for the `releases/latest` tag check, and
+  (when a newer release exists) `latest.json`, its signature, and the release asset (revealing only
+  the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing about the device or its
+  worlds is sent.
 - Secret scanning and push protection are enabled on the GitHub repository. The tracked
   `.githooks/pre-commit` hook blocks staged credentials, CI scans every commit with `gitleaks`, and
   `scripts/secret-scan.sh` reproduces that full-history scan locally.

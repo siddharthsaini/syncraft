@@ -80,8 +80,12 @@ pub async fn fetch_latest_release(
     if response.status().is_success() {
         return classify_release_url(response.url());
     }
-    let _ = ensure_success(response).await?;
-    unreachable!("non-success response is returned as Err by ensure_success")
+    match ensure_success(response).await {
+        Ok(_) => Err(Error::network(
+            "GitHub returned an unexpected response while checking the latest release.",
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 fn classify_release_url(url: &reqwest::Url) -> Result<LatestRelease> {
@@ -205,14 +209,11 @@ async fn fetch_signature(http: &HttpClient, url: &str) -> Result<Vec<u8>> {
 }
 
 async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    Err(crate::http::http_status_error(status, &body).with_action(
-        "Check your connection; if the release was just published, try again in a minute.",
-    ))
+    HttpClient::ensure_success(response).await.map_err(|err| {
+        err.with_action(
+            "Check your connection; if the release was just published, try again in a minute.",
+        )
+    })
 }
 
 async fn read_limited(response: reqwest::Response, limit: u64, what: &str) -> Result<Vec<u8>> {
