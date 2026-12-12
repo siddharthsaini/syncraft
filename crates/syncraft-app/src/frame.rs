@@ -80,7 +80,6 @@ impl SyncraftApp {
     pub fn glass_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected.clone();
         let requests = self.request_count();
-        let user = self.user.as_ref().map(|u| u.login.clone());
         let add = g::icon_button("add-world", "plus-sign", 36., 16., radius::CONTROL, false)
             .on_click(cx.listener(|this, _, _, cx| this.go(Screen::NewWorld, cx)));
         let header = div()
@@ -167,30 +166,27 @@ impl SyncraftApp {
         list = list.child(requests_row);
 
         let mut footer_right = div().flex().flex_col().items_start().gap(px(4.));
-        if let Some(login) = &user {
-            let url = format!("https://github.com/{login}");
-            footer_right = footer_right.child(
-                div()
-                    .id("side-github")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(26.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .text_color(g::white(ink::SOFT))
-                    .hover(|s| s.text_color(g::white(ink::FULL)))
-                    .child(g::icon("github", 16., g::white(ink::SOFT)))
-                    .child(
-                        div()
-                            .font_family(g::FONT)
-                            .text_size(px(15.))
-                            .child("GitHub"),
-                    )
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
+        footer_right = footer_right.child(
+            div()
+                .id("side-github")
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(26.))
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .text_color(g::white(ink::SOFT))
+                .hover(|s| s.text_color(g::white(ink::FULL)))
+                .child(g::icon("github", 16., g::white(ink::SOFT)))
+                .child(
+                    div()
+                        .font_family(g::FONT)
+                        .text_size(px(15.))
+                        .child("GitHub"),
+                )
+                .on_click(|_, _, cx| cx.open_url("https://github.com/siddharthsaini/syncraft")),
+        );
         footer_right = footer_right.child(
             g::text(14., FontWeight::NORMAL, ink::DIM)
                 .id("launcher-version")
