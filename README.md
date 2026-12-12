@@ -515,8 +515,9 @@ release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md)
 
 ## Status
 
-Version **1.2.0** builds on 1.1.0's background menu bar service and milestones M0–M8 with signed
-in-app self-updates and `releases/latest` version checking. The core
+Version **1.2.1** builds on 1.2.0's signed in-app self-updates and `releases/latest` version
+checking (and 1.1.0's background menu bar service and milestones M0–M8) with a repository-linked
+sidebar GitHub button. The core
 is exercised end to end against local bare repositories, a headless scene suite and wiremock
 contract tests for the GitHub API. Live browser authorization, real collaborator invitations and
 the full two-machine host/join run still need a manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md)
@@ -537,5 +538,7 @@ contributions are recorded in [`NOTICE`](NOTICE).
 - [`docs/UPDATES.md`](docs/UPDATES.md) — signed update design, failure modes, release key custody and runbook
 - [`docs/UI-REFERENCE.md`](docs/UI-REFERENCE.md) — glass UI inspiration and implementation notes
 - [`docs/SKILLS.md`](docs/SKILLS.md) — project-scoped agent skills
+- [`docs/RELEASE-1.2.1.md`](docs/RELEASE-1.2.1.md) — patch release notes (sidebar GitHub link)
+- [`docs/RELEASE-1.2.0.md`](docs/RELEASE-1.2.0.md) — signed self-updates and release version check notes
 - [`docs/RELEASE-1.1.0.md`](docs/RELEASE-1.1.0.md) — the menu bar service release notes
 - [`crates/syncraft-rune/README.md`](crates/syncraft-rune/README.md) — the experimental Rune frontend
