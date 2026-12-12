@@ -2007,7 +2007,7 @@ impl SyncraftApp {
         }
     }
 
-    fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
+    pub(crate) fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
         let clear_busy = !matches!(
             &msg,
             Msg::Event(_)
@@ -2839,6 +2839,16 @@ impl SyncraftApp {
                     if view.error.is_none() {
                         self.clear_error();
                     }
+                    if view.error.is_none() && !view.has_update() && !view.forced {
+                        if let Some(skipped) = view.skipped.as_deref() {
+                            self.set_notice(format!("Syncraft v{skipped} is available (skipped)."));
+                        } else {
+                            self.set_notice(format!(
+                                "Syncraft is already on the latest release (v{}).",
+                                view.current
+                            ));
+                        }
+                    }
                     self.set_update(view);
                 }
                 Err(err) => self.set_error(err),
@@ -3200,6 +3210,7 @@ impl SyncraftApp {
                 state: UpdateState::Idle,
                 current: env!("CARGO_PKG_VERSION").to_string(),
                 available: None,
+                skipped: None,
                 forced: false,
                 notes: None,
                 notes_url: None,
@@ -3589,6 +3600,7 @@ fn demo_update(state: UpdateState, forced: bool) -> UpdateView {
         state,
         current: env!("CARGO_PKG_VERSION").to_string(),
         available: Some("1.2.0".into()),
+        skipped: None,
         forced,
         notes: Some(
             "A new Syncraft is available.\n\n- Hosting is more reliable on Windows.\n- The world list loads faster.\n- Fixed a rare crash when quitting while a server was saving.".into(),

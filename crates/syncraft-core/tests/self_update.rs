@@ -24,7 +24,14 @@
 //! - a decompression bomb / excess-entry tar.gz fills disk during extraction;
 //! - rollback deletes target before restoring .old, bricking the install if .old rename fails;
 //! - deleted Linux executables or symlinked macOS .app bundles are misclassified by install detection;
-//! - offline cached_forced is lost across Core::load restart.
+//! - offline cached_forced is lost across Core::load restart;
+//! - matching installed and GitHub latest release versions fail with 404 when `latest.json` is absent;
+//! - an ahead local build offers a downgrade or hits `latest.json`;
+//! - a repository with no published releases fails instead of reporting up to date;
+//! - a hostile redirect, login redirect, 200 HTML page, or 404/500 on `releases/latest` claims up to date;
+//! - a non-semver release tag skips `latest.json` instead of falling back to the signed manifest;
+//! - a stale cached/staged update survives when the installed version already matches `releases/latest`;
+//! - skipping a newer release falsely reports "already on the latest release" on recheck or restart.
 //!
 //! The tests drive the real `Core` facade against a wiremock manifest/asset server, a fake
 //! installation in a temp directory and a recording `Relauncher`; no real network is used.
@@ -331,6 +338,7 @@ struct Harness {
     server: MockServer,
     relauncher: Arc<RecordingRelauncher>,
     manifest_url: String,
+    latest_release_url: String,
     base_url: String,
     public_key: String,
 }
@@ -345,6 +353,7 @@ impl Harness {
         // The manifest host is `localhost` (allowed by the test transport) while the redirect
         // test points at `127.0.0.1`, a different host on the same server.
         let manifest_url = format!("http://localhost:{port}/latest.json");
+        let latest_release_url = format!("http://localhost:{port}/releases/latest");
         let base_url = format!("http://localhost:{port}");
         let public_key = public_key_hex(&test_signer());
         Self {
@@ -354,6 +363,7 @@ impl Harness {
             server,
             relauncher: Arc::new(RecordingRelauncher::new()),
             manifest_url,
+            latest_release_url,
             base_url,
             public_key,
         }
@@ -375,8 +385,22 @@ impl Harness {
         }
     }
 
+    fn options_with_latest_release(&self, current_version: &str) -> CoreOptions {
+        CoreOptions {
+            update_latest_release_url: Some(self.latest_release_url.clone()),
+            update_current_version: Some(current_version.to_string()),
+            ..self.options()
+        }
+    }
+
     async fn core(&self) -> Core {
         Core::load(self.options()).await.unwrap()
+    }
+
+    async fn core_with_latest_release(&self, current_version: &str) -> Core {
+        Core::load(self.options_with_latest_release(current_version))
+            .await
+            .unwrap()
     }
 
     fn asset_url(&self) -> String {
@@ -2082,5 +2106,381 @@ fn manifest_rejects_malformed_or_credentialed_notes_url() {
     write_artifact(
         "notes-url-validation",
         json!({"case": "notes-url-validation", "rejected_invalid": true}),
+    );
+}
+
+async fn serve_latest_release_redirect(server: &MockServer, location: &str) {
+    Mock::given(method("GET"))
+        .and(path("/releases/latest"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", location))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn matching_github_release_version_reports_up_to_date_even_without_manifest() {
+    for tag in ["v1.1.0", "V1.1.0", "1.1.0", "v1.1.0%2Bbuild.1"] {
+        let harness = Harness::new().await;
+        serve_latest_release_redirect(
+            &harness.server,
+            &format!("{}/releases/tag/{tag}", harness.base_url),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/latest.json"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&harness.server)
+            .await;
+
+        let core = harness.core_with_latest_release("1.1.0").await;
+        let view = core.check_for_update().await.unwrap();
+        assert_eq!(view.state, UpdateState::Idle, "tag {tag} must match 1.1.0");
+        assert!(view.available.is_none());
+        assert!(!view.forced);
+        assert!(view.skipped.is_none());
+        assert!(view.error.is_none());
+        assert!(view.last_checked.is_some());
+    }
+
+    write_artifact(
+        "release-version-match",
+        json!({
+            "case": "release-version-match",
+            "installed": "1.1.0",
+            "tags_checked": ["v1.1.0", "V1.1.0", "1.1.0", "v1.1.0%2Bbuild.1"],
+            "manifest_requests": 0,
+            "state": "Idle",
+        }),
+    );
+}
+
+#[tokio::test]
+async fn ahead_installed_version_does_not_offer_downgrade_or_fetch_manifest() {
+    let harness = Harness::new().await;
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.1.0", harness.base_url),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&harness.server)
+        .await;
+
+    let core = harness.core_with_latest_release("1.2.0").await;
+    let view = core.check_for_update().await.unwrap();
+    assert_eq!(view.state, UpdateState::Idle);
+    assert!(view.available.is_none());
+    assert!(view.error.is_none());
+    assert!(view.last_checked.is_some());
+
+    write_artifact(
+        "release-version-ahead",
+        json!({
+            "case": "release-version-ahead",
+            "installed": "1.2.0",
+            "github_latest": "v1.1.0",
+            "manifest_requests": 0,
+            "view": view_artifact(&view),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn newer_github_release_version_proceeds_to_signed_manifest_and_updates() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.2.0", harness.base_url),
+    )
+    .await;
+    serve_signed(
+        &harness.server,
+        &manifest(
+            "1.2.0",
+            "2026-02-01T00:00:00Z",
+            false,
+            Some("1.0.0"),
+            Some(&platform),
+        ),
+    )
+    .await;
+
+    let core = harness.core_with_latest_release("1.1.0").await;
+    let available = core.check_for_update().await.unwrap();
+    assert_eq!(available.state, UpdateState::Available);
+    assert_eq!(available.available.as_deref(), Some("1.2.0"));
+
+    let staged = core.download_update().await.unwrap();
+    assert_eq!(staged.state, UpdateState::Staged);
+    core.apply_staged_update().await.unwrap();
+    assert_eq!(harness.installed(), harness.fixture.new_exe);
+
+    write_artifact(
+        "release-version-newer",
+        json!({
+            "case": "release-version-newer",
+            "installed": "1.1.0",
+            "github_latest": "v1.2.0",
+            "applied": true,
+            "view": view_artifact(&available),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn no_published_github_releases_reports_up_to_date_without_manifest_request() {
+    let harness = Harness::new().await;
+    serve_latest_release_redirect(&harness.server, &format!("{}/releases", harness.base_url)).await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&harness.server)
+        .await;
+
+    let core = harness.core_with_latest_release("1.1.0").await;
+    let view = core.check_for_update().await.unwrap();
+    assert_eq!(view.state, UpdateState::Idle);
+    assert!(view.available.is_none());
+    assert!(view.error.is_none());
+    assert!(view.last_checked.is_some());
+
+    write_artifact(
+        "release-none",
+        json!({
+            "case": "release-none",
+            "view": view_artifact(&view),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn hostile_or_unexpected_release_responses_fail_safely() {
+    let port = {
+        let harness = Harness::new().await;
+        harness.server.address().port()
+    };
+    let _ = port;
+
+    // 1. Hostile redirect to disallowed host (`127.0.0.1` vs `localhost`).
+    let h1 = Harness::new().await;
+    let p1 = h1.server.address().port();
+    serve_latest_release_redirect(
+        &h1.server,
+        &format!("http://127.0.0.1:{p1}/releases/tag/v1.1.0"),
+    )
+    .await;
+    let c1 = h1.core_with_latest_release("1.1.0").await;
+    assert!(c1.check_for_update().await.is_err());
+    assert_eq!(c1.update_state().await.state, UpdateState::Failed);
+
+    // 2. Unexpected redirect to `/login`.
+    let h2 = Harness::new().await;
+    serve_latest_release_redirect(&h2.server, &format!("{}/login", h2.base_url)).await;
+    let c2 = h2.core_with_latest_release("1.1.0").await;
+    assert!(c2.check_for_update().await.is_err());
+    assert_eq!(c2.update_state().await.state, UpdateState::Failed);
+
+    // 3. Direct 200 OK HTML instead of release tag redirect.
+    let h3 = Harness::new().await;
+    Mock::given(method("GET"))
+        .and(path("/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>ok</html>"))
+        .mount(&h3.server)
+        .await;
+    let c3 = h3.core_with_latest_release("1.1.0").await;
+    assert!(c3.check_for_update().await.is_err());
+    assert_eq!(c3.update_state().await.state, UpdateState::Failed);
+
+    // 4. HTTP 404 and 500 on `/releases/latest`.
+    for status in [404u16, 500u16] {
+        let h = Harness::new().await;
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&h.server)
+            .await;
+        let c = h.core_with_latest_release("1.1.0").await;
+        assert!(c.check_for_update().await.is_err());
+        assert_eq!(c.update_state().await.state, UpdateState::Failed);
+    }
+
+    write_artifact(
+        "release-errors",
+        json!({
+            "case": "release-errors",
+            "hostile_redirect_failed": true,
+            "login_redirect_failed": true,
+            "html_200_failed": true,
+            "status_404_500_failed": true,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn non_semver_github_release_tag_falls_back_to_signed_manifest() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/nightly", harness.base_url),
+    )
+    .await;
+    serve_signed(
+        &harness.server,
+        &manifest(
+            "1.2.0",
+            "2026-02-01T00:00:00Z",
+            false,
+            None,
+            Some(&platform),
+        ),
+    )
+    .await;
+
+    let core = harness.core_with_latest_release("1.1.0").await;
+    let view = core.check_for_update().await.unwrap();
+    assert_eq!(view.state, UpdateState::Available);
+    assert_eq!(view.available.as_deref(), Some("1.2.0"));
+
+    write_artifact(
+        "release-non-semver",
+        json!({
+            "case": "release-non-semver",
+            "tag": "nightly",
+            "view": view_artifact(&view),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn matching_github_release_clears_stale_offer_forced_cache_and_staged_build() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.2.0", harness.base_url),
+    )
+    .await;
+    serve_signed(
+        &harness.server,
+        &manifest("1.2.0", "2026-02-01T00:00:00Z", true, None, Some(&platform)),
+    )
+    .await;
+
+    let core = harness.core_with_latest_release("1.1.0").await;
+    let checked = core.check_for_update().await.unwrap();
+    assert!(checked.forced);
+    let staged = core.download_update().await.unwrap();
+    assert_eq!(staged.state, UpdateState::Staged);
+
+    // Pull v1.2.0 back to v1.1.0 on GitHub and confirm stale staged/forced state clears.
+    harness.server.reset().await;
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.1.0", harness.base_url),
+    )
+    .await;
+    let cleared = core.check_for_update().await.unwrap();
+    assert_eq!(cleared.state, UpdateState::Idle);
+    assert!(cleared.available.is_none());
+    assert!(!cleared.forced);
+    assert!(cleared.error.is_none());
+    drop(core);
+
+    // A restart still at 1.1.0 must not revive the cleared forced modal offline.
+    let reloaded = harness.core_with_latest_release("1.1.0").await;
+    let restored = reloaded.update_state().await;
+    assert!(!restored.forced);
+    assert!(restored.available.is_none());
+
+    write_artifact(
+        "release-clears-stale",
+        json!({
+            "case": "release-clears-stale",
+            "cleared": view_artifact(&cleared),
+            "reloaded": view_artifact(&restored),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn skipped_newer_release_keeps_skipped_marker_across_recheck_and_restart() {
+    let harness = Harness::new().await;
+    let asset = asset_for(&harness).await;
+    let platform = platform_asset(&harness, &asset);
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.2.0", harness.base_url),
+    )
+    .await;
+    let m = manifest(
+        "1.2.0",
+        "2026-02-01T00:00:00Z",
+        false,
+        None,
+        Some(&platform),
+    );
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let sig = test_signer().sign(&bytes);
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(bytes)
+                .insert_header("ETag", "\"v120\""),
+        )
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json.sig"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(encode_signature(&sig)))
+        .mount(&harness.server)
+        .await;
+
+    let core = harness.core_with_latest_release("1.1.0").await;
+    core.check_for_update().await.unwrap();
+    core.skip_update_version("1.2.0").await.unwrap();
+
+    let after_skip = core.update_state().await;
+    assert_eq!(after_skip.state, UpdateState::Idle);
+    assert_eq!(after_skip.skipped.as_deref(), Some("1.2.0"));
+
+    // Recheck with 304 preserves the skipped marker.
+    harness.server.reset().await;
+    serve_latest_release_redirect(
+        &harness.server,
+        &format!("{}/releases/tag/v1.2.0", harness.base_url),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&harness.server)
+        .await;
+    let rechecked = core.check_for_update().await.unwrap();
+    assert_eq!(rechecked.state, UpdateState::Idle);
+    assert_eq!(rechecked.skipped.as_deref(), Some("1.2.0"));
+    drop(core);
+
+    let reloaded = harness.core_with_latest_release("1.1.0").await;
+    let restored = reloaded.update_state().await;
+    assert_eq!(restored.skipped.as_deref(), Some("1.2.0"));
+
+    write_artifact(
+        "release-skipped-marker",
+        json!({
+            "case": "release-skipped-marker",
+            "rechecked_skipped": rechecked.skipped,
+            "restored_skipped": restored.skipped,
+        }),
     );
 }

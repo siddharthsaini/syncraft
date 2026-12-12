@@ -29,9 +29,12 @@ pub const UPDATE_HOSTS: &[&str] = &[
 #[derive(Debug, Clone)]
 struct UpdateTransport {
     hosts: Vec<String>,
-    /// Only the test seam (`CoreOptions::update_manifest_url` pointing at a local wiremock
-    /// server) turns this on. Production always uses `for_updates`.
+    /// Only the test seam (`CoreOptions::update_manifest_url` / `update_latest_release_url`
+    /// pointing at a local wiremock server) turns this on. Production always uses `for_updates`.
     allow_http: bool,
+    /// Client whose redirect policy stops right before downloading GitHub's release HTML page so
+    /// `/releases/latest` resolves its `Location` tag in a single tiny hop.
+    release_client: Client,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -103,11 +106,15 @@ impl HttpClient {
         Self::update_client(hosts, false)
     }
 
-    /// Test seam used only when `CoreOptions::update_manifest_url` points at a local wiremock
-    /// server: the manifest URL's host is trusted and plain HTTP is allowed. Never reachable from
-    /// the production manifest URL.
+    /// Test seam used only when `CoreOptions::update_manifest_url` or
+    /// `CoreOptions::update_latest_release_url` points at a local wiremock server: the URL host
+    /// is trusted and plain HTTP is allowed. Never reachable from production defaults.
     pub fn for_update_tests(host: &str) -> Result<Self> {
         Self::update_client(vec![host.to_string()], true)
+    }
+
+    pub fn for_update_tests_hosts(hosts: Vec<String>) -> Result<Self> {
+        Self::update_client(hosts, true)
     }
 
     fn update_client(hosts: Vec<String>, allow_http: bool) -> Result<Self> {
@@ -129,9 +136,38 @@ impl HttpClient {
             .redirect(policy)
             .build()
             .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
+        let release_policy_hosts = hosts.clone();
+        let release_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !url_allowed(attempt.url(), &release_policy_hosts, allow_http) {
+                return attempt.error("redirect to a host Syncraft does not update from");
+            }
+            // Only follow canonical redirects to another `/releases/latest`; stop on
+            // `/releases/tag/<tag>` (or `/releases` or `/login`) so we inspect `Location` without
+            // downloading an HTML page.
+            if is_releases_latest_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let release_client = Client::builder()
+            .user_agent(USER_AGENT_VALUE)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .https_only(!allow_http)
+            .redirect(release_policy)
+            .build()
+            .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
         Ok(Self {
             client,
-            update: Some(UpdateTransport { hosts, allow_http }),
+            update: Some(UpdateTransport {
+                hosts,
+                allow_http,
+                release_client,
+            }),
         })
     }
 
@@ -154,6 +190,10 @@ impl HttpClient {
 
     pub fn raw(&self) -> &Client {
         &self.client
+    }
+
+    pub fn raw_release(&self) -> Option<&Client> {
+        self.update.as_ref().map(|update| &update.release_client)
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -412,6 +452,15 @@ fn url_allowed(url: &reqwest::Url, hosts: &[String], allow_http: bool) -> bool {
                 .any(|allowed| host.eq_ignore_ascii_case(allowed))
         })
         .unwrap_or(false)
+}
+
+fn is_releases_latest_url(url: &reqwest::Url) -> bool {
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+    let len = segments.len();
+    len >= 2 && segments[len - 2] == "releases" && segments[len - 1] == "latest"
 }
 
 pub fn http_status_error(status: StatusCode, body: &str) -> Error {

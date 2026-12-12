@@ -10,7 +10,8 @@ use chrono::Utc;
 use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use reqwest::header::{ETAG, IF_NONE_MATCH};
+use reqwest::header::{ETAG, IF_NONE_MATCH, LOCATION};
+use semver::Version;
 
 use crate::error::{Error, Result};
 use crate::http::{Checksum, HttpClient, ProgressCallback};
@@ -27,6 +28,124 @@ pub enum ManifestFetch {
         manifest: Manifest,
         etag: Option<String>,
     },
+}
+
+pub enum LatestRelease {
+    /// `/releases/latest` resolved to `/releases`, meaning no published release exists yet.
+    None,
+    /// `/releases/latest` resolved to `/releases/tag/<tag>` and `<tag>` parsed as semver.
+    Version(Version),
+    /// `/releases/latest` resolved to `/releases/tag/<tag>`, but `<tag>` was not valid semver
+    /// (fall back to the signed manifest check rather than claiming up to date).
+    UnparsedTag(String),
+}
+
+/// Ask GitHub's `releases/latest` endpoint for the latest published release tag without
+/// downloading `latest.json` or an HTML page.
+pub async fn fetch_latest_release(
+    http: &HttpClient,
+    latest_release_url: &str,
+) -> Result<LatestRelease> {
+    if !http.allows_update_url(latest_release_url) {
+        return Err(Error::network(
+            "The update release URL is not an allowed HTTPS GitHub address.",
+        ));
+    }
+    let client = http
+        .raw_release()
+        .ok_or_else(|| Error::network("The update client is not configured."))?;
+    let response = client.get(latest_release_url).send().await?;
+    if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::network(
+                    "GitHub redirected without a Location header while checking the latest release.",
+                )
+            })?;
+        let target = response.url().join(location).map_err(|_| {
+            Error::network("GitHub returned an invalid redirect while checking the latest release.")
+        })?;
+        if !http.allows_update_url(target.as_str()) {
+            return Err(Error::network(
+                "GitHub redirected the release check to an address Syncraft does not update from.",
+            ));
+        }
+        return classify_release_url(&target);
+    }
+    if response.status().is_success() {
+        return classify_release_url(response.url());
+    }
+    let _ = ensure_success(response).await?;
+    unreachable!("non-success response is returned as Err by ensure_success")
+}
+
+fn classify_release_url(url: &reqwest::Url) -> Result<LatestRelease> {
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    let len = segments.len();
+    if len >= 3 && segments[len - 3] == "releases" && segments[len - 2] == "tag" {
+        let raw_tag = percent_decode(segments[len - 1]);
+        return Ok(match parse_release_tag(&raw_tag) {
+            Some(version) => LatestRelease::Version(version),
+            None => LatestRelease::UnparsedTag(raw_tag),
+        });
+    }
+    if segments.last() == Some(&"releases") {
+        return Ok(LatestRelease::None);
+    }
+    Err(
+        Error::network("GitHub returned an unexpected response while checking the latest release.")
+            .with_action(
+                "Check your connection; if the release was just published, try again in a minute.",
+            ),
+    )
+}
+
+pub fn parse_release_tag(raw: &str) -> Option<Version> {
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+    Version::parse(normalized).ok()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The detached signature lives next to the manifest: `latest.json.sig`.

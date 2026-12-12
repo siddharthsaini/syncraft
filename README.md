@@ -455,7 +455,9 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
 ## Updates
 
 Syncraft updates itself from GitHub Releases. About ten seconds after launch (and every six hours
-while it runs) it fetches two small files:
+while it runs) it first cross-checks the installed version against the latest published release tag
+on GitHub (`releases/latest`); if they match, Syncraft reports that it is already on the latest
+release without downloading a manifest. When a newer release exists, it fetches two small files:
 
 ```text
 https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json
@@ -487,7 +489,8 @@ build is staged on the same filesystem, swapped atomically, and the old copy is 
 until the next successful start. The relaunched process waits for the old PID before touching the
 data directory.
 
-The only new network traffic is those three requests (manifest, signature, asset); they carry no
+The only new network traffic is those requests (`releases/latest` tag check, then manifest,
+signature, and asset when a newer version is available); they carry no
 token, device id or world data, though GitHub and its CDN necessarily receive the caller's IP
 address and `User-Agent: siddharthsaini/syncraft`. Key custody, forced releases, pulling a bad
 release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).

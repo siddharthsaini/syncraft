@@ -29,7 +29,7 @@ pub use install::{
 pub use manifest::{MANIFEST_SCHEMA, Manifest, PlatformAsset};
 
 use apply::Staged;
-use fetch::ManifestFetch;
+use fetch::{LatestRelease, ManifestFetch};
 use install::InstallTarget as Target;
 use manifest::{MAX_ASSET_BYTES, STABLE_CHANNEL};
 use state::UpdateStateFile;
@@ -58,6 +58,8 @@ pub struct UpdateView {
     pub state: UpdateState,
     pub current: String,
     pub available: Option<String>,
+    #[serde(default)]
+    pub skipped: Option<String>,
     pub forced: bool,
     pub notes: Option<String>,
     pub notes_url: Option<String>,
@@ -98,6 +100,7 @@ impl UpdateView {
 /// Construction-time settings, assembled by `Core::load` from `CoreOptions`.
 pub struct UpdateConfig {
     pub manifest_url: String,
+    pub latest_release_url: Option<String>,
     pub current_version: String,
     /// Hex-encoded 32-byte ed25519 public keys (primary + backup).
     pub public_keys: Vec<String>,
@@ -181,6 +184,7 @@ impl UpdateService {
             state: UpdateState::Idle,
             current: config.current_version.clone(),
             available: None,
+            skipped: None,
             forced: false,
             notes: None,
             notes_url: None,
@@ -190,18 +194,25 @@ impl UpdateService {
         };
         // Offline forced state: the last accepted manifest said this build is too old. The UI
         // offers Retry / Open release page / Quit until a live check arrives.
+        let cached_newer = state
+            .cached_version
+            .as_deref()
+            .and_then(|cached| Version::parse(cached.trim()).ok())
+            .zip(Version::parse(config.current_version.trim()).ok())
+            .filter(|(cached, current)| cached.cmp_precedence(current).is_gt())
+            .map(|(cached, _)| cached);
         if state.cached_forced
-            && let (Some(cached), Ok(current)) = (
-                state.cached_version.as_deref(),
-                Version::parse(config.current_version.trim()),
-            )
-            && let Ok(cached) = Version::parse(cached)
-            && cached > current
+            && let Some(cached) = cached_newer.as_ref()
         {
             view.available = Some(cached.to_string());
             view.forced = true;
             view.notes = state.cached_notes.clone();
             view.notes_url = state.cached_notes_url.clone();
+        } else if !state.cached_forced
+            && cached_newer.is_some()
+            && state.skipped_version.as_deref() == state.cached_version.as_deref()
+        {
+            view.skipped = state.skipped_version.clone();
         }
         Ok(Self {
             config,
@@ -265,6 +276,33 @@ impl UpdateService {
         };
         self.emit_view();
 
+        let current = match Version::parse(self.config.current_version.trim()) {
+            Ok(value) => value,
+            Err(_) => {
+                guard.disarm();
+                return Err(self.fail(Error::config(format!(
+                    "The installed version {:?} is not valid semver.",
+                    self.config.current_version
+                ))));
+            }
+        };
+
+        if let Some(latest_release_url) = self.config.latest_release_url.as_deref() {
+            match fetch::fetch_latest_release(http, latest_release_url).await {
+                Err(error) => {
+                    guard.disarm();
+                    return Err(self.fail(error));
+                }
+                Ok(LatestRelease::None) => {
+                    return Ok(self.mark_up_to_date(guard, &current));
+                }
+                Ok(LatestRelease::Version(latest)) if latest.cmp_precedence(&current).is_le() => {
+                    return Ok(self.mark_up_to_date(guard, &current));
+                }
+                Ok(LatestRelease::Version(_)) | Ok(LatestRelease::UnparsedTag(_)) => {}
+            }
+        }
+
         let fetched =
             fetch::fetch_manifest(http, &self.config.manifest_url, &self.keys, etag.as_deref())
                 .await;
@@ -299,6 +337,37 @@ impl UpdateService {
                 result
             }
         }
+    }
+
+    fn mark_up_to_date(&self, guard: StateGuard, current: &Version) -> UpdateView {
+        let now = fetch::now_rfc3339();
+        {
+            let mut inner = self.lock();
+            if let Some(staged) = inner.staged.take() {
+                apply::discard(&staged);
+            }
+            inner.state.last_checked = Some(now.clone());
+            inner.state.last_etag = None;
+            inner.state.cached_forced = false;
+            inner.state.cached_version = None;
+            inner.state.cached_notes = None;
+            inner.state.cached_notes_url = None;
+            if inner
+                .state
+                .skipped_version
+                .as_deref()
+                .and_then(|v| Version::parse(v.trim()).ok())
+                .is_some_and(|skipped| skipped.cmp_precedence(current).is_le())
+            {
+                inner.state.skipped_version = None;
+            }
+            clear_offer(&mut inner);
+            inner.view.install_kind = self.config.install.kind;
+            inner.view.last_checked = Some(now);
+            let _ = inner.state.save(&self.paths);
+        }
+        guard.disarm();
+        self.emit_view()
     }
 
     fn accept(&self, manifest: Manifest, etag: Option<String>) -> Result<UpdateView> {
@@ -375,7 +444,7 @@ impl UpdateService {
             inner.state.min_supported_version = manifest.min_supported_version.clone();
 
             // Downgrade or same version: not an error, just nothing to offer.
-            if manifest_version <= current {
+            if manifest_version.cmp_precedence(&current).is_le() {
                 inner.state.cached_forced = false;
                 clear_offer(&mut inner);
                 let _ = inner.state.save(&self.paths);
@@ -407,6 +476,7 @@ impl UpdateService {
             if skipped && !forced {
                 inner.state.cached_forced = false;
                 clear_offer(&mut inner);
+                inner.view.skipped = Some(manifest.version.trim().to_string());
                 let _ = inner.state.save(&self.paths);
                 drop(inner);
                 return Ok(self.emit_view());
@@ -569,8 +639,9 @@ impl UpdateService {
             if let Some(staged) = inner.staged.take() {
                 apply::discard(&staged);
             }
-            inner.state.skipped_version = Some(available);
+            inner.state.skipped_version = Some(available.clone());
             clear_offer(&mut inner);
+            inner.view.skipped = Some(available);
             inner.state.save(&self.paths)?;
         }
         self.emit_view();
@@ -714,6 +785,7 @@ fn clear_offer(inner: &mut Inner) {
     inner.etag = None;
     inner.view.state = UpdateState::Idle;
     inner.view.available = None;
+    inner.view.skipped = None;
     inner.view.forced = false;
     inner.view.notes = None;
     inner.view.notes_url = None;
