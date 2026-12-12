@@ -6,9 +6,13 @@ Authenticode certificate. Every release attaches two files:
 - `latest.json` — the manifest (schema 1), and
 - `latest.json.sig` — a detached ed25519 signature over the **exact bytes** of `latest.json`.
 
-Installed copies fetch
+Installed copies first cross-check the installed version against GitHub's latest release tag by
+requesting `https://github.com/siddharthsaini/syncraft/releases/latest` (reading its redirect
+`Location` without downloading HTML). `releases/latest` skips drafts and pre-releases, so a
+pre-release never reaches a stable user. If the latest release version matches or is older than
+the installed copy, the app is already on the latest release and does not request
+`latest.json`. When a newer release exists (or the tag is not semver), Syncraft fetches
 `https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json` (and `.sig`).
-`releases/latest` skips drafts and pre-releases, so a pre-release never reaches a stable user.
 The signature is checked **before** the JSON is parsed, and the version, timestamps, asset
 hash and size are checked before anything is extracted or swapped.
 
@@ -74,7 +78,7 @@ This table was written **before** the implementation, as required by `AGENTS.md`
 | Server will not stop | `shutdown()` times out in the quit pipeline; the app stays running with the error rather than launching a second copy beside an orphaned Java server. |
 | Relaunch target missing after swap | Relauncher failure rolls the swap back and returns the error; the current process keeps running. |
 | Tag ≠ Cargo version | Release workflow validation fails before building, so installs never see the same version forever. |
-| Same version re-released | Client rejects `version <= installed`; the release workflow also refuses tag ≠ workspace version. |
+| Same version re-released or missing `latest.json` on current release | Client cross-checks `releases/latest` tag against installed version first (`latest <= installed` ⇒ up to date without fetching `latest.json`); `accept` also rejects `version <= installed`; the release workflow refuses tag ≠ workspace version. |
 | Prerelease leaking to stable | `releases/latest` skips prereleases and drafts; `channel` must be `stable` for any action. |
 | Offline check | Fails open: no banner, state `Failed`, last good manifest retained. A cached below-minimum state keeps the forced modal (Retry / Open release page / Quit). |
 | Auto-check disabled | `DeviceConfig.auto_update_check` is read on every 6 h tick (default true). |
@@ -173,9 +177,10 @@ runnable copy.
 
 The only new requests are:
 
-1. `GET https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json`
-2. `GET .../latest.json.sig`
-3. `GET` the release asset URL (GitHub redirects to
+1. `GET https://github.com/siddharthsaini/syncraft/releases/latest` (redirect `Location` check only; no HTML body)
+2. `GET https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json` (only when a newer release exists)
+3. `GET .../latest.json.sig`
+4. `GET` the release asset URL (GitHub redirects to
    `objects.githubusercontent.com` / `release-assets.githubusercontent.com`)
 
 They carry no token, no device id and no world data, though like any HTTPS request they reveal the

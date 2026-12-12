@@ -250,6 +250,24 @@ fn last_checked_label(raw: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn update_status_text(update: &syncraft_core::update::UpdateView) -> String {
+    if let Some(version) = &update.available
+        && update.has_update()
+    {
+        format!("v{version} is available.")
+    } else if update.state == UpdateState::Checking {
+        "Checking for updates…".to_string()
+    } else if update.state == UpdateState::Failed {
+        "The last check failed; Syncraft will try again later.".to_string()
+    } else if let Some(version) = &update.skipped {
+        format!("v{version} was skipped.")
+    } else if update.last_checked.is_some() {
+        "Already on the latest release.".to_string()
+    } else {
+        "Not checked yet.".to_string()
+    }
+}
+
 fn plural_suffix(n: u32) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -3883,15 +3901,7 @@ impl SyncraftApp {
                 let on = !this.config.auto_update_check;
                 this.set_auto_update_check(on, cx);
             }));
-        let update_status = if let Some(version) = &self.update.available
-            && self.update.has_update()
-        {
-            format!("v{version} is available.")
-        } else if self.update.state == UpdateState::Failed {
-            "The last check failed; Syncraft will try again later.".to_string()
-        } else {
-            "Up to date.".to_string()
-        };
+        let update_status = update_status_text(&self.update);
         let update_note = format!(
             "Installed v{} · {} · {} install · {update_status}",
             env!("CARGO_PKG_VERSION"),

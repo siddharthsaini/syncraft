@@ -412,21 +412,24 @@ the implementation.
 
 **Verified locally (macOS 15 arm64, Rust 1.100.0):**
 
-- `cargo test -p syncraft-core --test self_update`: 22 cases against wiremock plus a fake
+- `cargo test -p syncraft-core --test self_update`: 42 cases against wiremock plus a fake
   installation and a recording relauncher. Optional and forced decisions, skip (including a
-  staged payload being discarded before the next release), tampered signature, downgrade,
-  replayed manifest, beta channel ignored, missing platform asset, oversize/tampered/truncated
-  asset, hostile redirect host, production transport HTTPS/host policy, tar-slip/symlink-escape
-  archive, read-only install folder, refuse while hosted, failed relaunch rollback,
-  interrupted-swap recovery on the next `Core::load`, ETag 304, wait-pid parsing, and disabled
-  auto-check (zero requests), and the two-key trust root (primary or backup signature). Every case writes
-  `target/test-artifacts/self-update-*.json` with the decision and the install hashes before/after.
+  staged payload being discarded before the next release, and skipped releases without a platform
+  asset), tampered signature, downgrade, replayed manifest, beta channel ignored, missing platform
+  asset, oversize/tampered/truncated asset, hostile redirect host, production transport HTTPS/host
+  policy, tar-slip/symlink-escape archive, read-only install folder, refuse while hosted, failed
+  relaunch rollback, interrupted-swap recovery on the next `Core::load`, ETag 304, wait-pid parsing,
+  disabled auto-check (zero requests), two-key trust root (primary or backup signature),
+  `releases/latest` tag cross-check (matching/ahead/no-releases skipping `latest.json`, non-semver
+  fallback, clearing stale forced/staged state while keeping replay protection, bounded error-body
+  reads, and SemVer `+build` precedence). Every case writes `target/test-artifacts/self-update-*.json`
+  with the decision and the install hashes before/after.
 - `make_update_manifest` round trip: a dry-run `dist/` produced `latest.json` + base64
   `latest.json.sig`; the generator verifies its own signature against the public half before
   writing, and the client verifies the same bytes.
 - The app renders the four update scenes headlessly (`update-optional`, `update-forced`,
-  `update-downloading`, `update-failed`) and the menu-tree tests cover the optional and forced tray
-  entries.
+  `update-downloading`, `update-failed`), covers the Settings update feedback and `busy`-preservation
+  paths, and runs the menu-tree tests for optional and forced tray entries (13 `syncraft-app` tests).
 - Key generation (`update_keygen`) and the two-key trust root: a signature from either key
   verifies; a signature over different bytes does not.
 
@@ -438,6 +441,10 @@ generator, not by a published GitHub Release.
 
 **Unverified live / needs a human pass:**
 
+- **Live `releases/latest` check against a release without `latest.json` (such as `v1.1.0`).**
+  Confirm an installed `v1.1.0` build requests `https://github.com/siddharthsaini/syncraft/releases/latest`,
+  follows the 302 to `/releases/tag/v1.1.0` without fetching HTML or `latest.json`, and reports
+  `"Already on the latest release."` on launch and **Check now**.
 - **No signed release has been published from this environment.** A fork dry-run release must
   confirm that `releases/latest/download/latest.json` resolves and that an older installed build
   updates on macOS, Windows and Linux. The repository's embedded public keys were generated while

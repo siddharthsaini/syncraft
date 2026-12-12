@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
         Some(value) => {
             let minimum = Version::parse(value)
                 .map_err(|error| format!("--min-supported {value:?} is not semver: {error}"))?;
-            if minimum > version {
+            if minimum.cmp_precedence(&version).is_gt() {
                 return Err(format!(
                     "--min-supported {minimum} is newer than the release version {version}"
                 ));
