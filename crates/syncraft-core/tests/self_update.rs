@@ -2039,7 +2039,13 @@ async fn offline_cached_forced_update_persists_across_core_restart() {
     let platform = platform_asset(&harness, &asset);
     serve_signed(
         &harness.server,
-        &manifest("1.2.0", "2026-02-01T00:00:00Z", true, None, Some(&platform)),
+        &manifest(
+            "1.2.0",
+            "2026-02-01T00:00:00Z",
+            true,
+            Some("1.0.0"),
+            Some(&platform),
+        ),
     )
     .await;
 
@@ -2392,7 +2398,13 @@ async fn matching_github_release_clears_stale_offer_forced_cache_and_staged_buil
     .await;
     serve_signed(
         &harness.server,
-        &manifest("1.2.0", "2026-02-01T00:00:00Z", true, None, Some(&platform)),
+        &manifest(
+            "1.2.0",
+            "2026-02-01T00:00:00Z",
+            true,
+            Some("1.0.0"),
+            Some(&platform),
+        ),
     )
     .await;
 
@@ -2423,6 +2435,7 @@ async fn matching_github_release_clears_stale_offer_forced_cache_and_staged_buil
     );
     assert_eq!(state_json["cached_forced"], json!(false));
     assert!(state_json["cached_version"].is_null());
+    assert!(state_json["min_supported_version"].is_null());
     drop(core);
 
     // A restart still at 1.1.0 must not revive the cleared forced modal offline.
@@ -2438,6 +2451,7 @@ async fn matching_github_release_clears_stale_offer_forced_cache_and_staged_buil
             "cleared": view_artifact(&cleared),
             "reloaded": view_artifact(&restored),
             "last_manifest_published_at": state_json["last_manifest_published_at"],
+            "min_supported_version": state_json["min_supported_version"],
         }),
     );
 }

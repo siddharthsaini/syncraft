@@ -1355,14 +1355,14 @@ mod tests {
                 Some("sid"),
                 vec![world("syncraft-weekend", "Weekend Realm")],
             ),
-            "1.2.0",
+            "1.3.0",
             false,
         );
         let entries = entries(&menu_tree(&model));
         write_artifact("update-optional", &entries);
 
         let item = find(&entries, "install-update").expect("update entry");
-        assert_eq!(item.1, "Update to v1.2.0");
+        assert_eq!(item.1, "Update to v1.3.0");
         assert!(item.2);
     }
 
@@ -1373,14 +1373,14 @@ mod tests {
                 Some("sid"),
                 vec![world("syncraft-weekend", "Weekend Realm")],
             ),
-            "1.2.0",
+            "1.3.0",
             true,
         );
         let entries = entries(&menu_tree(&model));
         write_artifact("update-forced", &entries);
 
         let item = find(&entries, "install-update").expect("update entry");
-        assert_eq!(item.1, "Update required — v1.2.0");
+        assert_eq!(item.1, "Update required — v1.3.0");
         assert!(item.2);
     }
 

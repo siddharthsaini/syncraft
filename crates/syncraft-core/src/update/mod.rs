@@ -346,6 +346,7 @@ impl UpdateService {
             inner.state.last_checked = Some(now.clone());
             inner.state.last_etag = None;
             inner.state.cached_forced = false;
+            inner.state.min_supported_version = None;
             inner.state.cached_version = None;
             inner.state.cached_notes = None;
             inner.state.cached_notes_url = None;
@@ -434,6 +435,7 @@ impl UpdateService {
             // Downgrade or same version: not an error, just nothing to offer.
             if manifest_version.cmp_precedence(&current).is_le() {
                 inner.state.cached_forced = false;
+                inner.state.min_supported_version = None;
                 clear_obsolete_skip(&mut inner.state, &current);
                 self.clear_offer(&mut inner);
                 let _ = inner.state.save(&self.paths);
