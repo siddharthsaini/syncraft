@@ -455,7 +455,9 @@ The macOS artifact targets Apple Silicon (`macos-arm64`); an Intel Mac needs its
 ## Updates
 
 Syncraft updates itself from GitHub Releases. About ten seconds after launch (and every six hours
-while it runs) it fetches two small files:
+while it runs) it first cross-checks the installed version against the latest published release tag
+on GitHub (`releases/latest`); if they match, Syncraft reports that it is already on the latest
+release without downloading a manifest. When a newer release exists, it fetches two small files:
 
 ```text
 https://github.com/siddharthsaini/syncraft/releases/latest/download/latest.json
@@ -487,7 +489,8 @@ build is staged on the same filesystem, swapped atomically, and the old copy is 
 until the next successful start. The relaunched process waits for the old PID before touching the
 data directory.
 
-The only new network traffic is those three requests (manifest, signature, asset); they carry no
+The only new network traffic is those requests (`releases/latest` tag check, then manifest,
+signature, and asset when a newer version is available); they carry no
 token, device id or world data, though GitHub and its CDN necessarily receive the caller's IP
 address and `User-Agent: siddharthsaini/syncraft`. Key custody, forced releases, pulling a bad
 release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md).
@@ -502,16 +505,18 @@ release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md)
 - Tokens never appear in logs, remote URLs, `.git/config`, command lines or error messages. Git
   authentication is an ephemeral `http.extraheader` for a single command.
 - No telemetry, no hosted backend, no webview and no client secret in the binary. The only update
-  traffic is an unauthenticated GET to GitHub for `latest.json`, its signature and the release
-  asset (revealing only the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing
-  about the device or its worlds is sent.
+  traffic is unauthenticated GET requests to GitHub for the `releases/latest` tag check, and
+  (when a newer release exists) `latest.json`, its signature, and the release asset (revealing only
+  the caller's IP address and `User-Agent: siddharthsaini/syncraft`); nothing about the device or its
+  worlds is sent.
 - Secret scanning and push protection are enabled on the GitHub repository. The tracked
   `.githooks/pre-commit` hook blocks staged credentials, CI scans every commit with `gitleaks`, and
   `scripts/secret-scan.sh` reproduces that full-history scan locally.
 
 ## Status
 
-Version **1.1.0 (beta)** adds the background menu bar service on top of milestones M0–M8. The core
+Version **1.2.0** builds on 1.1.0's background menu bar service and milestones M0–M8 with signed
+in-app self-updates and `releases/latest` version checking. The core
 is exercised end to end against local bare repositories, a headless scene suite and wiremock
 contract tests for the GitHub API. Live browser authorization, real collaborator invitations and
 the full two-machine host/join run still need a manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md)

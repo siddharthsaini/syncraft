@@ -95,6 +95,10 @@ pub struct CoreOptions {
     /// also trusts that host and allows plain HTTP for the updater transport only. Production
     /// never sets this.
     pub update_manifest_url: Option<String>,
+    /// Test/offline seam: use this GitHub `releases/latest` URL instead of the official one to
+    /// cross-check the latest release tag before fetching `latest.json`. When
+    /// `update_manifest_url` is set without this field, tests bypass the release-tag pre-check.
+    pub update_latest_release_url: Option<String>,
     /// Test seam: hex-encoded ed25519 public keys to trust instead of the embedded release keys.
     pub update_public_keys: Option<Vec<String>>,
     /// Test seam: pretend this version is installed (`CARGO_PKG_VERSION` is fixed at build time).
@@ -244,17 +248,30 @@ impl Core {
         refresh_index_from_disk(&paths, &mut index);
         index.save(&paths.index_file())?;
         let http = HttpClient::new()?;
-        // The updater gets its own transport. The explicit manifest seam is the only way to use
-        // a non-HTTPS URL, and it is never set by production code.
-        let update_http = match options.update_manifest_url.as_deref() {
-            Some(url) if url.starts_with("http://") => {
-                let host = reqwest::Url::parse(url)
+        // The updater gets its own transport. Explicit test seams are the only way to use a
+        // non-HTTPS URL, and are never set by production code.
+        let mut test_update_hosts = Vec::new();
+        for raw in [
+            options.update_manifest_url.as_deref(),
+            options.update_latest_release_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if raw.starts_with("http://") {
+                let host = reqwest::Url::parse(raw)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_string))
-                    .ok_or_else(|| Error::config("The test update manifest URL has no host."))?;
-                HttpClient::for_update_tests(&host)?
+                    .ok_or_else(|| Error::config("The test update URL has no host."))?;
+                if !test_update_hosts.contains(&host) {
+                    test_update_hosts.push(host);
+                }
             }
-            _ => HttpClient::for_updates()?,
+        }
+        let update_http = if test_update_hosts.is_empty() {
+            HttpClient::for_updates()?
+        } else {
+            HttpClient::for_update_tests_hosts(test_update_hosts)?
         };
         let client_id = options
             .client_id
@@ -325,12 +342,21 @@ impl Core {
             Some(url) => MojangClient::new(http.clone(), paths.clone()).with_manifest_url(url),
             None => MojangClient::new(http.clone(), paths.clone()),
         };
+        let latest_release_url = match (
+            options.update_latest_release_url.clone(),
+            options.update_manifest_url.as_ref(),
+        ) {
+            (Some(url), _) => Some(url),
+            (None, Some(_)) => None,
+            (None, None) => Some(update::RELEASES_PAGE.to_string()),
+        };
         let update = UpdateService::new(
             update::UpdateConfig {
                 manifest_url: options
                     .update_manifest_url
                     .clone()
                     .unwrap_or_else(|| update::MANIFEST_URL.to_string()),
+                latest_release_url,
                 current_version: options
                     .update_current_version
                     .clone()

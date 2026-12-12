@@ -14,6 +14,9 @@ use tokio::io::AsyncWriteExt;
 use crate::error::{Error, Result};
 
 pub const USER_AGENT_VALUE: &str = "siddharthsaini/syncraft";
+/// Cap non-success HTTP response bodies so large HTML error pages cannot exhaust memory.
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_ERROR_DETAIL_CHARS: usize = 240;
 
 /// The only hosts the self-updater talks to. GitHub serves release assets directly from
 /// `github.com` and redirects them to one of the two asset hosts.
@@ -29,9 +32,12 @@ pub const UPDATE_HOSTS: &[&str] = &[
 #[derive(Debug, Clone)]
 struct UpdateTransport {
     hosts: Vec<String>,
-    /// Only the test seam (`CoreOptions::update_manifest_url` pointing at a local wiremock
-    /// server) turns this on. Production always uses `for_updates`.
+    /// Only the test seam (`CoreOptions::update_manifest_url` / `update_latest_release_url`
+    /// pointing at a local wiremock server) turns this on. Production always uses `for_updates`.
     allow_http: bool,
+    /// Client whose redirect policy stops right before downloading GitHub's release HTML page so
+    /// `/releases/latest` resolves its `Location` tag in a single tiny hop.
+    release_client: Client,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -103,11 +109,15 @@ impl HttpClient {
         Self::update_client(hosts, false)
     }
 
-    /// Test seam used only when `CoreOptions::update_manifest_url` points at a local wiremock
-    /// server: the manifest URL's host is trusted and plain HTTP is allowed. Never reachable from
-    /// the production manifest URL.
+    /// Test seam used only when `CoreOptions::update_manifest_url` or
+    /// `CoreOptions::update_latest_release_url` points at a local wiremock server: the URL host
+    /// is trusted and plain HTTP is allowed. Never reachable from production defaults.
     pub fn for_update_tests(host: &str) -> Result<Self> {
         Self::update_client(vec![host.to_string()], true)
+    }
+
+    pub fn for_update_tests_hosts(hosts: Vec<String>) -> Result<Self> {
+        Self::update_client(hosts, true)
     }
 
     fn update_client(hosts: Vec<String>, allow_http: bool) -> Result<Self> {
@@ -129,9 +139,38 @@ impl HttpClient {
             .redirect(policy)
             .build()
             .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
+        let release_policy_hosts = hosts.clone();
+        let release_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !url_allowed(attempt.url(), &release_policy_hosts, allow_http) {
+                return attempt.error("redirect to a host Syncraft does not update from");
+            }
+            // Only follow canonical redirects to another `/releases/latest`; stop on
+            // `/releases/tag/<tag>` (or `/releases` or `/login`) so we inspect `Location` without
+            // downloading an HTML page.
+            if is_releases_latest_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let release_client = Client::builder()
+            .user_agent(USER_AGENT_VALUE)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .https_only(!allow_http)
+            .redirect(release_policy)
+            .build()
+            .map_err(|e| Error::network(format!("Could not start the HTTP client: {e}")))?;
         Ok(Self {
             client,
-            update: Some(UpdateTransport { hosts, allow_http }),
+            update: Some(UpdateTransport {
+                hosts,
+                allow_http,
+                release_client,
+            }),
         })
     }
 
@@ -156,6 +195,10 @@ impl HttpClient {
         &self.client
     }
 
+    pub fn raw_release(&self) -> Option<&Client> {
+        self.update.as_ref().map(|update| &update.release_client)
+    }
+
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let response = self.get(url).await?;
         let bytes = response.bytes().await?;
@@ -173,12 +216,20 @@ impl HttpClient {
         Self::ensure_success(response).await
     }
 
-    async fn ensure_success(response: Response) -> Result<Response> {
+    pub(crate) async fn ensure_success(response: Response) -> Result<Response> {
         if response.status().is_success() {
             return Ok(response);
         }
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
+        ) || status.is_server_error()
+        {
+            String::new()
+        } else {
+            read_error_body(response).await
+        };
         Err(http_status_error(status, &body))
     }
 
@@ -414,8 +465,35 @@ fn url_allowed(url: &reqwest::Url, hosts: &[String], allow_http: bool) -> bool {
         .unwrap_or(false)
 }
 
+fn is_releases_latest_url(url: &reqwest::Url) -> bool {
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+    let len = segments.len();
+    len >= 2 && segments[len - 2] == "releases" && segments[len - 1] == "latest"
+}
+
+async fn read_error_body(response: Response) -> String {
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn http_status_error(status: StatusCode, body: &str) -> Error {
-    let detail = body.lines().next().unwrap_or("").trim();
+    let first_line = body.lines().next().unwrap_or("").trim();
+    let detail: String = first_line.chars().take(MAX_ERROR_DETAIL_CHARS).collect();
     let error = match status {
         StatusCode::NOT_FOUND => Error::network("The requested file was not found (HTTP 404).")
             .with_action("Check your connection, or pick a different Minecraft version."),

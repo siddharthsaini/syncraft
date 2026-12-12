@@ -95,7 +95,7 @@ impl Manifest {
         let version = self.version()?;
         self.published_at()?;
         if let Some(minimum) = self.min_supported()?
-            && minimum > version
+            && minimum.cmp_precedence(&version).is_gt()
         {
             return Err(Error::network(format!(
                 "The update manifest says v{minimum} is the minimum supported version but offers v{version}."

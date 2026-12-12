@@ -2007,7 +2007,7 @@ impl SyncraftApp {
         }
     }
 
-    fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
+    pub(crate) fn apply(&mut self, msg: Msg, cx: &mut Context<Self>) {
         let clear_busy = !matches!(
             &msg,
             Msg::Event(_)
@@ -2025,6 +2025,10 @@ impl SyncraftApp {
                 | Msg::QuitHosted(_)
                 | Msg::QuitReady
                 | Msg::Update(_)
+                | Msg::UpdateChecked(_)
+                | Msg::UpdateDownloaded(_)
+                | Msg::UpdateSkipped(_)
+                | Msg::UpdateApplied(_)
         );
         match msg {
             Msg::Event(event) => self.apply_event(event, cx),
@@ -2839,6 +2843,16 @@ impl SyncraftApp {
                     if view.error.is_none() {
                         self.clear_error();
                     }
+                    if view.error.is_none() && !view.has_update() && !view.forced {
+                        if let Some(skipped) = view.skipped.as_deref() {
+                            self.set_notice(format!("Syncraft v{skipped} is available (skipped)."));
+                        } else {
+                            self.set_notice(format!(
+                                "Syncraft is already on the latest release (v{}).",
+                                view.current
+                            ));
+                        }
+                    }
                     self.set_update(view);
                 }
                 Err(err) => self.set_error(err),
@@ -3200,6 +3214,7 @@ impl SyncraftApp {
                 state: UpdateState::Idle,
                 current: env!("CARGO_PKG_VERSION").to_string(),
                 available: None,
+                skipped: None,
                 forced: false,
                 notes: None,
                 notes_url: None,
@@ -3564,7 +3579,7 @@ impl SyncraftApp {
             "update-downloading" => {
                 app.update = demo_update(UpdateState::Downloading, true);
                 app.progress.push(ProgressItem {
-                    task: "Downloading Syncraft 1.2.0".into(),
+                    task: "Downloading Syncraft 1.3.0".into(),
                     pct: Some(0.42),
                     detail: Some("32 MB of 76 MB".into()),
                 });
@@ -3588,12 +3603,13 @@ fn demo_update(state: UpdateState, forced: bool) -> UpdateView {
     UpdateView {
         state,
         current: env!("CARGO_PKG_VERSION").to_string(),
-        available: Some("1.2.0".into()),
+        available: Some("1.3.0".into()),
+        skipped: None,
         forced,
         notes: Some(
             "A new Syncraft is available.\n\n- Hosting is more reliable on Windows.\n- The world list loads faster.\n- Fixed a rare crash when quitting while a server was saving.".into(),
         ),
-        notes_url: Some("https://github.com/siddharthsaini/syncraft/releases/tag/v1.2.0".into()),
+        notes_url: Some("https://github.com/siddharthsaini/syncraft/releases/tag/v1.3.0".into()),
         install_kind: syncraft_core::InstallKind::Portable,
         last_checked: Some("2026-12-12T01:00:00Z".into()),
         error: None,

@@ -269,7 +269,7 @@ mod tests {
     #[gpui::test]
     async fn demo_pages_render_with_the_shared_version_section(cx: &mut TestAppContext) {
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
+            tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -321,5 +321,132 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[gpui::test]
+    async fn settings_update_check_feedback_and_copy(cx: &mut TestAppContext) {
+        use syncraft_core::update::{InstallKind, UpdateState, UpdateView};
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let core = runtime
+            .block_on(Core::load(CoreOptions {
+                data_dir: Some(data.path().to_path_buf()),
+                token_store: Some(Arc::new(NoopTokenStore)),
+                invite_token_store: Some(Arc::new(NoopTokenStore)),
+                allow_browser_open: false,
+                ..CoreOptions::default()
+            }))
+            .unwrap();
+
+        let (tx, rx) = unbounded_channel();
+        let (view, cx) = cx.add_window_view(move |_window, cx| {
+            install_fonts(cx);
+            SyncraftApp::demo("settings", core, runtime, tx, rx, cx)
+        });
+
+        let initial_status =
+            cx.update(|_, app| crate::ui::update_status_text(&view.read(app).update));
+        assert_eq!(initial_status, "Not checked yet.");
+
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let up_to_date = UpdateView {
+            state: UpdateState::Idle,
+            current: current.clone(),
+            available: None,
+            skipped: None,
+            forced: false,
+            notes: None,
+            notes_url: None,
+            install_kind: InstallKind::Portable,
+            last_checked: Some("2026-12-12T10:00:00Z".into()),
+            error: None,
+        };
+        view.update(cx, |app, cx| {
+            app.set_error(syncraft_core::Error::network(
+                "The requested file was not found (HTTP 404).",
+            ));
+            app.apply(Msg::UpdateChecked(Ok(up_to_date.clone())), cx);
+        });
+        let (error_after, notice_after, status_after) = cx.update(|_, app| {
+            let app = view.read(app);
+            (
+                app.error.clone(),
+                app.notice.clone(),
+                crate::ui::update_status_text(&app.update),
+            )
+        });
+        assert!(error_after.is_none());
+        assert_eq!(
+            notice_after.as_deref(),
+            Some(format!("Syncraft is already on the latest release (v{current}).").as_str())
+        );
+        assert_eq!(status_after, "Already on the latest release.");
+
+        // A skipped newer release must report skipped instead of claiming up to date.
+        let skipped_view = UpdateView {
+            skipped: Some("9.9.9".into()),
+            ..up_to_date.clone()
+        };
+        view.update(cx, |app, cx| {
+            app.apply(Msg::UpdateChecked(Ok(skipped_view)), cx);
+        });
+        let (skipped_notice, skipped_status) = cx.update(|_, app| {
+            let app = view.read(app);
+            (
+                app.notice.clone(),
+                crate::ui::update_status_text(&app.update),
+            )
+        });
+        assert_eq!(
+            skipped_notice.as_deref(),
+            Some("Syncraft v9.9.9 is available (skipped).")
+        );
+        assert_eq!(skipped_status, "v9.9.9 was skipped.");
+
+        // Background updater replies never call `begin_action`, so they must not clear an
+        // unrelated active `busy` spinner.
+        view.update(cx, |app, cx| {
+            app.busy = Some("Saving device settings…".into());
+            app.apply(Msg::UpdateChecked(Ok(up_to_date)), cx);
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(
+                Msg::UpdateDownloaded(Err(syncraft_core::Error::network("offline"))),
+                cx,
+            );
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(Msg::UpdateSkipped(Ok(())), cx);
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+
+            app.apply(
+                Msg::UpdateApplied(Err(syncraft_core::Error::storage("failed"))),
+                cx,
+            );
+            assert_eq!(app.busy.as_deref(), Some("Saving device settings…"));
+        });
+
+        let artifact_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-artifacts");
+        let _ = std::fs::create_dir_all(&artifact_dir);
+        let _ = std::fs::write(
+            artifact_dir.join("app-update-check-feedback.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "case": "app-update-check-feedback",
+                "initial_status": initial_status,
+                "up_to_date_status": status_after,
+                "up_to_date_notice": notice_after,
+                "skipped_status": skipped_status,
+                "skipped_notice": skipped_notice,
+                "busy_preserved_across_update_msgs": true,
+            }))
+            .unwrap_or_default(),
+        );
     }
 }
