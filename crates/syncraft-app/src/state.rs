@@ -3579,7 +3579,7 @@ impl SyncraftApp {
             "update-downloading" => {
                 app.update = demo_update(UpdateState::Downloading, true);
                 app.progress.push(ProgressItem {
-                    task: "Downloading Syncraft 1.2.0".into(),
+                    task: "Downloading Syncraft 1.3.0".into(),
                     pct: Some(0.42),
                     detail: Some("32 MB of 76 MB".into()),
                 });
@@ -3603,13 +3603,13 @@ fn demo_update(state: UpdateState, forced: bool) -> UpdateView {
     UpdateView {
         state,
         current: env!("CARGO_PKG_VERSION").to_string(),
-        available: Some("1.2.0".into()),
+        available: Some("1.3.0".into()),
         skipped: None,
         forced,
         notes: Some(
             "A new Syncraft is available.\n\n- Hosting is more reliable on Windows.\n- The world list loads faster.\n- Fixed a rare crash when quitting while a server was saving.".into(),
         ),
-        notes_url: Some("https://github.com/siddharthsaini/syncraft/releases/tag/v1.2.0".into()),
+        notes_url: Some("https://github.com/siddharthsaini/syncraft/releases/tag/v1.3.0".into()),
         install_kind: syncraft_core::InstallKind::Portable,
         last_checked: Some("2026-12-12T01:00:00Z".into()),
         error: None,

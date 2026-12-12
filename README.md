@@ -515,7 +515,8 @@ release and the per-OS apply details are in [`docs/UPDATES.md`](docs/UPDATES.md)
 
 ## Status
 
-Version **1.1.0 (beta)** adds the background menu bar service on top of milestones M0–M8. The core
+Version **1.2.0** builds on 1.1.0's background menu bar service and milestones M0–M8 with signed
+in-app self-updates and `releases/latest` version checking. The core
 is exercised end to end against local bare repositories, a headless scene suite and wiremock
 contract tests for the GitHub API. Live browser authorization, real collaborator invitations and
 the full two-machine host/join run still need a manual pass; [`docs/FINDINGS.md`](docs/FINDINGS.md)

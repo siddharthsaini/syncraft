@@ -194,7 +194,7 @@ impl SyncraftApp {
         footer_right = footer_right.child(
             g::text(14., FontWeight::NORMAL, ink::DIM)
                 .id("launcher-version")
-                .child(format!("Syncraft (beta) {}", env!("CARGO_PKG_VERSION"))),
+                .child(format!("Syncraft {}", env!("CARGO_PKG_VERSION"))),
         );
         if self.update.has_update() && !self.update_deferred && !self.update.forced {
             footer_right = footer_right.child(
